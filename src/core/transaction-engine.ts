@@ -96,7 +96,8 @@ export class TransactionEngine {
           throw new Error(stockValidation.error || 'Stok tidak mencukupi untuk item penjualan.');
         }
         const costDoc = await db.productCosts.get(item.productId);
-        item.hppSnapshot = costDoc?.hpp ?? product.hpp;
+        const baseHpp = costDoc?.hpp ?? product.hpp ?? 0;
+        item.hppSnapshot = ProductService.calculateUnitHpp(product, item.unit, baseHpp);
       }
     }
     
@@ -205,7 +206,7 @@ export class TransactionEngine {
           transactionId,
           segmentId: (product.productType === 'FRUIT' || params.moneyStorageId === 'BUAH') ? 'BUAH' : (params.moneyStorageId === 'IKAN' ? 'IKAN' : 'WARUNG'),
           reason: 'SALE_OUT',
-          costSnapshot: product.hpp,
+          costSnapshot: (await db.productCosts.get(item.productId))?.hpp ?? product.hpp,
           userId: params.cashierId,
           deviceId: params.deviceId,
           timestamp

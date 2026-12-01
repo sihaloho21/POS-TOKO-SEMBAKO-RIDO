@@ -83,6 +83,7 @@ export default function FinanceCharts() {
   );
 
   const products = useLiveQuery(() => db.products.toArray());
+  const bundles = useLiveQuery(() => db.bundles.toArray());
 
   // Compute Current Week Boundaries (Monday to Sunday)
   const now = new Date();
@@ -100,8 +101,16 @@ export default function FinanceCharts() {
         });
       }
     }
+    if (bundles) {
+      for (const b of bundles) {
+        map.set(b.bundleId, {
+          type: 'BUNDLE',
+          name: b.name
+        });
+      }
+    }
     return map;
-  }, [products]);
+  }, [products, bundles]);
 
   // Aggregate daily revenue and category distribution for current week
   const {
@@ -161,7 +170,7 @@ export default function FinanceCharts() {
           if (tx.items && tx.items.length > 0) {
             for (const item of tx.items) {
               const prod = productMap.get(item.productId);
-              const pType = prod?.type || 'SEMBAKO';
+              const pType = item.isBundle ? 'BUNDLE' : (prod?.type || 'SEMBAKO');
               const itemTotal = Number(item.subtotal || item.netPrice * item.quantity || 0);
               categoryTotals[pType] = (categoryTotals[pType] || 0) + itemTotal;
             }

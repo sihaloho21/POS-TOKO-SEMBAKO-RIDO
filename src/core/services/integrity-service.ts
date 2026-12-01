@@ -1,5 +1,9 @@
 import { db } from '../database';
 import { StockService } from './stock-service';
+import { ProductService } from './product-service';
+import { BundleService } from './bundle-service';
+import { AuditEngine } from '../audit-engine';
+import { cloudSetDoc } from '../firestore-realtime';
 
 export interface IntegrityReport {
   timestamp: string;
@@ -106,5 +110,107 @@ export class IntegrityService {
         await db.products.update(p.productId, { stock: derived });
       }
     }
+  }
+
+  /**
+   * Recalculates historical transaction item hppSnapshot values based on product conversion rules
+   * and current WAC/HPP data so Finance P&L and Receipt Details reflect true unit costs.
+   * Strictly restricted to OWNER role.
+   */
+  static async recalculateHistoricalTransactionHpp(params: {
+    userId: string;
+    role: string;
+    deviceId: string;
+  }): Promise<{ totalChecked: number; updatedTransactions: number; updatedItems: number }> {
+    if (params.role !== 'OWNER') {
+      throw new Error('Hanya Owner yang berhak melakukan rekalkulasi HPP transaksi historis.');
+    }
+
+    const [transactions, products, costs, bundles] = await Promise.all([
+      db.transactions.toArray(),
+      db.products.toArray(),
+      db.productCosts.toArray(),
+      db.bundles.toArray()
+    ]);
+
+    const productMap = new Map(products.map(p => [p.productId, p]));
+    const costMap = new Map(costs.map(c => [c.productId, c.hpp]));
+    const bundleMap = new Map(bundles.map(b => [b.bundleId, b]));
+
+    let totalChecked = 0;
+    let updatedTransactions = 0;
+    let updatedItems = 0;
+
+    for (const tx of transactions) {
+      if (tx.status === 'VOIDED' || tx.status === 'CANCELLED') continue;
+      if (!tx.items || tx.items.length === 0) continue;
+
+      totalChecked++;
+      let txChanged = false;
+      const updatedTxItems = [];
+
+      for (const item of tx.items) {
+        const nextItem = { ...item };
+
+        if (item.isBundle || bundleMap.has(item.productId)) {
+          nextItem.isBundle = true;
+          let targetBundleHpp = Number(item.hppSnapshot || 0);
+
+          if (item.bundleComponentsSnapshot && item.bundleComponentsSnapshot.length > 0) {
+            targetBundleHpp = Number(
+              item.bundleComponentsSnapshot
+                .reduce((sum, c) => sum + Number(c.subtotalHpp || 0), 0)
+                .toFixed(2)
+            );
+          } else if (bundleMap.has(item.productId)) {
+            const calc = await BundleService.calculateBundleWac(item.productId);
+            targetBundleHpp = Number((calc.totalHpp * Number(item.quantity || 1)).toFixed(2));
+          }
+
+          if (Math.abs(Number(item.hppSnapshot || 0) - targetBundleHpp) > 0.01) {
+            nextItem.hppSnapshot = targetBundleHpp;
+            txChanged = true;
+            updatedItems++;
+          }
+        } else {
+          const prod = productMap.get(item.productId);
+          if (prod) {
+            const baseHpp = costMap.get(prod.productId) ?? prod.hpp ?? 0;
+            const correctUnitHpp = ProductService.calculateUnitHpp(prod, item.unit, baseHpp);
+
+            if (Number(item.hppSnapshot ?? -1) !== correctUnitHpp) {
+              nextItem.hppSnapshot = correctUnitHpp;
+              txChanged = true;
+              updatedItems++;
+            }
+          }
+        }
+
+        updatedTxItems.push(nextItem);
+      }
+
+      if (txChanged) {
+        const updatedTx = {
+          ...tx,
+          items: updatedTxItems
+        };
+        await db.transactions.put(updatedTx);
+        await cloudSetDoc('transactions', tx.transactionId, updatedTx);
+        updatedTransactions++;
+      }
+    }
+
+    await AuditEngine.log({
+      userId: params.userId,
+      role: params.role,
+      deviceId: params.deviceId,
+      action: 'RECALCULATE_HISTORICAL_HPP',
+      module: 'FINANCE',
+      referenceId: `RECALC-${Date.now()}`,
+      after: { totalChecked, updatedTransactions, updatedItems },
+      reason: 'Rekalkulasi HPP Snapshot transaksi lama sesuai aturan konversi multi-satuan'
+    });
+
+    return { totalChecked, updatedTransactions, updatedItems };
   }
 }

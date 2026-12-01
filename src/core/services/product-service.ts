@@ -637,6 +637,57 @@ export class ProductService {
   }
 
   /**
+   * Calculates the exact HPP/WAC for a specific selling unit.
+   * Priority:
+   * 1. If selling in baseUnit -> baseHpp
+   * 2. If conversion rule has explicit manual HPP (rule.hpp > 0 and rule.isHppManual !== false when set) -> rule.hpp
+   * 3. Auto-derived HPP from baseHpp * conversion.factor (rounded to nearest integer)
+   */
+  static calculateUnitHpp(
+    product: Product,
+    unit?: string,
+    baseHppOverride?: number
+  ): number {
+    const baseHpp = Number(baseHppOverride ?? product.hpp ?? 0);
+    const rawUnit = unit?.trim() || product.baseUnit || 'PCS';
+    const baseUnit = product.baseUnit || 'PCS';
+
+    // 1. Direct match with baseUnit
+    if (rawUnit.toUpperCase() === baseUnit.toUpperCase()) {
+      return Math.round(baseHpp);
+    }
+
+    const rules = product.conversionRules || [];
+    const directRule = rules.find(
+      r => r.toUnit.toUpperCase() === rawUnit.toUpperCase()
+    );
+
+    if (directRule) {
+      if (directRule.isHppManual && directRule.hpp !== undefined && directRule.hpp >= 0) {
+        return Math.round(directRule.hpp);
+      }
+      if (directRule.hpp !== undefined && directRule.hpp > 0 && directRule.isHppManual !== false) {
+        return Math.round(directRule.hpp);
+      }
+      if (directRule.factor > 0) {
+        return Math.round(baseHpp * directRule.factor);
+      }
+    }
+
+    const inverseRule = rules.find(
+      r => r.fromUnit?.toUpperCase() === rawUnit.toUpperCase() && r.toUnit.toUpperCase() === baseUnit.toUpperCase()
+    );
+    if (inverseRule && inverseRule.factor > 0) {
+      if (inverseRule.hpp !== undefined && inverseRule.hpp > 0) {
+        return Math.round(inverseRule.hpp);
+      }
+      return Math.round(baseHpp * inverseRule.factor);
+    }
+
+    return Math.round(baseHpp);
+  }
+
+  /**
    * Converts a quantity from base unit to a target display unit (e.g. 'BATANG' to 'BUNGKUS').
    * E.g.:
    * - 40 BATANG -> 2 BUNGKUS (factor: 20, remainder: 0 BATANG)

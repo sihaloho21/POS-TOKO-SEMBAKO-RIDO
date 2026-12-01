@@ -22,12 +22,14 @@ import {
   X,
   ArrowLeftRight,
   Trash2,
-  RotateCcw
+  RotateCcw,
+  RefreshCw
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { v4 as uuidv4 } from 'uuid';
 import FinanceCharts from './FinanceCharts';
 import { DataResetService } from '@/core/services/data-reset-service';
+import { IntegrityService } from '@/core/services/integrity-service';
 
 export default function Finance() {
   const { currentUser } = useAuthStore();
@@ -44,6 +46,7 @@ export default function Finance() {
   const [showBulkDeleteModal, setShowBulkDeleteModal] = useState(false);
   const [showResetAllModal, setShowResetAllModal] = useState(false);
   const [resetConfirmWord, setResetConfirmWord] = useState('');
+  const [isRecalculatingHpp, setIsRecalculatingHpp] = useState(false);
 
   // Prive / Capital / Expense Modal State
   const [isPriveModalOpen, setIsPriveModalOpen] = useState(false);
@@ -236,6 +239,33 @@ export default function Finance() {
     }
   };
   
+  const handleRecalculateHistoricalHpp = async () => {
+    if (!currentUser || !isOwner) return;
+    setIsRecalculatingHpp(true);
+    try {
+      const res = await IntegrityService.recalculateHistoricalTransactionHpp({
+        userId: currentUser.userId,
+        role: currentUser.role,
+        deviceId
+      });
+      if (res.updatedTransactions > 0) {
+        addToast(
+          `Berhasil merekalkulasi ${res.updatedItems} item pada ${res.updatedTransactions} transaksi lama sesuai konversi satuan & WAC!`,
+          'success'
+        );
+      } else {
+        addToast(
+          `Semua ${res.totalChecked} transaksi sudah menggunakan HPP konversi satuan yang akurat.`,
+          'info'
+        );
+      }
+    } catch (err: any) {
+      addToast(err.message || 'Gagal melakukan rekalkulasi HPP transaksi.', 'error');
+    } finally {
+      setIsRecalculatingHpp(false);
+    }
+  };
+
   const balances = useLiveQuery(async () => {
     return await FinanceService.getLedgerBalances();
   });
@@ -260,8 +290,13 @@ export default function Finance() {
       totalRevenue += Number(tx.total || 0);
       if (tx.items) {
         for (const item of tx.items) {
-          const itemHpp = item.hppSnapshot || 0;
-          totalHpp += (item.quantity * itemHpp);
+          const itemHpp = Number(item.hppSnapshot || 0);
+          if (item.isBundle) {
+            // For bundles, hppSnapshot already equals total HPP across item.quantity
+            totalHpp += itemHpp;
+          } else {
+            totalHpp += (Number(item.quantity || 0) * itemHpp);
+          }
         }
       }
     }
@@ -388,9 +423,23 @@ export default function Finance() {
                 Kalkulasi Laba Bersih riil: Laba Kotor dikurangi Kerugian Stok (Mortalitas Ikan Mati & Barang Rusak).
               </p>
             </div>
-            <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-1 bg-slate-100 text-slate-700 rounded-lg">
-              Prinsip Akuntansi POS
-            </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              {isOwner && (
+                <button
+                  type="button"
+                  onClick={handleRecalculateHistoricalHpp}
+                  disabled={isRecalculatingHpp}
+                  className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-xl transition-all disabled:opacity-50 cursor-pointer"
+                  title="Perbaiki HPP Snapshot transaksi lama agar sesuai konversi satuan & WAC terbaru"
+                >
+                  <RefreshCw size={12} className={isRecalculatingHpp ? 'animate-spin' : ''} />
+                  {isRecalculatingHpp ? 'Merekalkulasi...' : 'Rekalkulasi HPP Transaksi'}
+                </button>
+              )}
+              <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-1 bg-slate-100 text-slate-700 rounded-lg">
+                Prinsip Akuntansi POS
+              </span>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

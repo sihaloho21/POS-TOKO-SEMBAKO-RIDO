@@ -780,14 +780,17 @@ export default function TransactionHistory() {
                       {it.quantity} {it.unit} @ Rp {it.unitPrice.toLocaleString()}
                     </div>
 
-                    {!it.isBundle && isOwner && it.hppSnapshot !== undefined && (
-                      <div className="flex justify-between items-center text-[10px] text-slate-500 font-medium mt-1">
-                        <span>HPP Snapshot: Rp {it.hppSnapshot.toLocaleString()}/{it.unit}</span>
-                        <span className="text-emerald-700 font-bold">
-                          Laba: Rp {(it.subtotal - (it.quantity * it.hppSnapshot)).toLocaleString()}
-                        </span>
-                      </div>
-                    )}
+                    {!it.isBundle && isOwner && it.hppSnapshot !== undefined && (() => {
+                      const itemLaba = it.subtotal - (it.quantity * it.hppSnapshot);
+                      return (
+                        <div className="flex justify-between items-center text-[10px] text-slate-500 font-medium mt-1">
+                          <span>HPP Snapshot: Rp {it.hppSnapshot.toLocaleString()}/{it.unit}</span>
+                          <span className={`font-bold ${itemLaba >= 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
+                            Laba: Rp {itemLaba.toLocaleString()}
+                          </span>
+                        </div>
+                      );
+                    })()}
 
                     {/* Bundle Breakdown: Kasir sees contents, Owner sees breakdown and HPP */}
                     {hasBundleSnapshot && (
@@ -807,14 +810,17 @@ export default function TransactionHistory() {
                             </div>
                           ))}
                         </div>
-                        {isOwner && it.hppSnapshot && (
-                          <div className="flex justify-between items-center pt-1 border-t border-dashed border-slate-200 text-[10px] text-slate-500 font-semibold">
-                            <span>Total HPP Paket: Rp {it.hppSnapshot.toLocaleString()}</span>
-                            <span className="text-emerald-700 font-bold">
-                              Laba: Rp {(it.subtotal - it.hppSnapshot).toLocaleString()}
-                            </span>
-                          </div>
-                        )}
+                        {isOwner && it.hppSnapshot && (() => {
+                          const bundleLaba = it.subtotal - it.hppSnapshot;
+                          return (
+                            <div className="flex justify-between items-center pt-1 border-t border-dashed border-slate-200 text-[10px] text-slate-500 font-semibold">
+                              <span>Total HPP Paket: Rp {it.hppSnapshot.toLocaleString()}</span>
+                              <span className={`font-bold ${bundleLaba >= 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
+                                Laba: Rp {bundleLaba.toLocaleString()}
+                              </span>
+                            </div>
+                          );
+                        })()}
                       </div>
                     )}
                   </div>

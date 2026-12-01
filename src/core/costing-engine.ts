@@ -1,9 +1,8 @@
 import { db } from './database';
 import type { Product, ProductCost, StockMovement } from './types';
 import { AuditEngine } from './audit-engine';
-import { cloudSetDoc, cloudUpdateDoc } from './firestore-realtime';
-import { StockService } from './services/stock-service';
 import { v4 as uuidv4 } from 'uuid';
+import { cloudSetDoc, cloudUpdateDoc } from './firestore-realtime';
 
 export interface WacCalculationParams {
   productId: string;
@@ -52,19 +51,17 @@ export class CostingEngine {
 
     if (typeof productIdOrParams === 'object') {
       productId = productIdOrParams.productId;
-      purchaseQty = Number(productIdOrParams.purchaseQty) || 0;
-      purchasePrice = Number(productIdOrParams.purchasePrice) || 0;
-      discountPerUnit = Number(productIdOrParams.discountPerUnit) || 0;
-      additionalCostAllocated = Number(
-        productIdOrParams.additionalCostTotal ??
-        (productIdOrParams.additionalCostPerUnit ? productIdOrParams.additionalCostPerUnit * purchaseQty : 0)
-      ) || 0;
+      purchaseQty = productIdOrParams.purchaseQty;
+      purchasePrice = productIdOrParams.purchasePrice;
+      discountPerUnit = productIdOrParams.discountPerUnit || 0;
+      additionalCostAllocated = productIdOrParams.additionalCostTotal || 
+        (productIdOrParams.additionalCostPerUnit ? productIdOrParams.additionalCostPerUnit * purchaseQty : 0);
     } else {
       productId = productIdOrParams;
-      purchaseQty = Number(legacyQty) || 0;
-      purchasePrice = Number(legacyPrice) || 0;
-      discountPerUnit = Number(legacyDiscount) || 0;
-      additionalCostAllocated = Number(legacyAdditionalCost) || 0;
+      purchaseQty = legacyQty || 0;
+      purchasePrice = legacyPrice || 0;
+      discountPerUnit = legacyDiscount || 0;
+      additionalCostAllocated = legacyAdditionalCost || 0;
     }
 
     const product = await db.products.get(productId);
@@ -72,53 +69,68 @@ export class CostingEngine {
     
     if (!product) throw new Error('Product not found');
     
-    const derivedStock = await StockService.getDerivedStock(productId);
-    const currentStock = Math.max(0, derivedStock); // Ignore negative stock for HPP calculation
-    const currentHpp = cost?.hpp ?? product.hpp ?? 0;
-
-    // Never alter existing WAC if incoming purchase qty is not positive
-    if (!(purchaseQty > 0)) {
-      return currentHpp;
-    }
+    const currentStock = Math.max(0, product.stock); // Ignore negative stock for HPP calculation
+    const currentHpp = cost?.hpp || product.hpp || 0;
     
     // Effective Purchase Cost accounts for discount and capitalized additional cost
     const effectiveUnitPrice = Math.max(0, purchasePrice - discountPerUnit);
-    const effectivePurchaseCost = Math.max(0, (purchaseQty * effectiveUnitPrice) + additionalCostAllocated);
+    const effectivePurchaseCost = (purchaseQty * effectiveUnitPrice) + additionalCostAllocated;
 
     if (currentStock === 0) {
-      return Math.round(effectivePurchaseCost / purchaseQty);
+      const unitCost = purchaseQty > 0 ? Math.round(effectivePurchaseCost / purchaseQty) : effectiveUnitPrice;
+      return unitCost;
     }
     
     const oldStockValue = currentStock * currentHpp;
     const totalNewStock = currentStock + purchaseQty;
     
-    if (!(totalNewStock > 0)) {
-      return currentHpp;
+    if (totalNewStock <= 0) {
+      return effectiveUnitPrice;
     }
     
     const newWac = (oldStockValue + effectivePurchaseCost) / totalNewStock;
-    return Number.isFinite(newWac) ? Math.round(newWac) : currentHpp; // Rounding for financial ledger simplicity
+    return Math.round(newWac); // Rounding for financial ledger simplicity
   }
 
   /**
-   * Updates HPP in database and synchronizes with product document.
+   * Updates HPP in database, auto-updates derived conversion rule HPPs (unless manually locked),
+   * and synchronizes with product document & Cloud Firestore.
    */
   static async updateHpp(productId: string, newHpp: number): Promise<void> {
-    if (!Number.isFinite(newHpp) || newHpp < 0) {
-      throw new Error('Nilai HPP/WAC tidak valid.');
-    }
-    const safeHpp = Math.round(newHpp);
     const timestamp = new Date().toISOString();
-    await cloudSetDoc('productCosts', productId, {
+    const costRecord = {
       productId,
-      hpp: safeHpp,
+      hpp: newHpp,
       updatedAt: timestamp
-    });
+    };
+    await db.productCosts.put(costRecord);
+    cloudSetDoc('productCosts', productId, costRecord).catch(() => {});
+
+    const product = await db.products.get(productId);
+    let updatedRules = product?.conversionRules;
+    if (product && Array.isArray(product.conversionRules) && product.conversionRules.length > 0) {
+      updatedRules = product.conversionRules.map(rule => {
+        if (rule.isHppManual) return rule;
+        if (rule.hpp !== undefined || rule.factor > 0) {
+          return {
+            ...rule,
+            hpp: Math.round(newHpp * (rule.factor || 1)),
+            isHppManual: false
+          };
+        }
+        return rule;
+      });
+    }
+
+    const updates: Partial<Product> = {
+      hpp: newHpp,
+      updatedAt: timestamp,
+      ...(updatedRules ? { conversionRules: updatedRules } : {})
+    };
+
     // Keep cached product document in sync with the new WAC/HPP
-    await cloudUpdateDoc('products', productId, {
-      hpp: safeHpp,
-      updatedAt: timestamp
-    });
+    await db.products.update(productId, updates);
+    cloudUpdateDoc('products', productId, updates).catch(() => {});
   }
 
   /**
@@ -139,7 +151,6 @@ export class CostingEngine {
 
     const costDoc = await db.productCosts.get(productId);
     const currentWac = costDoc?.hpp ?? product.hpp ?? 0;
-    const derivedStock = await StockService.getDerivedStock(productId);
 
     const events: WacSourceEvent[] = [];
 
@@ -149,7 +160,7 @@ export class CostingEngine {
       .first();
 
     if (openingMovement) {
-      const openingCost = openingMovement.costSnapshot ?? product.hpp ?? 0;
+      const openingCost = openingMovement.costSnapshot || product.hpp || 0;
       events.push({
         eventId: openingMovement.stockMovementId,
         eventType: 'OPENING_BALANCE',
@@ -178,10 +189,10 @@ export class CostingEngine {
       const purchaseItem = purchase?.items?.find(it => it.productId === productId);
       const supplierName = purchase?.supplierId ? supMap.get(purchase.supplierId) || 'Supplier Mitra' : 'Supplier';
 
-      const unitCost = pm.costSnapshot ?? purchaseItem?.purchasePrice ?? product.hpp ?? 0;
+      const unitCost = pm.costSnapshot || purchaseItem?.purchasePrice || product.hpp;
       const discount = purchaseItem?.discount || 0;
       const qty = pm.baseQty || pm.qty;
-      const effectiveCost = purchaseItem?.total ?? Math.max(0, (qty * unitCost) - discount);
+      const effectiveCost = purchaseItem?.total || (qty * (unitCost - discount));
 
       events.push({
         eventId: pm.stockMovementId,
@@ -191,7 +202,7 @@ export class CostingEngine {
         unitCost,
         discountPerUnit: discount,
         effectiveCost,
-        wacResult: pm.costSnapshot ?? unitCost,
+        wacResult: pm.costSnapshot || unitCost,
         referenceId: purchase?.invoiceNumber ? `#${purchase.invoiceNumber}` : pm.referenceId,
         supplierName,
         notes: pm.reason || `Penerimaan Pembelian Supplier (${supplierName})`,
@@ -227,7 +238,7 @@ export class CostingEngine {
     return {
       product,
       currentWac,
-      currentStock: derivedStock,
+      currentStock: product.stock,
       events
     };
   }
@@ -294,7 +305,7 @@ export class CostingEngine {
     });
 
     // 3. Record an entry in stock movement ledger to preserve cost event continuity
-    await cloudSetDoc('stockMovements', auditRef, {
+    await db.stockMovements.add({
       stockMovementId: auditRef,
       productId: params.productId,
       referenceId: auditRef,

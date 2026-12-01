@@ -96,6 +96,8 @@ export interface UnitHierarchyItem {
   nextUnit?: string;
   isBase: boolean;
   price?: number;
+  hpp?: number;
+  isHppManual?: boolean;
   barcode?: string;
 }
 
@@ -136,6 +138,8 @@ export function calculateUnitHierarchy(
       nextUnit,
       isBase: false,
       price: current.price,
+      hpp: current.hpp,
+      isHppManual: current.isHppManual,
       barcode: current.barcode
     });
   }

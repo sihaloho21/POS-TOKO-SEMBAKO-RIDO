@@ -18,6 +18,8 @@ export interface UnitConversion {
   toUnit: string;
   factor: number; 
   price?: number; // Harga jual khusus untuk satuan ini (misal: 1 BUNGKUS = Rp 24.000 walau base BATANG Rp 1.500)
+  hpp?: number; // WAC / HPP khusus untuk satuan ini (opsional, jika kosong otomatis dihitung dari HPP base * factor)
+  isHppManual?: boolean; // Penanda apakah HPP satuan ini di-override manual oleh Owner
   barcode?: string; // Barcode khusus untuk kemasan satuan ini (misal barcode di bungkus rokok)
 }
 
