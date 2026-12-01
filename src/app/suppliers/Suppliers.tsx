@@ -48,7 +48,6 @@ export default function Suppliers({ onNavigate }: SuppliersProps) {
   const [editingSupplier, setEditingSupplier] = useState<Supplier | undefined>(undefined);
   const [selectedDetailSupplier, setSelectedDetailSupplier] = useState<Supplier | null>(null);
   const [deletingSupplier, setDeletingSupplier] = useState<Supplier | null>(null);
-  const [isSeeding, setIsSeeding] = useState(false);
 
   // Live queries
   const allSuppliers = useLiveQuery(() => db.suppliers.toArray(), []) || [];
@@ -125,23 +124,6 @@ export default function Suppliers({ onNavigate }: SuppliersProps) {
     ? Math.round(Object.values(reliabilityMap).reduce((a, b) => a + b.reliabilityScore, 0) / Object.values(reliabilityMap).length)
     : 0;
 
-  const handleSeedSamples = async () => {
-    if (!currentUser) return;
-    setIsSeeding(true);
-    try {
-      const seeded = await SupplierService.seedSampleSuppliersIfEmpty(currentUser.userId);
-      if (seeded) {
-        addToast('Berhasil memuat 6 data supplier sembako & ikan sampel!', 'success');
-      } else {
-        addToast('Database supplier sudah memiliki data.', 'info');
-      }
-    } catch (err: any) {
-      addToast(err.message || 'Gagal memuat data sampel', 'error');
-    } finally {
-      setIsSeeding(false);
-    }
-  };
-
   const handleDeleteConfirm = async () => {
     if (!deletingSupplier || !currentUser) return;
     try {
@@ -174,17 +156,6 @@ export default function Suppliers({ onNavigate }: SuppliersProps) {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {allSuppliers.length === 0 && (
-            <button
-              onClick={handleSeedSamples}
-              disabled={isSeeding}
-              className="flex items-center gap-2 px-4 py-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl font-bold text-xs uppercase tracking-wider transition-all disabled:opacity-50"
-            >
-              <Sparkles size={16} />
-              {isSeeding ? 'Memuat...' : 'Muat Supplier Sampel'}
-            </button>
-          )}
-
           <button
             onClick={() => {
               setEditingSupplier(undefined);
@@ -350,19 +321,9 @@ export default function Suppliers({ onNavigate }: SuppliersProps) {
             <p className="text-xs text-slate-400 font-medium max-w-sm mx-auto mb-6">
               {search || statusFilter !== 'ALL'
                 ? 'Tidak ada supplier yang sesuai dengan kata kunci pencarian atau filter Anda.'
-                : 'Mulai dengan menambahkan distributor kulakan sembako atau ikan Anda, atau gunakan data sampel.'}
+                : 'Mulai dengan menambahkan distributor kulakan sembako atau ikan Anda.'}
             </p>
             <div className="flex items-center justify-center gap-3">
-              {allSuppliers.length === 0 && (
-                <button
-                  onClick={handleSeedSamples}
-                  disabled={isSeeding}
-                  className="px-5 py-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl font-black text-xs uppercase tracking-wider transition-all"
-                >
-                  <Sparkles size={16} className="inline mr-1.5" />
-                  Isi Supplier Sampel
-                </button>
-              )}
               <button
                 onClick={() => {
                   setEditingSupplier(undefined);

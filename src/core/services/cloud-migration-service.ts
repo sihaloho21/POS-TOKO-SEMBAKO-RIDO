@@ -14,6 +14,10 @@ export class CloudMigrationService {
 
   private static readonly SYNC_MAPPINGS: { name: string; idField: string }[] = [
     { name: 'products', idField: 'productId' },
+    { name: 'productCosts', idField: 'productId' },
+    { name: 'stockMovements', idField: 'stockMovementId' },
+    { name: 'purchases', idField: 'purchaseId' },
+    { name: 'stockOpnames', idField: 'opnameId' },
     { name: 'transactions', idField: 'transactionId' },
     { name: 'customers', idField: 'customerId' },
     { name: 'shifts', idField: 'shiftId' },
@@ -55,8 +59,17 @@ export class CloudMigrationService {
         const table = (localDb as any)[colName];
         if (!table) continue;
 
-        // 1. PULL: Fetch all cloud documents from Firestore
+        // 1. PULL & PRUNE: Fetch all cloud documents from Firestore and reconcile against pending local queue
         try {
+          const queueItems = await localDb.syncQueue.where('entityType').equals(colName).toArray();
+          const activePending = queueItems.filter((p: any) => p.status !== 'SYNCED');
+          const pendingDeleteIds = new Set<string>(
+            activePending.filter((p: any) => p.action === 'DELETE').map((p: any) => String(p.entityId))
+          );
+          const pendingUpsertIds = new Set<string>(
+            activePending.filter((p: any) => p.action !== 'DELETE' && p.entityId).map((p: any) => String(p.entityId))
+          );
+
           const colRef = collection(firestoreDb, colName);
           const snap = await getDocs(colRef);
           const cloudDocs: any[] = [];
@@ -64,15 +77,20 @@ export class CloudMigrationService {
 
           snap.forEach((d) => {
             const data = d.data();
-            const recordId = data[idField] || data.id || d.id;
+            const recordId = String(data[idField] || data.id || d.id);
+            cloudIdSet.add(recordId);
+            cloudIdSet.add(d.id);
+
+            // Never overwrite local pending deletions or pending local edits
+            if (pendingDeleteIds.has(recordId) || pendingDeleteIds.has(d.id)) return;
+            if (pendingUpsertIds.has(recordId) || pendingUpsertIds.has(d.id)) return;
+
             const fullItem = {
               ...data,
               id: d.id,
               [idField]: recordId
             };
             cloudDocs.push(fullItem);
-            cloudIdSet.add(recordId);
-            cloudIdSet.add(d.id);
           });
 
           // Mirror cloud docs into local Dexie
@@ -81,16 +99,17 @@ export class CloudMigrationService {
             totalDownloaded += cloudDocs.length;
           }
 
-          // 2. PUSH: If local has items not yet in Cloud, upload them
+          // Prune stale local records that were deleted in Cloud (and are not queued for offline CREATE/UPDATE)
           const localItems = await table.toArray();
-          const itemsToUpload = localItems.filter((item: any) => {
-            const id = item[idField] || item.id;
-            return id && !cloudIdSet.has(id);
-          });
+          const staleLocalIds = localItems
+            .filter((item: any) => {
+              const id = String(item[idField] || item.id || '');
+              return id && !cloudIdSet.has(id) && !pendingUpsertIds.has(id);
+            })
+            .map((item: any) => item[idField] || item.id);
 
-          if (itemsToUpload.length > 0) {
-            const uploaded = await this.batchUploadCollection(colName, itemsToUpload, idField);
-            totalUploaded += uploaded;
+          if (staleLocalIds.length > 0) {
+            await table.bulkDelete(staleLocalIds).catch((e: any) => console.warn(`bulkDelete notice for ${colName}:`, e));
           }
         } catch (colErr: any) {
           console.warn(`Sinkronisasi koleksi [${colName}] notice:`, colErr?.message || colErr);
@@ -98,7 +117,7 @@ export class CloudMigrationService {
       }
 
       localStorage.setItem(this.MIGRATION_FLAG_KEY, 'true');
-      console.log(`✅ Sinkronisasi Selesai: ${totalDownloaded} data diunduh dari cloud, ${totalUploaded} data lokal diunggah.`);
+      console.log(`✅ Sinkronisasi Selesai: ${totalDownloaded} data disinkronkan dari cloud.`);
       return { success: true, totalDownloaded, totalUploaded };
     } catch (err: any) {
       console.warn('Notice during bi-directional sync:', err?.message || err);

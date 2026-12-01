@@ -23,6 +23,12 @@ export interface UnitConversion {
 
 export type ConversionRule = UnitConversion;
 
+export interface QtyPriceTier {
+  unit: string;  // Satuan target (misal: BATANG, PCS, BUNGKUS)
+  qty: number;   // Jumlah pembelian pada tingkatan ini (harus > 1, misal: 3, 4, 6)
+  price: number; // Total harga jual paket dalam Rupiah untuk qty tersebut (misal: 5000)
+}
+
 export interface Product {
   productId: string;
   sku?: string;
@@ -33,6 +39,7 @@ export interface Product {
   baseUnit: string; 
   saleUnits: string[]; 
   conversionRules: UnitConversion[];
+  qtyPriceTiers?: QtyPriceTier[];
   normalPrice: number;
   hpp: number;
   resellerCashRule?: { discountPercent: number };
@@ -131,6 +138,8 @@ export interface TransactionItem {
   discount: number;
   netPrice: number;
   subtotal: number;
+  appliedTierLabel?: string;
+  tierSavings?: number;
   hppSnapshot?: number; 
   isBundle?: boolean;
   isConsignment?: boolean;

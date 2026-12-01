@@ -2,49 +2,20 @@ import { db } from '@/core/database';
 import type { PayrollRecord, BonusCategory, PayrollBonusItem, FinanceEvent } from '@/core/types';
 import { cloudSetDoc, cloudDeleteDoc, cloudUpdateDoc } from '@/core/firestore-realtime';
 
-export const DEFAULT_BONUS_CATEGORIES: Array<{ name: string; description: string }> = [
-  { name: 'Bonus Kebersihan', description: 'Kerapian, kebersihan lapak & lingkungan toko' },
-  { name: 'Bonus Penjualan Ikan', description: 'Insentif penjualan & penanganan ikan basah' },
-  { name: 'Bonus Penjualan Digital', description: 'Komisi transaksi produk digital & PPOB' },
-  { name: 'Bonus Disiplin', description: 'Presensi tepat waktu, nihil keterlambatan & kepatuhan SOP' },
-  { name: 'Bonus Lembur', description: 'Kompensasi jam kerja ekstra saat pembongkaran muatan atau jam sibuk' },
-];
+export const DEFAULT_BONUS_CATEGORIES: Array<{ name: string; description: string }> = [];
 
 export class PayrollService {
   /**
-   * Seed default bonus categories to both local database and Cloud Firestore if none exist yet.
+   * Auto-seeding disabled: bonus categories are only created when explicitly input by Owner/Admin.
    */
   static async ensureDefaultBonusCategories(): Promise<void> {
-    try {
-      const count = await db.bonusCategories.count();
-      if (count === 0) {
-        const now = new Date().toISOString();
-        const initialCategories: BonusCategory[] = DEFAULT_BONUS_CATEGORIES.map((item, idx) => ({
-          id: `bonus-cat-${idx + 1}`,
-          name: item.name,
-          description: item.description,
-          isSystem: true,
-          isActive: true,
-          createdAt: now,
-          updatedAt: now
-        }));
-        await db.bonusCategories.bulkPut(initialCategories);
-
-        // Upload default categories directly to Cloud Firestore
-        for (const cat of initialCategories) {
-          await cloudSetDoc('bonusCategories', cat.id, cat);
-        }
-      }
-    } catch (err) {
-      console.warn('Failed to ensure default bonus categories:', err);
-    }
+    return;
   }
 
   /**
    * Get all active bonus categories for selection in forms
    */
   static async getActiveBonusCategories(): Promise<BonusCategory[]> {
-    await this.ensureDefaultBonusCategories();
     return await db.bonusCategories.filter(c => c.isActive).toArray();
   }
 
@@ -52,7 +23,6 @@ export class PayrollService {
    * Get all bonus categories (including disabled ones) for management
    */
   static async getAllBonusCategories(): Promise<BonusCategory[]> {
-    await this.ensureDefaultBonusCategories();
     return await db.bonusCategories.toArray();
   }
 
@@ -105,18 +75,12 @@ export class PayrollService {
   }
 
   /**
-   * Delete category (only non-system or deactivates if in use)
+   * Delete category cleanly from Cloud & Local
    */
   static async deleteCategory(id: string): Promise<void> {
     const cat = await db.bonusCategories.get(id);
     if (!cat) return;
-    if (cat.isSystem) {
-      // Just deactivate system categories rather than hard delete
-      const updatedAt = new Date().toISOString();
-      await cloudUpdateDoc('bonusCategories', id, { isActive: false, updatedAt });
-    } else {
-      await cloudDeleteDoc('bonusCategories', id);
-    }
+    await cloudDeleteDoc('bonusCategories', id);
   }
 
   /**
@@ -339,31 +303,8 @@ export class PayrollService {
         });
       }
 
-      // 3. Jika belum ada data transaksi spesifik di periode ini (misal di awal bulan), berikan rekomendasi bonus standar
-      if (results.length === 0) {
-        results.push({
-          categoryId: 'bonus-cat-1',
-          categoryName: 'Bonus Kebersihan',
-          amount: 50000,
-          notes: 'Rekomendasi standar kebersihan toko & lingkungan'
-        });
-        results.push({
-          categoryId: 'bonus-cat-4',
-          categoryName: 'Bonus Disiplin',
-          amount: 50000,
-          notes: 'Rekomendasi standar presensi & kedisiplinan kerja'
-        });
-      }
-
     } catch (err) {
       console.warn('Gagal menghitung otomatis bonus kinerja:', err);
-      // Fallback
-      results.push({
-        categoryId: 'bonus-cat-4',
-        categoryName: 'Bonus Disiplin',
-        amount: 50000,
-        notes: 'Bonus standar operasional toko'
-      });
     }
 
     return results;

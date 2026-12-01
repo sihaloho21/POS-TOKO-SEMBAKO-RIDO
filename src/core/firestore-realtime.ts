@@ -104,41 +104,47 @@ export function useFirestoreCollection<T = any>(
             items.push(fullItem);
             snapshotIds.add(recordId);
           });
-          // Filter out items that are currently pending DELETE in sync queue
-          // to prevent them from "reappearing" before the sync engine finishes.
-          localDb.syncQueue.where('entityType').equals(collectionName).toArray().then(async (pendingItems) => {
+          // Preserve active unsynced local CREATE/UPDATE/DELETE operations in syncQueue
+          // so stale cloud snapshots never overwrite or resurrect pending local edits.
+          localDb.syncQueue.where('entityType').equals(collectionName).toArray().then(async (queueItems) => {
+            const activePending = queueItems.filter(p => p.status !== 'SYNCED');
             const pendingDeleteIds = new Set(
-              pendingItems.filter(p => p.action === 'DELETE').map(p => p.entityId)
+              activePending.filter(p => p.action === 'DELETE').map(p => String(p.entityId))
             );
-            
-            const filteredItems = items.filter((item: any) => {
-              const id = item[idField] || item.id;
-              return !pendingDeleteIds.has(id);
-            });
+            const pendingUpsertMap = new Map<string, any>();
+            for (const p of activePending) {
+              if (p.action !== 'DELETE' && p.entityId) {
+                pendingUpsertMap.set(String(p.entityId), p.payload);
+              }
+            }
 
-            // Set UI data with deleted items strictly excluded
-            setData(filteredItems);
-            setLoading(false);
+            const table = syncToLocal && localDb[collectionName as keyof typeof localDb]
+              ? (localDb as any)[collectionName]
+              : null;
 
-            // Mirror into local Dexie for seamless offline backup
-            if (syncToLocal && localDb[collectionName as keyof typeof localDb]) {
-              const table = (localDb as any)[collectionName];
+            const existingLocalItems: any[] = table ? await table.toArray().catch(() => []) : [];
+            const existingLocalMap = new Map<string, any>();
+            for (const li of existingLocalItems) {
+              const lid = String(li[idField] || li.id || '');
+              if (lid) existingLocalMap.set(lid, li);
+            }
 
-              // 1. Upsert filtered items from cloud snapshot
-              if (filteredItems.length > 0) {
-                await table.bulkPut(filteredItems).catch(() => {});
+            // Upsert only non-pending cloud items into local Dexie
+            if (table) {
+              const cloudSafeToMirror = items.filter((item: any) => {
+                const id = String(item[idField] || item.id);
+                return !pendingDeleteIds.has(id) && !pendingUpsertMap.has(id);
+              });
+              if (cloudSafeToMirror.length > 0) {
+                await table.bulkPut(cloudSafeToMirror).catch(() => {});
               }
 
-              // 2. Identify and remove local records that no longer exist in Cloud
-              const snapshotIds = new Set(filteredItems.map((item: any) => item[idField] || item.id));
-              const localItems: any[] = await table.toArray();
-              const pendingIds = new Set(pendingItems.map(p => p.entityId));
-
-              const idsToRemove = localItems
+              // Remove local records that no longer exist in Cloud (and are not pending)
+              const cloudIdSet = new Set(items.map((item: any) => String(item[idField] || item.id)));
+              const idsToRemove = existingLocalItems
                 .filter((li: any) => {
-                  const id = li[idField] || li.id;
-                  // Remove if not in Cloud AND not pending creation/update locally
-                  return !snapshotIds.has(id) && !pendingIds.has(id);
+                  const id = String(li[idField] || li.id);
+                  return !cloudIdSet.has(id) && !pendingUpsertMap.has(id) && !pendingDeleteIds.has(id);
                 })
                 .map((li: any) => li[idField] || li.id);
 
@@ -146,6 +152,32 @@ export function useFirestoreCollection<T = any>(
                 await table.bulkDelete(idsToRemove).catch(() => {});
               }
             }
+
+            // Merge cloud items with any active local pending edits/creations
+            const mergedMap = new Map<string, any>();
+            for (const item of items) {
+              const id = String((item as any)[idField] || (item as any).id);
+              if (pendingDeleteIds.has(id)) continue;
+              if (pendingUpsertMap.has(id)) {
+                const localOrPending = existingLocalMap.get(id) || pendingUpsertMap.get(id);
+                mergedMap.set(id, { ...(item as any), ...localOrPending, [idField]: id });
+              } else {
+                mergedMap.set(id, item);
+              }
+            }
+
+            // Also include locally created items not yet reflected in cloud snapshot
+            for (const [pendingId, pendingPayload] of pendingUpsertMap.entries()) {
+              if (!pendingDeleteIds.has(pendingId) && !mergedMap.has(pendingId)) {
+                const localItem = existingLocalMap.get(pendingId) || pendingPayload;
+                if (localItem) {
+                  mergedMap.set(pendingId, { ...localItem, [idField]: pendingId });
+                }
+              }
+            }
+
+            setData(Array.from(mergedMap.values()));
+            setLoading(false);
           }).catch(() => {
             setData(items);
             setLoading(false);
@@ -219,12 +251,53 @@ export function useFirestoreDoc<T = any>(collectionName: string, docId?: string 
 
 async function addToSyncQueue(entityType: string, entityId: string, action: 'CREATE' | 'UPDATE' | 'DELETE', payload: any) {
   const timestamp = new Date().toISOString();
+  const normalizedId = String(entityId);
   try {
+    // Coalesce any PENDING or FAILED queue entries for the same entity so stale retries
+    // never overwrite newer edits out of order (e.g. old product/WAC snapshots).
+    const existingForEntity = await localDb.syncQueue
+      .where('entityType')
+      .equals(entityType)
+      .filter(q => String(q.entityId) === normalizedId && (q.status === 'PENDING' || q.status === 'FAILED'))
+      .toArray();
+
+    existingForEntity.sort((a, b) => (a.queueId || 0) - (b.queueId || 0));
+
+    let finalAction: 'CREATE' | 'UPDATE' | 'DELETE' = action;
+    let finalPayload = payload;
+
+    if (existingForEntity.length > 0) {
+      if (action === 'DELETE') {
+        finalPayload = null;
+      } else {
+        const hadCreate = existingForEntity.some(q => q.action === 'CREATE');
+        if (hadCreate && action === 'UPDATE') {
+          finalAction = 'CREATE';
+        }
+        let merged: any = {};
+        let hasObjectBase = false;
+        for (const prev of existingForEntity) {
+          if (prev.action !== 'DELETE' && prev.payload && typeof prev.payload === 'object') {
+            merged = { ...merged, ...prev.payload };
+            hasObjectBase = true;
+          }
+        }
+        if (payload && typeof payload === 'object') {
+          finalPayload = hasObjectBase ? { ...merged, ...payload } : payload;
+        }
+      }
+
+      const idsToDelete = existingForEntity.map(q => q.queueId!).filter(Boolean);
+      if (idsToDelete.length > 0) {
+        await localDb.syncQueue.bulkDelete(idsToDelete);
+      }
+    }
+
     await localDb.syncQueue.add({
       entityType,
-      entityId,
-      action,
-      payload,
+      entityId: normalizedId,
+      action: finalAction,
+      payload: finalPayload,
       status: 'PENDING',
       retryCount: 0,
       createdAt: timestamp

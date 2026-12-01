@@ -1,9 +1,10 @@
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../database';
-import type { Purchase, PurchaseItem, StockMovement, FinanceEvent, SyncQueueItem, MoneyStorageId } from '../types';
+import type { Purchase, PurchaseItem, StockMovement, FinanceEvent, MoneyStorageId } from '../types';
 import { CostingEngine } from '../costing-engine';
 import { AuditEngine } from '../audit-engine';
 import { StockService } from './stock-service';
+import { ProductService } from './product-service';
 import { cloudSetDoc } from '../firestore-realtime';
 
 export class PurchaseService {
@@ -32,11 +33,13 @@ export class PurchaseService {
     const additionalCost = Math.max(0, params.additionalCost || 0);
     const allocation = params.additionalCostAllocation || 'CAPITALIZE_INTO_WAC';
 
-    // 1. Calculate items subtotal
+    // 1. Calculate items subtotal (discount is row-level discount, matching Purchases UI & ReceiptScannerModal)
     let itemsSubtotal = 0;
     for (const item of params.items) {
-      const effectiveUnitPrice = Math.max(0, item.purchasePrice - item.discount);
-      itemsSubtotal += (effectiveUnitPrice * item.quantity);
+      const qty = Math.max(0, Number(item.quantity) || 0);
+      const unitPrice = Math.max(0, Number(item.purchasePrice) || 0);
+      const rowDiscount = Math.max(0, Number(item.discount) || 0);
+      itemsSubtotal += Math.max(0, (unitPrice * qty) - rowDiscount);
     }
 
     const totalInvoice = itemsSubtotal + additionalCost;
@@ -44,8 +47,10 @@ export class PurchaseService {
     const additionalCostMappings: { productId: string; productName: string; allocatedCost: number }[] = [];
 
     for (const item of params.items) {
-      const effectiveUnitPrice = Math.max(0, item.purchasePrice - item.discount);
-      const itemSubtotal = effectiveUnitPrice * item.quantity;
+      const qty = Math.max(0, Number(item.quantity) || 0);
+      const unitPrice = Math.max(0, Number(item.purchasePrice) || 0);
+      const rowDiscount = Math.max(0, Number(item.discount) || 0);
+      const itemSubtotal = Math.max(0, (unitPrice * qty) - rowDiscount);
 
       // Allocate additional cost if Owner chose to capitalize into WAC
       let itemAdditionalCostShare = 0;
@@ -55,10 +60,12 @@ export class PurchaseService {
           : Math.round(additionalCost / params.items.length);
       }
 
+      const effectiveTotalItemCost = itemSubtotal + itemAdditionalCostShare;
+
       purchaseItems.push({
         ...item,
-        effectiveCost: effectiveUnitPrice + (item.quantity > 0 ? itemAdditionalCostShare / item.quantity : 0),
-        total: itemSubtotal + itemAdditionalCostShare
+        effectiveCost: qty > 0 ? Math.round(effectiveTotalItemCost / qty) : unitPrice,
+        total: effectiveTotalItemCost
       });
 
       const product = await db.products.get(item.productId);
@@ -70,18 +77,18 @@ export class PurchaseService {
         allocatedCost: itemAdditionalCostShare
       });
 
-      // 1. Calculate New WAC with effective purchase cost (accounting for discount & allocated additional cost)
-      let baseQty = item.quantity;
-      if (item.unit !== product.baseUnit) {
-        const conversion = product.conversionRules.find(r => r.toUnit === item.unit);
-        if (conversion) baseQty = item.quantity * conversion.factor;
-      }
+      // Convert quantity, purchase price, and discount into base-unit equivalents
+      const { baseQty: convertedBaseQty } = ProductService.convertToBaseUnit(product, qty, item.unit);
+      const baseQty = convertedBaseQty > 0 ? convertedBaseQty : qty;
+      const purchasePricePerBase = baseQty > 0 ? (unitPrice * qty) / baseQty : unitPrice;
+      const discountPerBase = baseQty > 0 ? rowDiscount / baseQty : 0;
 
+      // 1. Calculate New WAC with base-unit effective purchase cost
       const newWac = await CostingEngine.calculateNewWac({
         productId: item.productId,
         purchaseQty: baseQty,
-        purchasePrice: item.purchasePrice,
-        discountPerUnit: item.discount,
+        purchasePrice: purchasePricePerBase,
+        discountPerUnit: discountPerBase,
         additionalCostTotal: itemAdditionalCostShare
       });
       await CostingEngine.updateHpp(item.productId, newWac);
@@ -90,13 +97,13 @@ export class PurchaseService {
       await StockService.recordMovement({
         productId: item.productId,
         movementType: 'PURCHASE_IN',
-        qty: item.quantity,
+        qty,
         unit: item.unit,
         baseQty,
         referenceId: purchaseId,
         segmentId: product.productType === 'FISH' ? 'IKAN' : product.productType === 'FRUIT' ? 'BUAH' : 'WARUNG',
-        reason: `Penerimaan Pembelian Faktur #${params.invoiceNumber || purchaseId} (Diskon: Rp ${item.discount.toLocaleString()}${itemAdditionalCostShare > 0 ? `, Biaya Tambahan WAC: Rp ${itemAdditionalCostShare.toLocaleString()}` : ''})`,
-        costSnapshot: Math.round((itemSubtotal + itemAdditionalCostShare) / (baseQty || 1)),
+        reason: `Penerimaan Pembelian Faktur #${params.invoiceNumber || purchaseId} (Diskon: Rp ${rowDiscount.toLocaleString()}${itemAdditionalCostShare > 0 ? `, Biaya Tambahan WAC: Rp ${itemAdditionalCostShare.toLocaleString()}` : ''})`,
+        costSnapshot: baseQty > 0 ? Math.round(effectiveTotalItemCost / baseQty) : Math.round(purchasePricePerBase),
         userId: params.userId || 'SYSTEM',
         deviceId: params.deviceId || 'LOCAL',
         timestamp
@@ -114,8 +121,7 @@ export class PurchaseService {
       createdAt: timestamp
     };
 
-    await db.purchases.add(purchase);
-    await cloudSetDoc('purchases', purchaseId, purchase).catch(() => {});
+    await cloudSetDoc('purchases', purchaseId, purchase);
 
     // If SPAYLATER, create the bill and installments
     if (params.paymentStatus === 'SPAYLATER') {
@@ -129,7 +135,7 @@ export class PurchaseService {
       });
     }
 
-    await this.addToQueue('purchases', purchaseId, 'CREATE', purchase);
+    // purchases synced above via cloudSetDoc
 
     // 3. Handle additional cost audit and operational expense if chosen
     if (additionalCost > 0) {
@@ -148,9 +154,7 @@ export class PurchaseService {
             deviceId: params.deviceId,
             timestamp
           };
-          await db.financeEvents.add(expenseEvent);
-          await cloudSetDoc('financeEvents', expenseEvent.financeEventId, expenseEvent).catch(() => {});
-          await this.addToQueue('financeEvents', expenseEvent.financeEventId, 'CREATE', expenseEvent);
+          await cloudSetDoc('financeEvents', expenseEvent.financeEventId, expenseEvent);
         }
 
         await AuditEngine.log({
@@ -204,9 +208,7 @@ export class PurchaseService {
         deviceId: params.deviceId,
         timestamp
       };
-      await db.financeEvents.add(financeEvent);
-      await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent).catch(() => {});
-      await this.addToQueue('financeEvents', financeEvent.financeEventId, 'CREATE', financeEvent);
+      await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent);
     }
 
     // 5. Audit
@@ -252,13 +254,8 @@ export class PurchaseService {
       status: 'PAID'
     };
 
-    await db.purchases.update(params.purchaseId, { status: 'PAID' });
-    await cloudSetDoc('purchases', params.purchaseId, updatedPurchase).catch(() => {});
-    await db.financeEvents.add(financeEvent);
-    await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent).catch(() => {});
-
-    await this.addToQueue('purchases', params.purchaseId, 'UPDATE', updatedPurchase);
-    await this.addToQueue('financeEvents', financeEvent.financeEventId, 'CREATE', financeEvent);
+    await cloudSetDoc('purchases', params.purchaseId, updatedPurchase);
+    await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent);
 
     await AuditEngine.log({
       userId: params.userId,
@@ -270,18 +267,5 @@ export class PurchaseService {
       before: { status: purchase.status },
       after: { status: 'PAID', amount: purchase.total, storageId: params.moneyStorageId }
     });
-  }
-
-  private static async addToQueue(entityType: string, entityId: string, action: 'CREATE' | 'UPDATE' | 'DELETE', payload: any) {
-    const queueItem: SyncQueueItem = {
-      entityType,
-      entityId,
-      action,
-      payload,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: new Date().toISOString()
-    };
-    await db.syncQueue.add(queueItem);
   }
 }

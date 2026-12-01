@@ -15,29 +15,30 @@ export class CloudSyncService {
   private static isPulling = false;
 
   // Collections to synchronize from Firestore into IndexedDB
-  private static readonly SYNC_COLLECTIONS: { collectionName: string; localTable: string }[] = [
-    { collectionName: 'products', localTable: 'products' },
-    { collectionName: 'productCosts', localTable: 'productCosts' },
-    { collectionName: 'bundles', localTable: 'bundles' },
-    { collectionName: 'customers', localTable: 'customers' },
-    { collectionName: 'suppliers', localTable: 'suppliers' },
-    { collectionName: 'purchases', localTable: 'purchases' },
-    { collectionName: 'payLaterBills', localTable: 'payLaterBills' },
-    { collectionName: 'payLaterInstallments', localTable: 'payLaterInstallments' },
-    { collectionName: 'transactions', localTable: 'transactions' },
-    { collectionName: 'receivables', localTable: 'receivables' },
-    { collectionName: 'receivablePayments', localTable: 'receivablePayments' },
-    { collectionName: 'stockMovements', localTable: 'stockMovements' },
-    { collectionName: 'financeEvents', localTable: 'financeEvents' },
-    { collectionName: 'shifts', localTable: 'shifts' },
-    { collectionName: 'stockOpnames', localTable: 'stockOpnames' },
-    { collectionName: 'digitalServices', localTable: 'digitalServices' },
-    { collectionName: 'loyaltyEvents', localTable: 'loyaltyEvents' },
-    { collectionName: 'settings', localTable: 'settings' }
+  private static readonly SYNC_COLLECTIONS: { collectionName: string; localTable: string; idField: string }[] = [
+    { collectionName: 'products', localTable: 'products', idField: 'productId' },
+    { collectionName: 'productCosts', localTable: 'productCosts', idField: 'productId' },
+    { collectionName: 'bundles', localTable: 'bundles', idField: 'bundleId' },
+    { collectionName: 'customers', localTable: 'customers', idField: 'customerId' },
+    { collectionName: 'suppliers', localTable: 'suppliers', idField: 'supplierId' },
+    { collectionName: 'purchases', localTable: 'purchases', idField: 'purchaseId' },
+    { collectionName: 'payLaterBills', localTable: 'payLaterBills', idField: 'billId' },
+    { collectionName: 'payLaterInstallments', localTable: 'payLaterInstallments', idField: 'installmentId' },
+    { collectionName: 'transactions', localTable: 'transactions', idField: 'transactionId' },
+    { collectionName: 'receivables', localTable: 'receivables', idField: 'receivableId' },
+    { collectionName: 'receivablePayments', localTable: 'receivablePayments', idField: 'paymentId' },
+    { collectionName: 'stockMovements', localTable: 'stockMovements', idField: 'stockMovementId' },
+    { collectionName: 'financeEvents', localTable: 'financeEvents', idField: 'financeEventId' },
+    { collectionName: 'shifts', localTable: 'shifts', idField: 'shiftId' },
+    { collectionName: 'stockOpnames', localTable: 'stockOpnames', idField: 'opnameId' },
+    { collectionName: 'digitalServices', localTable: 'digitalServices', idField: 'serviceId' },
+    { collectionName: 'loyaltyEvents', localTable: 'loyaltyEvents', idField: 'loyaltyEventId' },
+    { collectionName: 'settings', localTable: 'settings', idField: 'id' }
   ];
 
   /**
-   * Pulls all collections from Firestore down into local IndexedDB using idempotent bulkPut.
+   * Pulls all collections from Firestore down into local IndexedDB using idempotent bulkPut,
+   * while protecting any unsynced local pending edits or deletions in syncQueue.
    */
   static async pullAllFromCloud(userId?: string, deviceId?: string): Promise<CloudPullStats> {
     if (this.isPulling) {
@@ -63,8 +64,17 @@ export class CloudSyncService {
     let grandTotal = 0;
 
     try {
-      for (const { collectionName, localTable } of this.SYNC_COLLECTIONS) {
+      for (const { collectionName, localTable, idField } of this.SYNC_COLLECTIONS) {
         try {
+          const queueItems = await localDb.syncQueue.where('entityType').equals(collectionName).toArray();
+          const activePending = queueItems.filter(q => q.status !== 'SYNCED');
+          const pendingDeleteIds = new Set(
+            activePending.filter(q => q.action === 'DELETE').map(q => String(q.entityId))
+          );
+          const pendingUpsertIds = new Set(
+            activePending.filter(q => q.action !== 'DELETE' && q.entityId).map(q => String(q.entityId))
+          );
+
           const colRef = collection(firestoreDb, collectionName);
           const snapshot = await getDocs(colRef);
           
@@ -74,7 +84,16 @@ export class CloudSyncService {
               const data = docSnap.data();
               // Clean cloud metadata
               const { syncStatus, serverTimestamp, ...cleanData } = data;
-              items.push(cleanData);
+              const recordId = String(cleanData[idField] || cleanData.id || docSnap.id);
+
+              if (pendingDeleteIds.has(recordId) || pendingDeleteIds.has(docSnap.id)) return;
+              if (pendingUpsertIds.has(recordId) || pendingUpsertIds.has(docSnap.id)) return;
+
+              items.push({
+                ...cleanData,
+                id: docSnap.id,
+                [idField]: recordId
+              });
             });
 
             // Upsert directly into local table
@@ -83,6 +102,8 @@ export class CloudSyncService {
               await table.bulkPut(items);
               breakdown[collectionName] = items.length;
               grandTotal += items.length;
+            } else {
+              breakdown[collectionName] = 0;
             }
           } else {
             breakdown[collectionName] = 0;

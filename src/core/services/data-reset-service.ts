@@ -2,7 +2,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { collection, doc, getDocs, writeBatch, deleteDoc } from 'firebase/firestore';
 import { db } from '../database';
 import { db as firestoreDb, auth } from '../../firebase/config';
-import { cloudDeleteDoc } from '../firestore-realtime';
+import { cloudDeleteDoc, cloudSetDoc, cloudUpdateDoc } from '../firestore-realtime';
 import { AuditEngine } from '../audit-engine';
 import { SyncEngine } from '../sync-engine';
 import { CloudAuthService } from './cloud-auth-service';
@@ -230,7 +230,9 @@ export class DataResetService {
           derived -= base;
         }
       }
-      await db.products.update(p.productId, { stock: Number(derived.toFixed(4)), updatedAt: new Date().toISOString() });
+      const nextStock = Number(derived.toFixed(4));
+      const now = new Date().toISOString();
+      await cloudUpdateDoc('products', p.productId, { stock: nextStock, updatedAt: now }).catch(() => {});
     }
 
     await AuditEngine.log({
@@ -292,7 +294,9 @@ export class DataResetService {
           derived -= base;
         }
       }
-      await db.products.update(p.productId, { stock: Number(derived.toFixed(4)), updatedAt: new Date().toISOString() });
+      const nextStock = Number(derived.toFixed(4));
+      const now = new Date().toISOString();
+      await cloudUpdateDoc('products', p.productId, { stock: nextStock, updatedAt: now }).catch(() => {});
     }
 
     await AuditEngine.log({
@@ -475,11 +479,11 @@ export class DataResetService {
       await cloudDeleteDoc('stockMovements', m.stockMovementId).catch(() => {});
     }
 
-    // 2. Reset fish procurement cycles in settings
-    await db.settings.put({
+    // 2. Reset fish procurement cycles in settings (Local + Cloud)
+    await cloudSetDoc('settings', 'fish_procurement_cycles', {
       id: 'fish_procurement_cycles',
       data: []
-    });
+    }).catch(() => {});
 
     await AuditEngine.log({
       userId,
@@ -765,7 +769,9 @@ export class DataResetService {
           derived -= base;
         }
       }
-      await db.products.update(prod.productId, { stock: Number(derived.toFixed(4)), updatedAt: new Date().toISOString() });
+      const nextStock = Number(derived.toFixed(4));
+      const now = new Date().toISOString();
+      await cloudUpdateDoc('products', prod.productId, { stock: nextStock, updatedAt: now }).catch(() => {});
     }
 
     await AuditEngine.log({
@@ -923,14 +929,15 @@ export class DataResetService {
       await cloudDeleteDoc('consignmentArrivals', a.id).catch(() => {});
     }
 
-    // Reset totalSold on all items
+    // Reset totalSold on all items (Local + Cloud)
     const allItems = await db.consignmentItems.toArray();
+    const resetTime = new Date().toISOString();
     for (const item of allItems) {
-      await db.consignmentItems.update(item.id, {
+      await cloudUpdateDoc('consignmentItems', item.id, {
         totalSold: 0,
-        lastSettlementAt: undefined,
-        updatedAt: new Date().toISOString()
-      });
+        lastSettlementAt: null,
+        updatedAt: resetTime
+      }).catch(() => {});
     }
 
     await AuditEngine.log({

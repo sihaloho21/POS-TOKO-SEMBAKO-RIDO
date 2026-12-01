@@ -1,6 +1,7 @@
 import { db } from '../database';
 import type { LoyaltySettingsConfig, MemberTierConfig } from '../types';
 import { AuditEngine } from '../audit-engine';
+import { cloudSetDoc } from '../firestore-realtime';
 
 export const LOYALTY_SETTINGS_ID = 'loyalty';
 
@@ -105,7 +106,7 @@ export class LoyaltySettingsService {
       updatedBy: userId
     };
 
-    await db.settings.put(updated);
+    await cloudSetDoc('settings', LOYALTY_SETTINGS_ID, updated);
 
     // Audit log
     await AuditEngine.log({
@@ -117,17 +118,6 @@ export class LoyaltySettingsService {
       referenceId: LOYALTY_SETTINGS_ID,
       before: current,
       after: updated
-    });
-
-    // Add to sync queue for Firestore replication
-    await db.syncQueue.add({
-      entityType: 'settings',
-      entityId: LOYALTY_SETTINGS_ID,
-      action: 'UPDATE',
-      payload: updated,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: timestamp
     });
 
     return updated;
@@ -146,7 +136,7 @@ export class LoyaltySettingsService {
       updatedBy: userId
     };
 
-    await db.settings.put(resetDoc);
+    await cloudSetDoc('settings', LOYALTY_SETTINGS_ID, resetDoc);
 
     await AuditEngine.log({
       userId,
@@ -157,16 +147,6 @@ export class LoyaltySettingsService {
       referenceId: LOYALTY_SETTINGS_ID,
       before: current,
       after: resetDoc
-    });
-
-    await db.syncQueue.add({
-      entityType: 'settings',
-      entityId: LOYALTY_SETTINGS_ID,
-      action: 'UPDATE',
-      payload: resetDoc,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: timestamp
     });
 
     return resetDoc;

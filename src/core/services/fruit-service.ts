@@ -230,13 +230,16 @@ export class FruitService {
     }
 
     // 3. Current Inventory Valuation
+    const costs = await db.productCosts.toArray();
+    const costMap = new Map(costs.map(c => [c.productId, c.hpp]));
     let totalCurrentKg = 0;
     let totalValuationRp = 0;
 
     for (const p of products) {
       const stock = Math.max(0, p.stock || 0);
+      const canonicalHpp = costMap.get(p.productId) ?? p.hpp ?? 0;
       totalCurrentKg += stock;
-      totalValuationRp += stock * (p.hpp || 0);
+      totalValuationRp += stock * canonicalHpp;
     }
 
     return {

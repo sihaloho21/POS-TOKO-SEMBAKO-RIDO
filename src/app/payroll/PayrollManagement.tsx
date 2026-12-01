@@ -63,10 +63,7 @@ export default function PayrollManagement({ onNavigate }: { onNavigate?: (tab: s
     });
   }, [cloudPayrolls, localPayrolls]);
 
-  // Ensure default bonus categories in Cloud Firestore on mount
-  React.useEffect(() => {
-    PayrollService.ensureDefaultBonusCategories().catch(() => {});
-  }, []);
+  // Auto-seeding bonus categories on mount disabled so only Admin/Owner data enters DB
 
   // Strict Owner Access Guard
   if (currentUser?.role !== 'OWNER') {

@@ -183,7 +183,7 @@ export default function FishManagement() {
         const fishList = await db.products.filter(p => p.productType === 'FISH').toArray();
         for (const fish of fishList) {
           const derived = await StockService.getDerivedStock(fish.productId);
-          if (fish.stock !== derived) {
+          if (Math.abs((fish.stock || 0) - derived) > 0.001) {
             await StockService.reconcileProductStock(fish.productId);
           }
         }

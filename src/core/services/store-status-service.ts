@@ -1,6 +1,7 @@
 import { db } from '../database';
 import type { StoreStatusConfig, StoreStatus, Transaction, BusinessConflict } from '../types';
 import { AuditEngine } from '../audit-engine';
+import { cloudSetDoc } from '../firestore-realtime';
 import { v4 as uuidv4 } from 'uuid';
 
 const STORE_STATUS_KEY = 'store_status';
@@ -37,21 +38,8 @@ export class StoreStatusService {
   }
 
   static async ensureInitialized(): Promise<void> {
-    try {
-      const existing = await db.settings.get(STORE_STATUS_KEY);
-      if (!existing) {
-        await db.settings.put({
-          id: STORE_STATUS_KEY,
-          status: 'BUKA',
-          updatedAt: new Date().toISOString(),
-          updatedBy: 'SYSTEM',
-          openedAt: new Date().toISOString(),
-          discrepancyApprovalThreshold: DEFAULT_DISCREPANCY_THRESHOLD
-        });
-      }
-    } catch {
-      // Ignore
-    }
+    // Auto-writing settings disabled; getStoreStatus() provides default in-memory config until Owner explicitly saves.
+    return;
   }
 
   static async isStoreOpen(): Promise<boolean> {
@@ -78,7 +66,7 @@ export class StoreStatusService {
       closedAt: status === 'TUTUP' ? timestamp : current.closedAt,
     };
 
-    await db.settings.put(updatedConfig);
+    await cloudSetDoc('settings', STORE_STATUS_KEY, updatedConfig);
 
     await AuditEngine.log({
       userId,
@@ -89,17 +77,6 @@ export class StoreStatusService {
       referenceId: STORE_STATUS_KEY,
       before: { status: current.status },
       after: { status, reason: closedReason, timestamp }
-    });
-
-    // Add to sync queue
-    await db.syncQueue.add({
-      entityType: 'settings',
-      entityId: STORE_STATUS_KEY,
-      action: 'UPDATE',
-      payload: updatedConfig,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: timestamp
     });
 
     return updatedConfig;
@@ -114,7 +91,7 @@ export class StoreStatusService {
       updatedAt: timestamp,
       updatedBy: userId
     };
-    await db.settings.put(updated);
+    await cloudSetDoc('settings', STORE_STATUS_KEY, updated);
   }
 
   static async getDiscrepancyThreshold(): Promise<number> {

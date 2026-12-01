@@ -7,8 +7,9 @@ import type {
   StockAdjustmentReason, 
   BusinessConflict 
 } from '../types';
+import { collection, getDocs, query, where } from 'firebase/firestore';
 import { AuditEngine } from '../audit-engine';
-import { cloudUpdateDoc, cloudAddDoc } from '../firestore-realtime';
+import { firestoreDb, cloudUpdateDoc, cloudSetDoc } from '../firestore-realtime';
 
 export function getMovementDelta(movement: { 
   movementType?: StockMovementType | string; 
@@ -106,15 +107,76 @@ export class StockService {
   /**
    * Calculate derived stock balance for a product directly from the movement ledger.
    * Stock balance must be derived, never an arbitrary stock = stock + 1.
+   * Automatically pulls missing cloud movements or reconciles legacy opening stock when ledger is empty.
    */
   static async getDerivedStock(productId: string): Promise<number> {
-    const movements = await db.stockMovements
+    let movements = await db.stockMovements
       .where('productId')
       .equals(productId)
       .toArray();
 
-    let derived = 0;
+    // If local ledger has no movements for this product, check Cloud Firestore first when online
+    if (movements.length === 0 && typeof navigator !== 'undefined' && navigator.onLine) {
+      try {
+        const pendingDeletes = await db.syncQueue
+          .where('entityType')
+          .equals('stockMovements')
+          .toArray();
+        const pendingDeleteIds = new Set(
+          pendingDeletes
+            .filter(q => q.status !== 'SYNCED' && q.action === 'DELETE')
+            .map(q => String(q.entityId))
+        );
+
+        const q = query(collection(firestoreDb, 'stockMovements'), where('productId', '==', productId));
+        const snap = await getDocs(q);
+        if (!snap.empty) {
+          const cloudMovements: StockMovement[] = [];
+          snap.forEach((d) => {
+            const data = d.data() as any;
+            const stockMovementId = String(data.stockMovementId || d.id);
+            if (pendingDeleteIds.has(stockMovementId) || pendingDeleteIds.has(d.id)) return;
+            cloudMovements.push({
+              ...data,
+              id: d.id,
+              stockMovementId
+            });
+          });
+          if (cloudMovements.length > 0) {
+            await db.stockMovements.bulkPut(cloudMovements).catch(() => {});
+            movements = await db.stockMovements
+              .where('productId')
+              .equals(productId)
+              .toArray();
+          }
+        }
+      } catch (err) {
+        console.warn(`Cloud stockMovements lookup notice for ${productId}:`, err);
+      }
+    }
+
+    // Deduplicate movements by stockMovementId in case legacy sync created duplicate cloud doc IDs
+    const seenIds = new Set<string>();
+    const uniqueMovements: StockMovement[] = [];
     for (const m of movements) {
+      const key = m.stockMovementId || `${m.referenceId}_${m.movementType}_${m.clientTimestamp || m.timestamp || ''}`;
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      uniqueMovements.push(m);
+    }
+
+    // Read-only fallback when no ledger movements exist (never auto-creates records on read)
+    if (uniqueMovements.length === 0) {
+      const product = await db.products.get(productId);
+      const cachedStock = Number(product?.stock || 0);
+      if (product && product.productType !== 'BUNDLE' && cachedStock > 0) {
+        return Number(cachedStock.toFixed(4));
+      }
+      return 0;
+    }
+
+    let derived = 0;
+    for (const m of uniqueMovements) {
       if (m.movementType) {
         derived += getMovementDelta(m);
       } else if (m.quantity !== undefined) {
@@ -146,6 +208,28 @@ export class StockService {
   }
 
   /**
+   * Repair any mismatches where product.stock differs from its movement ledger (e.g. after cloud sync).
+   */
+  static async syncDerivedStocksToProducts(): Promise<number> {
+    const products = await db.products.toArray();
+    let updatedCount = 0;
+    for (const p of products) {
+      if (p.productType === 'BUNDLE') continue;
+      const derived = await this.getDerivedStock(p.productId);
+      const current = Number(p.stock || 0);
+      if (Math.abs(derived - current) > 0.001) {
+        await db.products.update(p.productId, {
+          stock: derived,
+          updatedAt: new Date().toISOString()
+        });
+        cloudUpdateDoc('products', p.productId, { stock: derived }).catch(() => {});
+        updatedCount++;
+      }
+    }
+    return updatedCount;
+  }
+
+  /**
    * Reconcile all products in the database.
    */
   static async reconcileAllProducts(): Promise<Record<string, number>> {
@@ -170,12 +254,13 @@ export class StockService {
     }
 
     const timestamp = params.timestamp || new Date().toISOString();
-    const unit = params.unit || product.baseUnit;
+    const unit = (params.unit || product.baseUnit || 'PCS').trim().toUpperCase();
+    const normBase = (product.baseUnit || 'PCS').trim().toUpperCase();
 
     // Calculate baseQty
     let baseQty = params.baseQty !== undefined ? Math.abs(params.baseQty) : Math.abs(params.qty);
-    if (params.baseQty === undefined && unit !== product.baseUnit) {
-      const conversion = product.conversionRules?.find(r => r.toUnit === unit);
+    if (params.baseQty === undefined && unit !== normBase) {
+      const conversion = product.conversionRules?.find(r => (r.toUnit || '').trim().toUpperCase() === unit);
       if (conversion && conversion.factor > 0) {
         baseQty = Math.abs(params.qty) * conversion.factor;
       }
@@ -190,6 +275,11 @@ export class StockService {
     const segmentId = params.segmentId || (product.productType === 'FISH' ? 'IKAN' : 'WARUNG');
     const deviceId = params.deviceId || 'device-1';
     const userId = params.userId || 'SYSTEM';
+
+    const costDoc = params.costSnapshot === undefined ? await db.productCosts.get(params.productId) : undefined;
+    const resolvedCostSnapshot = params.costSnapshot !== undefined
+      ? params.costSnapshot
+      : (costDoc?.hpp ?? product.hpp ?? 0);
 
     const stockMovementId = uuidv4();
     const movement: StockMovement = {
@@ -207,7 +297,7 @@ export class StockService {
       deviceId,
       userId,
       reason: params.reason,
-      costSnapshot: params.costSnapshot !== undefined ? params.costSnapshot : (product.hpp || 0),
+      costSnapshot: resolvedCostSnapshot,
       createdAt: timestamp,
 
       // Legacy compatibility fields
@@ -217,8 +307,8 @@ export class StockService {
       timestamp
     };
 
-    // 1. Add to stock movement ledger
-    await db.stockMovements.add(movement);
+    // 1. Persist stock movement using canonical stockMovementId across Dexie + Cloud SyncQueue
+    await cloudSetDoc('stockMovements', stockMovementId, movement);
 
     // 2. Derive and update product stock projection
     const derivedStock = await this.getDerivedStock(params.productId);
@@ -230,20 +320,6 @@ export class StockService {
     // Cloud Realtime Firestore update for zero latency sync across devices
     cloudUpdateDoc('products', params.productId, { stock: derivedStock }).catch(err => {
       console.warn(`Cloud product stock update notice for ${params.productId}:`, err?.message || err);
-    });
-    cloudAddDoc('stockMovements', movement).catch(err => {
-      console.warn('Cloud stock movement upload notice:', err?.message || err);
-    });
-
-    // 3. Queue for synchronization
-    await db.syncQueue.add({
-      entityType: 'stockMovements',
-      entityId: stockMovementId,
-      action: 'CREATE',
-      payload: movement,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: timestamp
     });
 
     // 4. Audit log
@@ -292,10 +368,11 @@ export class StockService {
     const product = await db.products.get(params.productId);
     if (!product) throw new Error('Produk tidak ditemukan.');
 
-    const unit = params.unit || product.baseUnit;
+    const unit = (params.unit || product.baseUnit || 'PCS').trim().toUpperCase();
+    const normBase = (product.baseUnit || 'PCS').trim().toUpperCase();
     let baseQty = Math.abs(params.qty);
-    if (unit !== product.baseUnit) {
-      const conv = product.conversionRules?.find(r => r.toUnit === unit);
+    if (unit !== normBase) {
+      const conv = product.conversionRules?.find(r => (r.toUnit || '').trim().toUpperCase() === unit);
       if (conv && conv.factor > 0) baseQty = Math.abs(params.qty) * conv.factor;
     }
 
@@ -421,8 +498,10 @@ export class StockService {
       }
 
       let baseQty = item.quantity;
-      if (item.unit && item.unit !== product.baseUnit) {
-        const conv = product.conversionRules?.find(r => r.toUnit === item.unit);
+      const itemUnit = (item.unit || '').trim().toUpperCase();
+      const baseUnit = (product.baseUnit || 'PCS').trim().toUpperCase();
+      if (itemUnit && itemUnit !== baseUnit) {
+        const conv = product.conversionRules?.find(r => (r.toUnit || '').trim().toUpperCase() === itemUnit);
         if (conv && conv.factor > 0) baseQty = item.quantity * conv.factor;
       }
 

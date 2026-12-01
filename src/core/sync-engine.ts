@@ -57,10 +57,13 @@ export class SyncEngine {
   }
 
   static async processQueue() {
-    if (this.isSyncing || !navigator.onLine || !auth.currentUser) return;
+    if (this.isSyncing || !navigator.onLine) return;
     this.isSyncing = true;
 
     try {
+      if (!auth.currentUser) {
+        await signInAnonymously(auth).catch(() => {});
+      }
       await this.sanitizeSyncQueue();
       const now = new Date().toISOString();
       const pendingItems = await localDb.syncQueue
@@ -68,8 +71,9 @@ export class SyncEngine {
           (item.status === 'PENDING' || item.status === 'FAILED') && 
           (!item.nextRetryAt || item.nextRetryAt <= now)
         )
-        .limit(20)
         .toArray();
+
+      pendingItems.sort((a, b) => (a.queueId || 0) - (b.queueId || 0));
 
       for (const item of pendingItems) {
         await this.syncItem(item);
@@ -164,6 +168,22 @@ export class SyncEngine {
         timestamp: new Date().toISOString()
       });
       
+      // If a newer queued write already superseded this entity while syncing, discard this stale failed entry
+      const newerQueued = await localDb.syncQueue
+        .where('entityType')
+        .equals(item.entityType)
+        .filter(q =>
+          String(q.entityId) === String(item.entityId) &&
+          (q.queueId || 0) > (item.queueId || 0) &&
+          q.status !== 'SYNCED'
+        )
+        .first();
+
+      if (newerQueued && item.queueId) {
+        await localDb.syncQueue.delete(item.queueId);
+        return;
+      }
+
       const retryCount = item.retryCount + 1;
       const backoffMinutes = Math.pow(2, Math.min(retryCount, 5)); // Exp backoff
       const nextRetryAt = addMinutes(new Date(), backoffMinutes).toISOString();

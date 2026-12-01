@@ -61,6 +61,7 @@ export default function Inventory() {
 
   const [filterType, setFilterType] = useState<string>('ALL');
   const [filterStatus, setFilterStatus] = useState<string>('ALL');
+  const [filterTag, setFilterTag] = useState<string>('ALL');
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isBulkBarcodeOpen, setIsBulkBarcodeOpen] = useState(false);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
@@ -76,6 +77,13 @@ export default function Inventory() {
   const [isAdjustmentOpen, setIsAdjustmentOpen] = useState(false);
   const [adjustmentProductId, setAdjustmentProductId] = useState<string | undefined>(undefined);
 
+  // Tag Assignment Modal State (Single or Multi SKU)
+  const [tagModalTargetIds, setTagModalTargetIds] = useState<string[] | null>(null);
+  const [tagModalInput, setTagModalInput] = useState('');
+  const [tagModalToAdd, setTagModalToAdd] = useState<string[]>([]);
+  const [tagModalToRemove, setTagModalToRemove] = useState<string[]>([]);
+  const [isSavingTags, setIsSavingTags] = useState(false);
+
   // Inventory Reset State (Owner Only)
   const [showResetAllModal, setShowResetAllModal] = useState(false);
   const [resetConfirmWord, setResetConfirmWord] = useState('');
@@ -90,21 +98,69 @@ export default function Inventory() {
     return localProducts || [];
   }, [cloudProducts, localProducts]);
 
+  const availableTags = React.useMemo(() => {
+    const tagCounts = new Map<string, number>();
+    for (const p of rawProducts) {
+      const normalized = ProductService.normalizeTags(p.tags);
+      for (const tag of normalized) {
+        tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+      }
+    }
+    return Array.from(tagCounts.entries())
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => a.tag.localeCompare(b.tag));
+  }, [rawProducts]);
+
+  const untaggedCount = React.useMemo(() => {
+    return rawProducts.filter(p => ProductService.normalizeTags(p.tags).length === 0).length;
+  }, [rawProducts]);
+
+  React.useEffect(() => {
+    if (filterTag !== 'ALL' && filterTag !== 'UNTAGGED' && !availableTags.some(t => t.tag === filterTag)) {
+      setFilterTag('ALL');
+    }
+  }, [availableTags, filterTag]);
+
   const products = React.useMemo(() => {
     return rawProducts.filter(p => {
       const q = search.toLowerCase();
+      const normalizedTags = ProductService.normalizeTags(p.tags);
       const matchesSearch = !search ||
         (p.name || '').toLowerCase().includes(q) || 
         (p.barcode || '').includes(search) || 
         !!(p.sku && p.sku.toLowerCase().includes(q)) ||
+        normalizedTags.some(t => t.toLowerCase().includes(q)) ||
         Boolean(p.conversionRules && p.conversionRules.some(r => r.barcode && r.barcode.includes(search)));
 
       const matchesType = filterType === 'ALL' || p.productType === filterType;
       const matchesStatus = filterStatus === 'ALL' || p.status === filterStatus;
+      const matchesTag = filterTag === 'ALL'
+        || (filterTag === 'UNTAGGED' ? normalizedTags.length === 0 : normalizedTags.includes(filterTag));
 
-      return matchesSearch && matchesType && matchesStatus;
+      return matchesSearch && matchesType && matchesStatus && matchesTag;
     });
-  }, [rawProducts, search, filterType, filterStatus]);
+  }, [rawProducts, search, filterType, filterStatus, filterTag]);
+
+  const costMap = React.useMemo(() => {
+    const map = new Map<string, number>();
+    costs?.forEach(c => map.set(c.productId, c.hpp));
+    return map;
+  }, [costs]);
+
+  const selectedIdSet = React.useMemo(() => new Set(selectedIds), [selectedIds]);
+
+  const selectedMasterProducts = React.useMemo(() => {
+    if (selectedIdSet.size === 0) return [];
+    const seen = new Set<string>();
+    const result: Product[] = [];
+    for (const p of rawProducts) {
+      if (selectedIdSet.has(p.productId) && !seen.has(p.productId)) {
+        seen.add(p.productId);
+        result.push(p);
+      }
+    }
+    return result;
+  }, [rawProducts, selectedIdSet]);
 
   // Real-time Inventory Summary Statistics (Owner Only)
   const stats = React.useMemo(() => {
@@ -122,7 +178,7 @@ export default function Inventory() {
       }
       
       if (isOwner) {
-        const productCost = costs?.find(c => c.productId === p.productId)?.hpp ?? p.hpp ?? 0;
+        const productCost = costMap.get(p.productId) ?? p.hpp ?? 0;
         totalModal += (p.stock || 0) * productCost;
       }
     });
@@ -130,7 +186,29 @@ export default function Inventory() {
     const lowStockPercent = totalSkus > 0 ? (lowStockCount / totalSkus) * 100 : 0;
 
     return { totalModal, totalSkus, totalUnits, lowStockPercent };
-  }, [products, costs, isOwner]);
+  }, [products, costMap, isOwner]);
+
+  const selectedWacSummary = React.useMemo(() => {
+    if (!isOwner || selectedMasterProducts.length === 0) {
+      return { skuCount: 0, totalModal: 0, hiddenInFilterCount: 0 };
+    }
+    let totalModal = 0;
+    for (const p of selectedMasterProducts) {
+      const productCost = costMap.get(p.productId) ?? p.hpp ?? 0;
+      totalModal += (p.stock || 0) * productCost;
+    }
+    const visibleIdSet = new Set(products.map(p => p.productId));
+    const hiddenInFilterCount = selectedMasterProducts.filter(p => !visibleIdSet.has(p.productId)).length;
+    return {
+      skuCount: selectedMasterProducts.length,
+      totalModal,
+      hiddenInFilterCount
+    };
+  }, [isOwner, selectedMasterProducts, costMap, products]);
+
+  const allVisibleSelected = React.useMemo(() => {
+    return Boolean(products && products.length > 0 && products.every(p => selectedIdSet.has(p.productId)));
+  }, [products, selectedIdSet]);
 
   const toggleSelect = (id: string) => {
     setSelectedIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
@@ -156,10 +234,11 @@ export default function Inventory() {
 
   const toggleSelectAll = () => {
     if (!products) return;
-    if (selectedIds.length === products.length) {
-      setSelectedIds([]);
+    if (allVisibleSelected) {
+      const visibleIdSet = new Set(products.map(p => p.productId));
+      setSelectedIds(prev => prev.filter(id => !visibleIdSet.has(id)));
     } else {
-      setSelectedIds(products.map(p => p.productId));
+      setSelectedIds(prev => Array.from(new Set([...prev, ...products.map(p => p.productId)])));
     }
   };
 
@@ -173,6 +252,69 @@ export default function Inventory() {
     } catch (error) {
       console.error('Bulk adjustment failed:', error);
       addToast('Gagal melakukan penyesuaian harga massal.', 'error');
+    }
+  };
+
+  const tagModalTargets = React.useMemo(() => {
+    if (!tagModalTargetIds || tagModalTargetIds.length === 0) return [];
+    const targetSet = new Set(tagModalTargetIds);
+    return rawProducts.filter(p => targetSet.has(p.productId));
+  }, [tagModalTargetIds, rawProducts]);
+
+  const existingTagsOnTargets = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of tagModalTargets) {
+      for (const tag of ProductService.normalizeTags(p.tags)) {
+        counts.set(tag, (counts.get(tag) || 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => a.tag.localeCompare(b.tag));
+  }, [tagModalTargets]);
+
+  const openTagManager = (productIds: string[]) => {
+    if (productIds.length === 0) return;
+    setTagModalTargetIds(productIds);
+    setTagModalInput('');
+    setTagModalToAdd([]);
+    setTagModalToRemove([]);
+  };
+
+  const handleStageTagAdd = (raw?: string) => {
+    const parsed = ProductService.normalizeTags(raw ?? tagModalInput);
+    if (parsed.length === 0) return;
+    setTagModalToAdd(prev => ProductService.normalizeTags([...prev, ...parsed]));
+    setTagModalToRemove(prev => prev.filter(t => !parsed.includes(t)));
+    if (raw === undefined) setTagModalInput('');
+  };
+
+  const handleSaveTagChanges = async () => {
+    if (!tagModalTargetIds || tagModalTargetIds.length === 0) return;
+    const pendingAdd = ProductService.normalizeTags([...tagModalToAdd, ...ProductService.normalizeTags(tagModalInput)]);
+    if (pendingAdd.length === 0 && tagModalToRemove.length === 0) {
+      setTagModalTargetIds(null);
+      return;
+    }
+
+    setIsSavingTags(true);
+    try {
+      const res = await ProductService.bulkUpdateTags({
+        productIds: tagModalTargetIds,
+        tagsToAdd: pendingAdd,
+        tagsToRemove: tagModalToRemove,
+        userId: currentUser?.userId || 'SYSTEM',
+        role: currentUser?.role || 'OWNER'
+      });
+      addToast(`Tag berhasil diperbarui untuk ${res.updatedCount} produk/SKU.`, 'success');
+      setTagModalTargetIds(null);
+      setTagModalInput('');
+      setTagModalToAdd([]);
+      setTagModalToRemove([]);
+    } catch (err: any) {
+      addToast('Gagal memperbarui tag: ' + (err?.message || 'Terjadi kesalahan'), 'error');
+    } finally {
+      setIsSavingTags(false);
     }
   };
 
@@ -206,6 +348,7 @@ export default function Inventory() {
     if (!deletingProductId) return;
     try {
       await ProductService.deleteProduct(deletingProductId);
+      setSelectedIds(prev => prev.filter(id => id !== deletingProductId));
       addToast('Produk berhasil dihapus.', 'success');
     } catch (err: any) {
       addToast('Gagal menghapus produk: ' + err.message, 'error');
@@ -214,10 +357,7 @@ export default function Inventory() {
     }
   };
 
-  const selectedProducts = React.useMemo(() => {
-    if (!products || selectedIds.length === 0) return [];
-    return products.filter(p => selectedIds.includes(p.productId));
-  }, [products, selectedIds]);
+  const selectedProducts = selectedMasterProducts;
 
   const confirmBulkDelete = async () => {
     if (selectedIds.length < 2) return;
@@ -269,13 +409,23 @@ export default function Inventory() {
   };
 
   return (
-    <div className="space-y-6">
+    <div className={`space-y-6 ${isOwner && currentTab === 'MASTER' && selectedWacSummary.skuCount > 0 ? 'pb-24' : ''}`}>
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
           <h2 className="text-2xl font-black text-slate-900 uppercase tracking-tight">Inventory Management</h2>
           <p className="text-slate-500 text-sm font-medium">Kelola master data, stok, dan konversi unit.</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {selectedIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => openTagManager(selectedIds)}
+              className="flex items-center gap-2 px-4 py-2 bg-blue-50 border border-blue-200 text-blue-700 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-blue-100 transition-all whitespace-nowrap cursor-pointer"
+            >
+              <Tags size={16} />
+              Atur Tag ({selectedIds.length})
+            </button>
+          )}
           {selectedIds.length > 0 && (
             <button 
               onClick={() => setIsBulkPriceOpen(true)}
@@ -353,16 +503,42 @@ export default function Inventory() {
       {/* Inventory Summary Cards (Owner Only) */}
       {isOwner && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex flex-col justify-between hover:border-blue-500 transition-all group">
-            <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2 flex items-center gap-1.5">
-              <Scale size={14} className="text-blue-500" /> 
-              Total Modal (WAC)
-            </span>
+          <div className={`bg-white p-5 rounded-3xl border shadow-sm flex flex-col justify-between transition-all group ${
+            selectedWacSummary.skuCount > 0
+              ? 'border-blue-500 ring-1 ring-blue-500/20'
+              : 'border-slate-200 hover:border-blue-500'
+          }`}>
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex items-center gap-1.5">
+                <Scale size={14} className="text-blue-600 shrink-0" />
+                {selectedWacSummary.skuCount > 0 ? (
+                  <span>Total Modal (WAC) · {selectedWacSummary.skuCount} SKU Dipilih</span>
+                ) : (
+                  <span>Total Modal (WAC)</span>
+                )}
+              </span>
+              {selectedWacSummary.skuCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds([])}
+                  className="text-[11px] font-bold text-blue-600 hover:text-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Reset Pilihan
+                </button>
+              )}
+            </div>
             <div>
               <span className="text-2xl font-black text-slate-900 tabular-nums">
-                Rp {stats.totalModal.toLocaleString()}
+                Rp {Math.round(selectedWacSummary.skuCount > 0 ? selectedWacSummary.totalModal : stats.totalModal).toLocaleString('id-ID')}
               </span>
-              <p className="text-[10px] text-slate-400 font-medium mt-1 italic">* Stok Terkini × Harga Beli</p>
+              {selectedWacSummary.skuCount > 0 ? (
+                <p className="text-[11px] text-slate-500 font-medium mt-1 tabular-nums">
+                  Dari total tampil: Rp {Math.round(stats.totalModal).toLocaleString('id-ID')}
+                  {selectedWacSummary.hiddenInFilterCount > 0 ? ` · ${selectedWacSummary.hiddenInFilterCount} di luar filter` : ''}
+                </p>
+              ) : (
+                <p className="text-[10px] text-slate-400 font-medium mt-1 italic">* Stok Terkini × Harga Beli</p>
+              )}
             </div>
           </div>
 
@@ -472,7 +648,7 @@ export default function Inventory() {
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
               <input 
                 type="text" 
-                placeholder="Cari SKU, Barcode, atau Nama Produk..."
+                placeholder="Cari SKU, Barcode, Nama Produk, atau Tag..."
                 className="w-full pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm font-bold shadow-sm"
                 value={search ?? ''}
                 onChange={(e) => setSearch(e.target.value)}
@@ -488,7 +664,7 @@ export default function Inventory() {
               <Camera size={16} />
               <span>Scan Kamera</span>
             </button>
-            <div className="flex items-center gap-2 w-full sm:w-auto">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               <div className="flex bg-white border border-slate-200 rounded-xl p-1 shadow-sm overflow-hidden shrink-0">
                 {['ALL', 'ACTIVE', 'INACTIVE'].map(status => (
                   <button
@@ -518,6 +694,96 @@ export default function Inventory() {
             </div>
           </div>
 
+          {/* Tag Filter Bar */}
+          <div className="px-4 py-2.5 border-b border-slate-100 bg-white flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className="inline-flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest text-slate-500 shrink-0">
+                <Tags size={13} className="text-blue-600" />
+                Filter Tag:
+              </span>
+
+              <select
+                aria-label="Filter produk berdasarkan tag"
+                value={filterTag}
+                onChange={(e) => setFilterTag(e.target.value)}
+                className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+              >
+                <option value="ALL">Semua Tag ({rawProducts.length})</option>
+                {availableTags.map(({ tag, count }) => (
+                  <option key={tag} value={tag}>
+                    #{tag} ({count})
+                  </option>
+                ))}
+                {untaggedCount > 0 && (
+                  <option value="UNTAGGED">Tanpa Tag ({untaggedCount})</option>
+                )}
+              </select>
+
+              {availableTags.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setFilterTag('ALL')}
+                    className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider border transition-colors whitespace-nowrap cursor-pointer ${
+                      filterTag === 'ALL'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    Semua
+                  </button>
+                  {availableTags.map(({ tag, count }) => {
+                    const isActive = filterTag === tag;
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => setFilterTag(isActive ? 'ALL' : tag)}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider border transition-colors whitespace-nowrap cursor-pointer ${
+                          isActive
+                            ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                            : 'bg-blue-50/70 text-blue-700 border-blue-100 hover:bg-blue-100'
+                        }`}
+                      >
+                        #{tag} <span className={isActive ? 'text-blue-100' : 'text-blue-400'}>({count})</span>
+                      </button>
+                    );
+                  })}
+                  {untaggedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setFilterTag(filterTag === 'UNTAGGED' ? 'ALL' : 'UNTAGGED')}
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider border transition-colors whitespace-nowrap cursor-pointer ${
+                        filterTag === 'UNTAGGED'
+                          ? 'bg-slate-800 text-white border-slate-800'
+                          : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      Tanpa Tag ({untaggedCount})
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {availableTags.length === 0 && rawProducts.length > 0 && (
+                <span className="text-[11px] text-slate-400 font-medium">
+                  Belum ada tag pada produk. Klik <strong className="text-slate-600">+ Tag</strong> di baris produk atau centang SKU lalu klik <strong className="text-slate-600">Atur Tag</strong>.
+                </span>
+              )}
+            </div>
+
+            {filterTag !== 'ALL' && (
+              <button
+                type="button"
+                onClick={() => setFilterTag('ALL')}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-rose-600 hover:bg-rose-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <X size={13} />
+                Reset Filter Tag
+              </button>
+            )}
+          </div>
+
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
@@ -525,9 +791,10 @@ export default function Inventory() {
                   <th className="px-6 py-4">
                     <input 
                       type="checkbox" 
-                      className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                      checked={Boolean(products && products.length > 0 && selectedIds.length === products.length)}
+                      className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                      checked={allVisibleSelected}
                       onChange={toggleSelectAll}
+                      aria-label="Pilih semua produk yang tampil"
                     />
                   </th>
                   <th className="px-2 py-4">Produk / SKU</th>
@@ -557,17 +824,31 @@ export default function Inventory() {
                           </div>
                           <div>
                             <p className="text-sm font-bold text-slate-900 uppercase tracking-tight">{product.name}</p>
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                               <p className="text-[10px] text-slate-400 font-black tracking-widest uppercase">{product.sku || product.barcode}</p>
-                              {product.tags && product.tags.length > 0 && (
-                                <div className="flex gap-1">
-                                  {product.tags.map(tag => (
-                                    <span key={tag} className="text-[8px] font-black text-blue-600 bg-blue-50 px-1 py-0.5 rounded border border-blue-100 uppercase tracking-widest">
-                                      {tag}
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
+                              {ProductService.normalizeTags(product.tags).map(tag => (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  onClick={() => setFilterTag(prev => prev === tag ? 'ALL' : tag)}
+                                  title={filterTag === tag ? `Hapus filter tag #${tag}` : `Filter inventori dengan tag #${tag}`}
+                                  className={`text-[9px] font-black px-1.5 py-0.5 rounded border uppercase tracking-wider transition-colors cursor-pointer ${
+                                    filterTag === tag
+                                      ? 'bg-blue-600 text-white border-blue-600'
+                                      : 'text-blue-700 bg-blue-50 border-blue-100 hover:bg-blue-100'
+                                  }`}
+                                >
+                                  #{tag}
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                onClick={() => openTagManager([product.productId])}
+                                title="Tambah / Ubah Tag untuk SKU ini"
+                                className="text-[9px] font-bold text-slate-400 hover:text-blue-600 hover:bg-blue-50 px-1.5 py-0.5 rounded border border-dashed border-slate-200 hover:border-blue-300 transition-colors cursor-pointer"
+                              >
+                                + Tag
+                              </button>
                             </div>
                           </div>
                         </div>
@@ -693,12 +974,37 @@ export default function Inventory() {
                   <tr>
                     <td colSpan={7} className="px-6 py-16 text-center text-slate-400">
                       <Package size={40} className="mx-auto mb-3 text-slate-300" />
-                      <p className="text-sm font-black text-slate-600 uppercase tracking-tight">
-                        Belum Ada Produk di Inventori
-                      </p>
-                      <p className="text-xs text-slate-400 mt-1 max-w-md mx-auto">
-                        Daftar produk kosong. Tambahkan produk secara manual melalui tombol &quot;+ Tambah Produk&quot; atau gunakan fitur Import CSV.
-                      </p>
+                      {rawProducts.length > 0 ? (
+                        <>
+                          <p className="text-sm font-black text-slate-600 uppercase tracking-tight">
+                            Tidak Ada Produk Sesuai Filter
+                          </p>
+                          <p className="text-xs text-slate-400 mt-1 max-w-md mx-auto">
+                            Tidak ada produk/SKU yang cocok dengan pencarian atau filter tag/status yang aktif.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSearch('');
+                              setFilterStatus('ALL');
+                              setFilterType('ALL');
+                              setFilterTag('ALL');
+                            }}
+                            className="mt-4 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold cursor-pointer"
+                          >
+                            Reset Semua Filter
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <p className="text-sm font-black text-slate-600 uppercase tracking-tight">
+                            Belum Ada Produk di Inventori
+                          </p>
+                          <p className="text-xs text-slate-400 mt-1 max-w-md mx-auto">
+                            Daftar produk kosong. Tambahkan produk secara manual melalui tombol &quot;+ Tambah Produk&quot; atau gunakan fitur Import CSV.
+                          </p>
+                        </>
+                      )}
                     </td>
                   </tr>
                 )}
@@ -929,42 +1235,216 @@ export default function Inventory() {
         </div>
       )}
 
-      {/* Floating Bulk Action Bar (Active when >= 2 items selected) */}
-      {selectedIds.length >= 2 && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[100] bg-slate-900/95 text-white px-5 py-3 rounded-2xl shadow-2xl backdrop-blur-md flex items-center gap-3 border border-slate-700/80 animate-in fade-in slide-in-from-bottom-4 duration-200">
-          <div className="flex items-center gap-2 text-xs font-bold pl-1">
-            <span className="w-6 h-6 bg-blue-600 rounded-full flex items-center justify-center text-[11px] font-black shrink-0">
-              {selectedIds.length}
-            </span>
-            <span className="text-slate-200 font-bold whitespace-nowrap">Produk Dipilih</span>
+      {/* Floating WAC & Selection Summary Bar (Owner Only, Active when >= 1 SKU selected) */}
+      {isOwner && currentTab === 'MASTER' && selectedWacSummary.skuCount >= 1 && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] w-[calc(100%-2rem)] max-w-3xl bg-slate-900 text-white px-4 py-2.5 rounded-2xl shadow-xl border border-slate-700/80 flex flex-wrap items-center justify-between gap-3 transition-all duration-200">
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="min-w-0">
+              <p className="text-[11px] font-medium text-slate-300 tabular-nums truncate">
+                {selectedWacSummary.skuCount} SKU Dipilih
+                {selectedWacSummary.hiddenInFilterCount > 0 ? ` · ${selectedWacSummary.hiddenInFilterCount} di luar filter` : ''}
+              </p>
+              <p className="text-base sm:text-lg font-black text-white font-mono tabular-nums tracking-tight whitespace-nowrap">
+                Total Modal (WAC): Rp {Math.round(selectedWacSummary.totalModal).toLocaleString('id-ID')}
+              </p>
+            </div>
           </div>
-          <div className="h-4 w-px bg-slate-700" />
-          <button
-            onClick={() => setSelectedIds([])}
-            className="text-xs font-bold text-slate-400 hover:text-white px-2 py-1 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
-          >
-            Batal
-          </button>
-          <button
-            onClick={() => setIsBulkPriceOpen(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-all shadow-sm cursor-pointer"
-          >
-            <Filter size={14} />
-            <span>Harga</span>
-          </button>
-          {isOwner ? (
+
+          <div className="flex items-center gap-2 shrink-0 ml-auto">
             <button
-              onClick={() => setIsBulkDeleteModalOpen(true)}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-lg shadow-rose-900/40 cursor-pointer"
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="px-3 py-1.5 text-xs font-bold text-slate-300 hover:text-white rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Trash2 size={14} />
-              <span>Hapus ({selectedIds.length})</span>
+              Batal Pilih
             </button>
-          ) : (
-            <span className="text-[10px] text-slate-400 font-bold bg-slate-800 px-2.5 py-1 rounded-lg">
-              Hapus (Owner Only)
-            </span>
-          )}
+            <button
+              type="button"
+              onClick={() => openTagManager(selectedIds)}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Tags size={14} />
+              <span>Atur Tag</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsBulkPriceOpen(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Filter size={14} />
+              <span>Harga</span>
+            </button>
+            {selectedWacSummary.skuCount >= 2 && (
+              <button
+                type="button"
+                onClick={() => setIsBulkDeleteModalOpen(true)}
+                className="flex items-center gap-1.5 px-3.5 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Trash2 size={14} />
+                <span>Hapus ({selectedWacSummary.skuCount})</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Single / Bulk Tag Manager Modal */}
+      {tagModalTargetIds && tagModalTargetIds.length > 0 && (
+        <div className="fixed inset-0 z-[150] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+          <div className="bg-white w-full max-w-lg rounded-3xl shadow-2xl p-6 space-y-5 border border-slate-100">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 bg-blue-50 border border-blue-100 rounded-xl flex items-center justify-center text-blue-600 shrink-0">
+                  <Tags size={20} />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900 uppercase tracking-tight">
+                    Atur Tag Produk / SKU
+                  </h3>
+                  <p className="text-xs text-slate-500 font-medium">
+                    {tagModalTargets.length === 1
+                      ? `${tagModalTargets[0].name} (${tagModalTargets[0].sku || tagModalTargets[0].barcode})`
+                      : `${tagModalTargets.length} produk/SKU dipilih sekaligus`}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTagModalTargetIds(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-100 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {/* Tambah Tag */}
+            <div className="space-y-2.5">
+              <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest block">
+                Tambahkan Tag Baru / Pilih Tag Tersedia
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  placeholder="Ketik tag (misal: PROMO, ROKOK, MINUMAN)..."
+                  value={tagModalInput}
+                  onChange={(e) => setTagModalInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ',') {
+                      e.preventDefault();
+                      handleStageTagAdd();
+                    }
+                  }}
+                  className="flex-1 px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold uppercase outline-none focus:bg-white focus:ring-2 focus:ring-blue-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleStageTagAdd()}
+                  disabled={!tagModalInput.trim()}
+                  className="px-4 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-200 disabled:text-slate-400 text-white rounded-xl text-xs font-black uppercase whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  + Tambah
+                </button>
+              </div>
+
+              {tagModalToAdd.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  <span className="text-[10px] font-bold text-emerald-700">Akan ditambahkan:</span>
+                  {tagModalToAdd.map(tag => (
+                    <span key={tag} className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg text-[10px] font-black uppercase">
+                      + #{tag}
+                      <button
+                        type="button"
+                        onClick={() => setTagModalToAdd(prev => prev.filter(t => t !== tag))}
+                        className="hover:text-rose-600 cursor-pointer"
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {availableTags.length > 0 && (
+                <div className="pt-2 space-y-1.5">
+                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+                    Tag yang Sudah Ada di Inventori:
+                  </p>
+                  <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                    {availableTags.map(({ tag }) => {
+                      const alreadyStaged = tagModalToAdd.includes(tag);
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => handleStageTagAdd(tag)}
+                          disabled={alreadyStaged}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase border transition-colors whitespace-nowrap cursor-pointer ${
+                            alreadyStaged
+                              ? 'bg-emerald-50 text-emerald-600 border-emerald-200 opacity-60'
+                              : 'bg-slate-50 hover:bg-blue-50 text-slate-600 hover:text-blue-700 border-slate-200 hover:border-blue-300'
+                          }`}
+                        >
+                          + #{tag}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Tag Saat Ini Pada Target (Untuk Dihapus Jika Perlu) */}
+            {existingTagsOnTargets.length > 0 && (
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl space-y-2">
+                <p className="text-[10px] font-black text-slate-500 uppercase tracking-wider">
+                  Tag Saat Ini (Klik × untuk Hapus dari {tagModalTargets.length === 1 ? 'Produk Ini' : 'SKU Terpilih'}):
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {existingTagsOnTargets.map(({ tag, count }) => {
+                    const markedRemove = tagModalToRemove.includes(tag);
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => {
+                          setTagModalToRemove(prev =>
+                            prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]
+                          );
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition-colors cursor-pointer ${
+                          markedRemove
+                            ? 'bg-rose-50 text-rose-600 border-rose-200 line-through'
+                            : 'bg-white text-slate-700 border-slate-200 hover:border-rose-300 hover:text-rose-600'
+                        }`}
+                      >
+                        <span>#{tag}{tagModalTargets.length > 1 ? ` (${count})` : ''}</span>
+                        <X size={12} />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={isSavingTags}
+                onClick={() => setTagModalTargetIds(null)}
+                className="px-4 py-2.5 text-slate-600 font-bold text-xs uppercase rounded-xl hover:bg-slate-100 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isSavingTags}
+                onClick={handleSaveTagChanges}
+                className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-black text-xs uppercase rounded-xl shadow-md shadow-blue-200 cursor-pointer"
+              >
+                {isSavingTags ? 'Menyimpan...' : 'Simpan Tag'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

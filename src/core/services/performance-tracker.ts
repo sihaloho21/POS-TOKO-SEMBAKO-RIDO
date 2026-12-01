@@ -98,58 +98,6 @@ class PerformanceTrackerService {
     }
   }
 
-  private seedInitialMetrics() {
-    const now = Date.now();
-    this.transactions = [
-      {
-        id: uuidv4(),
-        transactionId: 'init-tx-1',
-        receiptNumber: 'INV-SAMPLE-01',
-        type: 'SALE',
-        durationMs: 42,
-        itemCount: 3,
-        timestamp: new Date(now - 120000).toISOString(),
-        status: 'OPTIMAL'
-      },
-      {
-        id: uuidv4(),
-        transactionId: 'init-tx-2',
-        receiptNumber: 'INV-SAMPLE-02',
-        type: 'SALE',
-        durationMs: 65,
-        itemCount: 6,
-        timestamp: new Date(now - 60000).toISOString(),
-        status: 'OPTIMAL'
-      }
-    ];
-
-    this.syncs = [
-      {
-        id: uuidv4(),
-        entityType: 'transactions',
-        entityId: 'init-sync-1',
-        networkDurationMs: 180,
-        queueWaitLatencyMs: 1200,
-        totalLatencyMs: 1380,
-        success: true,
-        timestamp: new Date(now - 90000).toISOString(),
-        status: 'OPTIMAL'
-      },
-      {
-        id: uuidv4(),
-        entityType: 'stockMovements',
-        entityId: 'init-sync-2',
-        networkDurationMs: 210,
-        queueWaitLatencyMs: 2400,
-        totalLatencyMs: 2610,
-        success: true,
-        timestamp: new Date(now - 30000).toISOString(),
-        status: 'OPTIMAL'
-      }
-    ];
-    this.saveToStorage();
-  }
-
   private saveToStorage() {
     if (typeof window === 'undefined') return;
     try {

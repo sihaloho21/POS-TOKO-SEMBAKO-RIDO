@@ -7,6 +7,15 @@ import { StockService } from './stock-service';
 import Papa from 'papaparse';
 
 export class ProductService {
+  static normalizeTags(tags?: string[] | string): string[] {
+    if (!tags) return [];
+    const rawList = Array.isArray(tags) ? tags : tags.split(',');
+    const normalized = rawList
+      .map(t => String(t).trim().toUpperCase())
+      .filter(Boolean);
+    return Array.from(new Set(normalized));
+  }
+
   static async getAllProducts(): Promise<Product[]> {
     return db.products.toArray();
   }
@@ -65,6 +74,7 @@ export class ProductService {
                 targetStock: Number(row.targetStock || 0),
                 priceAlertThreshold: row.priceAlertThreshold ? Number(row.priceAlertThreshold) : undefined,
                 status: row.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+                tags: this.normalizeTags(row.tags)
               };
 
               const hpp = Number(row.hpp || 0);
@@ -105,6 +115,70 @@ export class ProductService {
 
     // 2. Barcode handling
     const barcode = formData.barcode || sku;
+    const normalizedBaseUnit = (formData.baseUnit || 'PCS').trim().toUpperCase() || 'PCS';
+
+    // Normalize and deduplicate conversion rules
+    const seenUnits = new Set<string>();
+    const normalizedConversionRules = (formData.conversionRules || [])
+      .map(r => {
+        const toUnit = (r.toUnit || '').trim().toUpperCase();
+        const factor = Number(r.factor);
+        const price = r.price !== undefined && r.price !== null && Number(r.price) > 0 ? Number(r.price) : undefined;
+        const ruleBarcode = r.barcode && r.barcode.trim() ? r.barcode.trim() : undefined;
+        return {
+          fromUnit: normalizedBaseUnit,
+          toUnit,
+          factor,
+          ...(price !== undefined ? { price } : {}),
+          ...(ruleBarcode ? { barcode: ruleBarcode } : {})
+        };
+      })
+      .filter(r => {
+        if (!r.toUnit || r.toUnit === normalizedBaseUnit || !(r.factor > 0) || seenUnits.has(r.toUnit)) {
+          return false;
+        }
+        seenUnits.add(r.toUnit);
+        return true;
+      });
+
+    const normalizedSaleUnits = Array.from(
+      new Set([normalizedBaseUnit, ...normalizedConversionRules.map(r => r.toUnit)])
+    );
+
+    // Normalize, deduplicate, and sort qtyPriceTiers
+    const tierMap = new Map<string, { unit: string; qty: number; price: number }>();
+    for (const rawTier of formData.qtyPriceTiers || []) {
+      const unit = (rawTier.unit || normalizedBaseUnit).trim().toUpperCase();
+      const qty = Math.round(Number(rawTier.qty));
+      const price = Math.round(Number(rawTier.price));
+      if (!unit || !normalizedSaleUnits.includes(unit) || !(qty > 1) || !(price > 0)) {
+        continue;
+      }
+      tierMap.set(`${unit}__${qty}`, { unit, qty, price });
+    }
+    const normalizedQtyPriceTiers = Array.from(tierMap.values()).sort((a, b) => {
+      if (a.unit !== b.unit) return a.unit.localeCompare(b.unit);
+      return a.qty - b.qty;
+    });
+
+    const initialFormStock = Number(formData.stock || 0);
+    const preservedExistingStock = isNew ? 0 : (oldProduct?.stock ?? initialFormStock);
+
+    // Resolve canonical HPP so normal product edits (price/tags/conversions) never overwrite WAC with 0 or stale formData.hpp
+    let resolvedHpp: number;
+    if (hpp !== undefined) {
+      const parsed = Number(hpp);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error('Nilai HPP/WAC tidak valid.');
+      }
+      resolvedHpp = parsed;
+    } else if (isNew) {
+      const parsed = Number(formData.hpp || 0);
+      resolvedHpp = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+    } else {
+      const canonicalExisting = oldCost?.hpp ?? oldProduct?.hpp ?? Number(formData.hpp || 0);
+      resolvedHpp = Number.isFinite(canonicalExisting) && canonicalExisting >= 0 ? canonicalExisting : 0;
+    }
 
     const finalProduct: Product = {
       ...(formData as Product),
@@ -114,23 +188,25 @@ export class ProductService {
       name: formData.name || 'Produk Tanpa Nama',
       categoryId: formData.categoryId || 'UNCATEGORIZED',
       productType: formData.productType || 'SEMBAKO',
-      baseUnit: formData.baseUnit || 'PCS',
+      baseUnit: normalizedBaseUnit,
       status: formData.status || 'ACTIVE',
       normalPrice: Number(formData.normalPrice || 0),
-      hpp: hpp ?? Number(formData.hpp || 0),
+      hpp: resolvedHpp,
       priceAlertThreshold: formData.priceAlertThreshold ? Number(formData.priceAlertThreshold) : undefined,
-      stock: isNew ? 0 : (oldProduct?.stock ?? 0),
+      stock: preservedExistingStock,
       minimumStock: Number(formData.minimumStock || 0),
       targetStock: Number(formData.targetStock || 0),
-      saleUnits: formData.saleUnits || [formData.baseUnit || 'PCS'],
-      conversionRules: formData.conversionRules || [],
-      createdAt: formData.createdAt || timestamp,
+      saleUnits: normalizedSaleUnits,
+      conversionRules: normalizedConversionRules,
+      qtyPriceTiers: normalizedQtyPriceTiers,
+      tags: this.normalizeTags(formData.tags),
+      createdAt: oldProduct?.createdAt || formData.createdAt || timestamp,
       updatedAt: timestamp
     };
 
     // Enforce opening cost rule: Opening stock wajib memiliki valid opening cost (> 0)
-    if (isNew && Number(formData.stock || 0) > 0) {
-      const openingCost = hpp !== undefined ? hpp : finalProduct.hpp;
+    if (isNew && initialFormStock > 0) {
+      const openingCost = resolvedHpp;
       if (!openingCost || openingCost <= 0) {
         throw new Error('Opening stock wajib memiliki valid opening cost (HPP/WAC > 0).');
       }
@@ -138,36 +214,48 @@ export class ProductService {
 
     // NO DIRECT FREE WAC EDIT:
     // Existing product costs cannot be edited arbitrarily without cost adjustment audit
-    if (!isNew && oldCost && hpp !== undefined && hpp !== oldCost.hpp) {
+    if (!isNew && oldCost && hpp !== undefined && resolvedHpp !== oldCost.hpp) {
       throw new Error('HPP/WAC tidak dapat diubah bebas secara langsung (No Direct Free Edit). Gunakan menu Koreksi HPP Resmi dengan audit trail.');
     }
 
     await db.products.put(finalProduct);
 
     // If new product has initial stock, record OPENING_BALANCE movement
-    if (isNew && Number(formData.stock || 0) > 0) {
-      const validOpeningCost = (hpp !== undefined && hpp > 0) ? hpp : finalProduct.hpp;
+    if (isNew && initialFormStock > 0) {
       await StockService.recordMovement({
         productId,
         movementType: 'OPENING_BALANCE',
-        qty: Number(formData.stock),
+        qty: initialFormStock,
         unit: finalProduct.baseUnit,
-        baseQty: Number(formData.stock),
+        baseQty: initialFormStock,
         referenceId: `init_${productId.slice(0, 8)}`,
         segmentId: finalProduct.productType === 'FRUIT' ? 'BUAH' : finalProduct.productType === 'FISH' ? 'IKAN' : 'WARUNG',
         reason: 'Stok Awal Produk Baru dengan Valid Opening Cost',
-        costSnapshot: validOpeningCost,
+        costSnapshot: resolvedHpp,
         userId: 'SYSTEM',
         deviceId: 'LOCAL',
         timestamp
       });
     }
 
-    // 3. Handle HPP (Separately)
-    if (hpp !== undefined) {
+    // Keep finalProduct.stock aligned with the stock movement ledger before cloudSetDoc
+    if (finalProduct.productType !== 'BUNDLE') {
+      const movementCount = await db.stockMovements.where('productId').equals(productId).count();
+      if (movementCount > 0) {
+        finalProduct.stock = await StockService.getDerivedStock(productId);
+      } else {
+        const refreshedProduct = await db.products.get(productId);
+        if (refreshedProduct && typeof refreshedProduct.stock === 'number') {
+          finalProduct.stock = refreshedProduct.stock;
+        }
+      }
+    }
+
+    // 3. Handle HPP (Separately) - keep productCosts initialized & synchronized
+    if (hpp !== undefined || (!isNew && !oldCost)) {
       const productCost = {
         productId,
-        hpp,
+        hpp: resolvedHpp,
         updatedAt: timestamp
       };
       await db.productCosts.put(productCost);
@@ -176,7 +264,7 @@ export class ProductService {
 
     // Check for price fluctuations
     if (oldProduct && oldCost && hpp !== undefined) {
-      await this.checkPriceFluctuation(oldProduct, oldCost.hpp, finalProduct, hpp);
+      await this.checkPriceFluctuation(oldProduct, oldCost.hpp, finalProduct, resolvedHpp);
     }
 
     await AuditEngine.log({
@@ -189,7 +277,7 @@ export class ProductService {
       after: finalProduct
     });
 
-    // Direct write to Cloud Firestore (Realtime & Instant)
+    // Direct write to Cloud Firestore (Realtime & Instant) with accurate stock
     await cloudSetDoc('products', productId, finalProduct);
 
     return productId;
@@ -373,6 +461,61 @@ export class ProductService {
       referenceId: 'BULK',
       after: { productCount: productIds.length, percentage, type }
     });
+  }
+
+  static async bulkUpdateTags(params: {
+    productIds: string[];
+    tagsToAdd?: string[];
+    tagsToRemove?: string[];
+    userId?: string;
+    role?: string;
+  }): Promise<{ updatedCount: number }> {
+    const { productIds, tagsToAdd = [], tagsToRemove = [], userId = 'SYSTEM', role = 'OWNER' } = params;
+    if (!productIds || productIds.length === 0) return { updatedCount: 0 };
+
+    const normalizedAdd = this.normalizeTags(tagsToAdd);
+    const removeSet = new Set(this.normalizeTags(tagsToRemove));
+    if (normalizedAdd.length === 0 && removeSet.size === 0) {
+      return { updatedCount: 0 };
+    }
+
+    const timestamp = new Date().toISOString();
+    let updatedCount = 0;
+
+    for (const id of productIds) {
+      const product = await db.products.get(id);
+      if (!product) continue;
+
+      const currentTags = this.normalizeTags(product.tags);
+      const filtered = currentTags.filter(t => !removeSet.has(t));
+      const nextTags = this.normalizeTags([...filtered, ...normalizedAdd]);
+
+      await db.products.update(id, {
+        tags: nextTags,
+        updatedAt: timestamp
+      });
+
+      await cloudUpdateDoc('products', id, {
+        tags: nextTags,
+        updatedAt: timestamp
+      });
+
+      updatedCount++;
+    }
+
+    if (updatedCount > 0) {
+      await AuditEngine.log({
+        userId,
+        role,
+        deviceId: 'LOCAL',
+        action: 'BULK_TAG_UPDATE',
+        module: 'INVENTORY',
+        referenceId: `TAG_${updatedCount}`,
+        after: { productCount: updatedCount, tagsToAdd: normalizedAdd, tagsToRemove: Array.from(removeSet) }
+      });
+    }
+
+    return { updatedCount };
   }
 
   static async checkLowStock(): Promise<void> {

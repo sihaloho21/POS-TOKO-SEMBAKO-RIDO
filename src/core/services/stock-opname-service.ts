@@ -3,6 +3,7 @@ import { db } from '../database';
 import type { StockOpname, StockMovement, AuditLog } from '../types';
 import { AuditEngine } from '../audit-engine';
 import { StockService } from './stock-service';
+import { cloudSetDoc } from '../firestore-realtime';
 
 export class StockOpnameService {
   static async startOpname(userId: string, deviceId: string): Promise<string> {
@@ -26,17 +27,7 @@ export class StockOpnameService {
       updatedAt: timestamp
     };
 
-    await db.stockOpnames.add(opname);
-    
-    await db.syncQueue.add({
-      entityType: 'stockOpnames',
-      entityId: opnameId,
-      action: 'CREATE',
-      payload: opname,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: timestamp
-    });
+    await cloudSetDoc('stockOpnames', opnameId, opname);
 
     return opnameId;
   }
@@ -83,22 +74,7 @@ export class StockOpnameService {
       updatedAt: timestamp
     };
 
-    await db.stockOpnames.update(opnameId, {
-      status: 'COMPLETED',
-      finalizedBy: userId,
-      finalizedAt: timestamp,
-      updatedAt: timestamp
-    });
-
-    await db.syncQueue.add({
-      entityType: 'stockOpnames',
-      entityId: opnameId,
-      action: 'UPDATE',
-      payload: updatedOpname,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: timestamp
-    });
+    await cloudSetDoc('stockOpnames', opnameId, updatedOpname);
 
     await AuditEngine.log({
       userId,

@@ -31,6 +31,15 @@ import { ErrorBoundary } from './app/components/ErrorBoundary';
 import { SyncEngine } from './core/sync-engine';
 import { ProductService } from './core/services/product-service';
 import { CloudMigrationService } from './core/services/cloud-migration-service';
+import { StockService } from './core/services/stock-service';
+import { useFirestoreCollection } from './core/firestore-realtime';
+
+function RealtimeCloudBridge() {
+  useFirestoreCollection('stockMovements');
+  useFirestoreCollection('productCosts');
+  useFirestoreCollection('bundles');
+  return null;
+}
 
 export default function App() {
   const { currentUser, isAuthenticated, initializeAuth } = useAuthStore();
@@ -47,14 +56,18 @@ export default function App() {
     // Direct Cloud Realtime Architecture: Two-way sync with Firestore cloud immediately
     SyncEngine.start();
 
-    const handleSyncOnResume = () => {
+    const runCloudAndStockSync = () => {
       if (navigator.onLine) {
-        CloudMigrationService.syncAllBiDirectional().catch(() => {});
+        CloudMigrationService.syncAllBiDirectional()
+          .then(() => StockService.syncDerivedStocksToProducts())
+          .catch(() => {});
       }
     };
 
-    window.addEventListener('focus', handleSyncOnResume);
-    window.addEventListener('online', handleSyncOnResume);
+    runCloudAndStockSync();
+
+    window.addEventListener('focus', runCloudAndStockSync);
+    window.addEventListener('online', runCloudAndStockSync);
 
     // Check low stock
     ProductService.checkLowStock().catch(err => console.warn('checkLowStock failed:', err));
@@ -63,8 +76,8 @@ export default function App() {
     }, 5 * 60 * 1000);
 
     return () => {
-      window.removeEventListener('focus', handleSyncOnResume);
-      window.removeEventListener('online', handleSyncOnResume);
+      window.removeEventListener('focus', runCloudAndStockSync);
+      window.removeEventListener('online', runCloudAndStockSync);
       SyncEngine.stop();
       clearInterval(stockInterval);
     };
@@ -175,6 +188,7 @@ export default function App() {
 
   return (
     <>
+      <RealtimeCloudBridge />
       <DashboardLayout currentTab={currentTab} onTabChange={setCurrentTab}>
         <ErrorBoundary>
           {renderContent()}

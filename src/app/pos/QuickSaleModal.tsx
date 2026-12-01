@@ -1,6 +1,8 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import type { Product } from '@/core/types';
 import { db } from '@/core/database';
+import { cloudSetDoc } from '@/core/firestore-realtime';
+import { StockService } from '@/core/services/stock-service';
 import { v4 as uuidv4 } from 'uuid';
 import { 
   Zap, 
@@ -408,7 +410,7 @@ export function QuickSaleModal({
         const initialStock = 20;
         const hppEst = Math.round(customPrice * 0.85);
 
-        await db.products.add({
+        const newProd: Product = {
           productId: newProdId,
           sku: `CUSTOM-${Date.now().toString().slice(-4)}`,
           barcode: barcodeVal,
@@ -422,17 +424,36 @@ export function QuickSaleModal({
           hpp: hppEst,
           minimumStock: 5,
           targetStock: 25,
-          stock: initialStock,
+          stock: 0,
           status: 'ACTIVE',
           createdAt: now,
           updatedAt: now
-        });
+        };
 
-        await db.productCosts.put({
+        await db.products.put(newProd);
+        await cloudSetDoc('productCosts', newProdId, {
           productId: newProdId,
           hpp: hppEst,
           updatedAt: now
         });
+
+        await StockService.recordMovement({
+          productId: newProdId,
+          movementType: 'OPENING_BALANCE',
+          qty: initialStock,
+          unit: customUnit,
+          baseQty: initialStock,
+          referenceId: `quicksale_${newProdId.slice(0, 8)}`,
+          segmentId: 'WARUNG',
+          reason: 'Stok Awal Produk Cepat (Quick Sale)',
+          costSnapshot: hppEst,
+          userId: 'SYSTEM',
+          deviceId: 'LOCAL',
+          timestamp: now
+        });
+
+        const refreshed = (await db.products.get(newProdId)) || { ...newProd, stock: initialStock };
+        await cloudSetDoc('products', newProdId, refreshed);
 
         productId = newProdId;
       } catch (err) {

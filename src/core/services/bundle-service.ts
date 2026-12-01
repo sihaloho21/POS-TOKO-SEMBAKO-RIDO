@@ -8,6 +8,7 @@ import type {
 } from '../types';
 import { StockService, type StockShortage } from './stock-service';
 import { AuditEngine } from '../audit-engine';
+import { cloudSetDoc, cloudUpdateDoc, cloudDeleteDoc } from '../firestore-realtime';
 
 export interface FlattenedBundleComponent {
   componentProductId: string;
@@ -343,7 +344,7 @@ export class BundleService {
     bundleRecord.calculatedHpp = totalHpp;
     await db.bundles.put(bundleRecord);
 
-    // 3. Register or update in Products store (PRD 10 & 12: Bundle is a product type)
+    // 3. Register or update in Products store & sync to Cloud Firestore
     const existingProduct = await db.products.get(bundleId);
     const productEntry: Product = {
       productId: bundleId,
@@ -363,7 +364,8 @@ export class BundleService {
       createdAt: existingProduct?.createdAt || now,
       updatedAt: now
     };
-    await db.products.put(productEntry);
+    await cloudSetDoc('bundles', bundleId, bundleRecord);
+    await cloudSetDoc('products', bundleId, productEntry);
 
     // 4. Audit Log
     if (params.userId) {
@@ -378,17 +380,6 @@ export class BundleService {
         after: bundleRecord
       });
     }
-
-    // 5. Sync Queue
-    await db.syncQueue.add({
-      entityType: 'bundles',
-      entityId: bundleId,
-      action: isNew ? 'CREATE' : 'UPDATE',
-      payload: bundleRecord,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: now
-    });
 
     return bundleId;
   }
@@ -405,13 +396,13 @@ export class BundleService {
     const existing = await db.bundles.get(params.bundleId);
     if (!existing) return;
 
-    await db.bundles.delete(params.bundleId);
-    
+    await cloudDeleteDoc('bundles', params.bundleId);
+
     // Set associated product to INACTIVE so it won't appear in POS
-    await db.products.update(params.bundleId, {
+    await cloudUpdateDoc('products', params.bundleId, {
       status: 'INACTIVE',
       updatedAt: new Date().toISOString()
-    });
+    }).catch(() => {});
 
     if (params.userId) {
       await AuditEngine.log({
@@ -424,15 +415,5 @@ export class BundleService {
         reason: `Menghapus paket bundle ${existing.name}`
       });
     }
-
-    await db.syncQueue.add({
-      entityType: 'bundles',
-      entityId: params.bundleId,
-      action: 'DELETE',
-      payload: { bundleId: params.bundleId },
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: new Date().toISOString()
-    });
   }
 }

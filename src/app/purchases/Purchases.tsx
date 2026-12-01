@@ -553,37 +553,69 @@ export default function Purchases() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {items.map(item => (
-                      <tr key={item.productId} className="hover:bg-slate-50/50 transition-colors">
-                        <td className="px-6 py-4"><span className="text-xs font-bold text-slate-900 uppercase">{item.name}</span></td>
-                        <td className="px-6 py-4">
-                          <div className="flex items-center justify-center gap-2">
+                    {items.map(item => {
+                      const prod = products?.find(p => p.productId === item.productId);
+                      const availableUnits = prod
+                        ? Array.from(new Set([prod.baseUnit, ...(prod.saleUnits || []), ...(prod.conversionRules || []).map(r => r.toUnit), item.unit].filter(Boolean)))
+                        : [item.unit];
+                      const convRule = prod?.conversionRules?.find(
+                        r => (r.toUnit || '').trim().toUpperCase() === (item.unit || '').trim().toUpperCase()
+                      );
+                      const basePreviewQty = convRule && convRule.factor > 0
+                        ? Number((item.quantity * convRule.factor).toFixed(4))
+                        : null;
+
+                      return (
+                        <tr key={item.productId} className="hover:bg-slate-50/50 transition-colors">
+                          <td className="px-6 py-4">
+                            <span className="text-xs font-bold text-slate-900 uppercase">{item.name}</span>
+                            {basePreviewQty !== null && prod && (
+                              <p className="text-[10px] font-bold text-indigo-600 mt-0.5">
+                                = {basePreviewQty.toLocaleString()} {prod.baseUnit} (Harga / {prod.baseUnit}: Rp {basePreviewQty > 0 ? Math.round((item.quantity * item.purchasePrice - item.discount) / basePreviewQty).toLocaleString() : 0})
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-6 py-4">
+                            <div className="flex items-center justify-center gap-2">
+                              <input 
+                                type="number" 
+                                step="any"
+                                className="w-16 px-2 py-1 bg-white border border-slate-200 rounded-lg text-xs font-black text-center" 
+                                value={item.quantity ?? 1} 
+                                onChange={e => updateItem(item.productId, 'quantity', Number(e.target.value))} 
+                              />
+                              {availableUnits.length > 1 ? (
+                                <select
+                                  value={item.unit}
+                                  onChange={e => updateItem(item.productId, 'unit', e.target.value)}
+                                  className="px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-[10px] font-black text-slate-700 uppercase outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                                >
+                                  {availableUnits.map(u => (
+                                    <option key={u} value={u}>{u}</option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <span className="text-[10px] font-black text-slate-400 uppercase">{item.unit}</span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-6 py-4 text-right">
                             <input 
                               type="number" 
-                              step="any"
-                              className="w-16 px-2 py-1 bg-white border border-slate-200 rounded-lg text-xs font-black text-center" 
-                              value={item.quantity ?? 1} 
-                              onChange={e => updateItem(item.productId, 'quantity', Number(e.target.value))} 
+                              className="w-28 px-2 py-1 bg-white border border-slate-200 rounded-lg text-xs font-black text-right" 
+                              value={item.purchasePrice ?? 0} 
+                              onChange={e => updateItem(item.productId, 'purchasePrice', Number(e.target.value))} 
                             />
-                            <span className="text-[10px] font-black text-slate-400 uppercase">{item.unit}</span>
-                          </div>
-                        </td>
-                        <td className="px-6 py-4 text-right">
-                          <input 
-                            type="number" 
-                            className="w-28 px-2 py-1 bg-white border border-slate-200 rounded-lg text-xs font-black text-right" 
-                            value={item.purchasePrice ?? 0} 
-                            onChange={e => updateItem(item.productId, 'purchasePrice', Number(e.target.value))} 
-                          />
-                        </td>
-                        <td className="px-6 py-4 text-right font-black text-slate-900 text-xs tabular-nums">
-                          Rp {(item.quantity * item.purchasePrice - item.discount).toLocaleString()}
-                        </td>
-                        <td className="px-6 py-4 text-right">
-                          <button onClick={() => removeItem(item.productId)} className="text-slate-300 hover:text-rose-500 transition-all"><Trash2 size={16} /></button>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                          <td className="px-6 py-4 text-right font-black text-slate-900 text-xs tabular-nums">
+                            Rp {(item.quantity * item.purchasePrice - item.discount).toLocaleString()}
+                          </td>
+                          <td className="px-6 py-4 text-right">
+                            <button onClick={() => removeItem(item.productId)} className="text-slate-300 hover:text-rose-500 transition-all"><Trash2 size={16} /></button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

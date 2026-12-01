@@ -7,8 +7,9 @@ import { useToastStore } from '@/core/toast-store';
 import { FruitService } from '@/core/services/fruit-service';
 import { ProductService } from '@/core/services/product-service';
 import { FinanceService } from '@/core/services/finance-service';
+import { CostingEngine } from '@/core/costing-engine';
 import { useFirestoreCollection, cloudSetDoc, cloudUpdateDoc } from '@/core/firestore-realtime';
-import type { Product } from '@/core/types';
+import type { Product, ProductCost } from '@/core/types';
 import { 
   Apple, 
   Plus, 
@@ -24,7 +25,8 @@ import {
   X,
   CheckCircle,
   ArrowDownLeft,
-  ArrowUpRight
+  ArrowUpRight,
+  Tags
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { v4 as uuidv4 } from 'uuid';
@@ -54,6 +56,8 @@ export default function FruitManagement() {
   const [formStock, setFormStock] = useState('');
   const [formMinStock, setFormMinStock] = useState('');
   const [formBaseUnit, setFormBaseUnit] = useState('KG');
+  const [formTags, setFormTags] = useState<string[]>([]);
+  const [formTagInput, setFormTagInput] = useState('');
 
   // Procurement Form State
   const [procureProductId, setProcureProductId] = useState('');
@@ -92,13 +96,22 @@ export default function FruitManagement() {
         !search ||
         p.name.toLowerCase().includes(search.toLowerCase()) ||
         (p.barcode && p.barcode.includes(search)) ||
-        (p.sku && p.sku.toLowerCase().includes(search.toLowerCase()))
+        (p.sku && p.sku.toLowerCase().includes(search.toLowerCase())) ||
+        (p.tags && p.tags.some(t => t.toLowerCase().includes(search.toLowerCase())))
       )
     );
   }, [cloudProducts, localFruits, search]);
 
+  // Live Query Canonical Product Costs (WAC/HPP)
+  const costs = useLiveQuery(() => db.productCosts.toArray(), []);
+  const costMap = React.useMemo(() => {
+    const map = new Map<string, number>();
+    costs?.forEach(c => map.set(c.productId, c.hpp));
+    return map;
+  }, [costs]);
+
   // Live Query Fruit Ledger Balances & Summaries
-  const summary = useLiveQuery(() => FruitService.getFruitSummary(), [fruits]);
+  const summary = useLiveQuery(() => FruitService.getFruitSummary(), [fruits, costs]);
 
   const openAddModal = () => {
     setEditingProduct(null);
@@ -110,20 +123,32 @@ export default function FruitManagement() {
     setFormStock('');
     setFormMinStock('');
     setFormBaseUnit('KG');
+    setFormTags([]);
+    setFormTagInput('');
     setIsAddEditModalOpen(true);
   };
 
   const openEditModal = (p: Product) => {
+    const canonicalHpp = costMap.get(p.productId) ?? p.hpp ?? 0;
     setEditingProduct(p);
     setFormName(p.name);
     setFormBarcode(p.barcode);
     setFormSku(p.sku || '');
     setFormNormalPrice(p.normalPrice.toString());
-    setFormHpp(p.hpp.toString());
+    setFormHpp(canonicalHpp.toString());
     setFormStock(p.stock.toString());
     setFormMinStock(p.minimumStock.toString());
     setFormBaseUnit(p.baseUnit || 'KG');
+    setFormTags(ProductService.normalizeTags(p.tags));
+    setFormTagInput('');
     setIsAddEditModalOpen(true);
+  };
+
+  const handleAddFruitTag = () => {
+    const parsed = ProductService.normalizeTags(formTagInput);
+    if (parsed.length === 0) return;
+    setFormTags(prev => ProductService.normalizeTags([...prev, ...parsed]));
+    setFormTagInput('');
   };
 
   const handleSaveProduct = async (e: React.FormEvent) => {
@@ -134,7 +159,7 @@ export default function FruitManagement() {
     }
     const price = Number(formNormalPrice);
     const hpp = Number(formHpp);
-    if (price <= 0 || hpp < 0) {
+    if (price <= 0 || !Number.isFinite(hpp) || hpp < 0) {
       addToast('Harga jual dan harga modal harus valid', 'error');
       return;
     }
@@ -142,24 +167,43 @@ export default function FruitManagement() {
     try {
       const now = new Date().toISOString();
       const minStockNum = formMinStock.trim() ? Number(formMinStock) : 0;
+      const normalizedTags = ProductService.normalizeTags([...formTags, ...ProductService.normalizeTags(formTagInput)]);
 
       if (editingProduct) {
-        // Update product & sync to Firestore
+        const currentCanonicalHpp = costMap.get(editingProduct.productId) ?? editingProduct.hpp ?? 0;
+
+        // Preserve canonical HPP on metadata updates; only Owner can intentionally adjust HPP via CostingEngine
         await cloudUpdateDoc('products', editingProduct.productId, {
           name: formName.trim(),
           barcode: formBarcode.trim(),
           sku: formSku.trim() || undefined,
           normalPrice: price,
-          hpp,
+          hpp: currentCanonicalHpp,
           minimumStock: minStockNum,
           baseUnit: formBaseUnit,
+          tags: normalizedTags,
           updatedAt: now
         });
-        await cloudSetDoc('productCosts', editingProduct.productId, {
-          productId: editingProduct.productId,
-          hpp,
-          updatedAt: now
-        });
+
+        if (!costMap.has(editingProduct.productId)) {
+          await cloudSetDoc('productCosts', editingProduct.productId, {
+            productId: editingProduct.productId,
+            hpp: currentCanonicalHpp,
+            updatedAt: now
+          });
+        }
+
+        if (isOwner && Math.round(hpp) !== Math.round(currentCanonicalHpp)) {
+          await CostingEngine.recordCostAdjustment({
+            productId: editingProduct.productId,
+            newHpp: Math.round(hpp),
+            reason: 'Penyesuaian HPP Master Buah',
+            notes: `Diubah manual dari Rp ${currentCanonicalHpp.toLocaleString()} menjadi Rp ${Math.round(hpp).toLocaleString()}`,
+            userId: currentUser?.userId || 'SYSTEM',
+            role: currentUser?.role || 'OWNER',
+            deviceId
+          });
+        }
         addToast(`Produk buah ${formName} berhasil diperbarui!`, 'success');
       } else {
         // Create product & sync to Firestore
@@ -179,18 +223,19 @@ export default function FruitManagement() {
           productType: 'FRUIT',
           baseUnit: formBaseUnit,
           saleUnits: [formBaseUnit, ...(formBaseUnit === 'KG' ? ['GRAM'] : [])],
-          conversionRules: formBaseUnit === 'KG' ? [{ fromUnit: 'GRAM', toUnit: 'KG', factor: 0.001 }] : [],
+          conversionRules: formBaseUnit === 'KG' ? [{ fromUnit: 'KG', toUnit: 'GRAM', factor: 0.001 }] : [],
           normalPrice: price,
           hpp,
           stock: 0,
           minimumStock: minStockNum,
           targetStock: minStockNum > 0 ? minStockNum * 3 : 0,
           status: 'ACTIVE',
+          tags: normalizedTags,
           createdAt: now,
           updatedAt: now
         };
 
-        await cloudSetDoc('products', newId, newProduct);
+        await db.products.put(newProduct);
         await cloudSetDoc('productCosts', newId, {
           productId: newId,
           hpp,
@@ -214,6 +259,8 @@ export default function FruitManagement() {
             timestamp: now
           });
         }
+        const finalFruitProduct = (await db.products.get(newId)) || { ...newProduct, stock: initialStockNum };
+        await cloudSetDoc('products', newId, finalFruitProduct);
         addToast(`Buah baru ${formName} berhasil didaftarkan!`, 'success');
       }
       setIsAddEditModalOpen(false);
@@ -533,9 +580,10 @@ export default function FruitManagement() {
             <tbody className="divide-y divide-slate-100">
               {fruits && fruits.length > 0 ? (
                 fruits.map((item) => {
-                  const marginPct = item.normalPrice > 0 ? Math.round(((item.normalPrice - item.hpp) / item.normalPrice) * 100) : 0;
+                  const canonicalHpp = costMap.get(item.productId) ?? item.hpp ?? 0;
+                  const marginPct = item.normalPrice > 0 ? Math.round(((item.normalPrice - canonicalHpp) / item.normalPrice) * 100) : 0;
                   const isLow = (item.stock || 0) <= (item.minimumStock || 5);
-                  const totalAsset = Math.round((item.stock || 0) * (item.hpp || 0));
+                  const totalAsset = Math.round((item.stock || 0) * canonicalHpp);
 
                   return (
                     <tr key={item.productId} className="hover:bg-slate-50/80 transition-colors">
@@ -546,7 +594,14 @@ export default function FruitManagement() {
                           </span>
                           <div>
                             <p className="font-black text-slate-900 text-sm leading-tight">{item.name}</p>
-                            <span className="text-[10px] text-slate-400 font-medium">Kategori: Buah Segar</span>
+                            <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                              <span className="text-[10px] text-slate-400 font-medium">Kategori: Buah Segar</span>
+                              {item.tags && item.tags.map(tag => (
+                                <span key={tag} className="text-[9px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded uppercase tracking-wider">
+                                  #{tag}
+                                </span>
+                              ))}
+                            </div>
                           </div>
                         </div>
                       </td>
@@ -560,7 +615,7 @@ export default function FruitManagement() {
                         </span>
                       </td>
                       <td className="py-3.5 px-4 text-right font-bold text-slate-700 tabular-nums">
-                        Rp {item.hpp.toLocaleString()}
+                        Rp {canonicalHpp.toLocaleString()}
                       </td>
                       <td className="py-3.5 px-4 text-right font-black text-emerald-600 tabular-nums">
                         Rp {item.normalPrice.toLocaleString()}
@@ -697,10 +752,11 @@ export default function FruitManagement() {
                       type="number"
                       required
                       min="0"
+                      disabled={Boolean(editingProduct) && !isOwner}
                       placeholder="0"
                       value={formHpp}
                       onChange={(e) => setFormHpp(e.target.value)}
-                      className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold tabular-nums focus:bg-white focus:ring-2 focus:ring-emerald-500 outline-none"
+                      className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold tabular-nums focus:bg-white focus:ring-2 focus:ring-emerald-500 outline-none disabled:opacity-60"
                     />
                   </div>
                   <div>
@@ -754,6 +810,53 @@ export default function FruitManagement() {
                       className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold tabular-nums focus:bg-white outline-none"
                     />
                   </div>
+                </div>
+
+                {/* Tags Buah / SKU */}
+                <div className="space-y-2">
+                  <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                    <Tags size={13} className="text-emerald-600" />
+                    <span>Tags Produk (Opsional)</span>
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      placeholder="Misal: PROMO, MUSIMAN, LOKAL"
+                      value={formTagInput}
+                      onChange={(e) => setFormTagInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ',') {
+                          e.preventDefault();
+                          handleAddFruitTag();
+                        }
+                      }}
+                      className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold uppercase focus:bg-white focus:ring-2 focus:ring-emerald-500 outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddFruitTag}
+                      disabled={!formTagInput.trim()}
+                      className="px-3 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-200 disabled:text-slate-400 text-white rounded-xl text-[11px] font-black uppercase whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      + Tag
+                    </button>
+                  </div>
+                  {formTags.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {formTags.map(tag => (
+                        <span key={tag} className="inline-flex items-center gap-1 px-2.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg text-[10px] font-black uppercase">
+                          #{tag}
+                          <button
+                            type="button"
+                            onClick={() => setFormTags(prev => prev.filter(t => t !== tag))}
+                            className="hover:text-rose-600 cursor-pointer"
+                          >
+                            <X size={11} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex gap-2.5 pt-4 border-t border-slate-100">

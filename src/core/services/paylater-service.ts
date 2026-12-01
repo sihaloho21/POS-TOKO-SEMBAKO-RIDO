@@ -4,7 +4,7 @@ import type { PayLaterBill, PayLaterInstallment, FinanceEvent, MoneyStorageId } 
 import { FinanceService } from './finance-service';
 import { AuditEngine } from '../audit-engine';
 import { addMonths, setDate } from 'date-fns';
-import { cloudSetDoc } from '../firestore-realtime';
+import { cloudSetDoc, cloudUpdateDoc } from '../firestore-realtime';
 
 export class PayLaterService {
   /**
@@ -48,22 +48,10 @@ export class PayLaterService {
       });
     }
 
-    await db.transaction('rw', [db.payLaterBills, db.payLaterInstallments, db.syncQueue], async () => {
-      await db.payLaterBills.add(bill);
-      for (const inst of installments) {
-        await db.payLaterInstallments.add(inst);
-      }
-      
-      await db.syncQueue.add({
-        entityType: 'payLaterBills',
-        entityId: billId,
-        action: 'CREATE',
-        payload: bill,
-        status: 'PENDING',
-        retryCount: 0,
-        createdAt: params.createdAt
-      });
-    });
+    await cloudSetDoc('payLaterBills', billId, bill);
+    for (const inst of installments) {
+      await cloudSetDoc('payLaterInstallments', inst.installmentId, inst);
+    }
 
     return billId;
   }
@@ -109,41 +97,25 @@ export class PayLaterService {
       timestamp: now
     };
 
-    await db.transaction('rw', [db.payLaterInstallments, db.payLaterBills, db.financeEvents, db.auditLogs, db.syncQueue], async () => {
-      await db.payLaterInstallments.update(params.installmentId, updatedInstallment);
-      await db.financeEvents.add(financeEvent);
+    await cloudSetDoc('payLaterInstallments', params.installmentId, updatedInstallment);
+    await cloudSetDoc('financeEvents', financeEventId, financeEvent);
 
     await AuditEngine.log({
       userId: params.userId,
       role: params.role,
       deviceId: params.deviceId,
       action: 'PAYLATER_INSTALLMENT_PAID',
-        module: 'FINANCE',
-        referenceId: params.installmentId,
-        after: { installment: inst, storage: params.moneyStorageId }
-      });
-
-      // 4. Check if all installments are paid to close the bill
-      const allInsts = await db.payLaterInstallments.where('billId').equals(inst.billId).toArray();
-      const allPaid = allInsts.every(it => it.installmentId === params.installmentId ? true : it.status === 'PAID');
-      
-      if (allPaid) {
-        await db.payLaterBills.update(inst.billId, { status: 'PAID' });
-      }
-
-      // 5. Sync
-      await db.syncQueue.add({
-        entityType: 'financeEvents',
-        entityId: financeEventId,
-        action: 'CREATE',
-        payload: financeEvent,
-        status: 'PENDING',
-        retryCount: 0,
-        createdAt: now
-      });
+      module: 'FINANCE',
+      referenceId: params.installmentId,
+      after: { installment: inst, storage: params.moneyStorageId }
     });
 
-    await cloudSetDoc('payLaterInstallments', params.installmentId, updatedInstallment).catch(() => {});
-    await cloudSetDoc('financeEvents', financeEventId, financeEvent).catch(() => {});
+    // Check if all installments are paid to close the bill
+    const allInsts = await db.payLaterInstallments.where('billId').equals(inst.billId).toArray();
+    const allPaid = allInsts.every(it => it.installmentId === params.installmentId ? true : it.status === 'PAID');
+
+    if (allPaid) {
+      await cloudUpdateDoc('payLaterBills', inst.billId, { status: 'PAID' });
+    }
   }
 }

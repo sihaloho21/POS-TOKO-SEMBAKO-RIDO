@@ -2,6 +2,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { db } from '../database';
 import type { Supplier } from '../types';
 import { AuditEngine } from '../audit-engine';
+import { cloudSetDoc, cloudUpdateDoc, cloudDeleteDoc } from '../firestore-realtime';
 
 export class SupplierService {
   static async getAllSuppliers(): Promise<Supplier[]> {
@@ -35,21 +36,10 @@ export class SupplierService {
       updatedAt: now,
     };
 
-    // 1. Save to local Dexie
-    await db.suppliers.add(supplier);
+    // Save locally + queue instant Cloud Firestore sync
+    await cloudSetDoc('suppliers', supplierId, supplier);
 
-    // 2. Queue for Cloud Sync
-    await db.syncQueue.add({
-      entityType: 'suppliers',
-      entityId: supplierId,
-      action: 'CREATE',
-      payload: supplier,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: now,
-    });
-
-    // 3. Audit trail
+    // Audit trail
     await AuditEngine.log({
       userId: params.userId,
       role: 'OWNER',
@@ -82,21 +72,10 @@ export class SupplierService {
       updatedAt: now,
     };
 
-    // 1. Update local Dexie
-    await db.suppliers.update(supplierId, updated);
+    // Update locally + queue instant Cloud Firestore sync
+    await cloudUpdateDoc('suppliers', supplierId, updated);
 
-    // 2. Queue for sync
-    await db.syncQueue.add({
-      entityType: 'suppliers',
-      entityId: supplierId,
-      action: 'UPDATE',
-      payload: updated,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: now,
-    });
-
-    // 3. Audit log
+    // Audit log
     await AuditEngine.log({
       userId,
       role: 'OWNER',
@@ -129,19 +108,9 @@ export class SupplierService {
 
     if (purchaseCount > 0) {
       // Cannot hard delete because of ledger integrity - deactivate instead
-      await db.suppliers.update(supplierId, {
+      await cloudUpdateDoc('suppliers', supplierId, {
         status: 'INACTIVE',
         updatedAt: now,
-      });
-
-      await db.syncQueue.add({
-        entityType: 'suppliers',
-        entityId: supplierId,
-        action: 'UPDATE',
-        payload: { ...existing, status: 'INACTIVE', updatedAt: now },
-        status: 'PENDING',
-        retryCount: 0,
-        createdAt: now,
       });
 
       await AuditEngine.log({
@@ -162,17 +131,7 @@ export class SupplierService {
     }
 
     // Hard delete safely if no purchase history exists
-    await db.suppliers.delete(supplierId);
-
-    await db.syncQueue.add({
-      entityType: 'suppliers',
-      entityId: supplierId,
-      action: 'DELETE',
-      payload: { supplierId },
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: now,
-    });
+    await cloudDeleteDoc('suppliers', supplierId);
 
     await AuditEngine.log({
       userId,
@@ -192,76 +151,8 @@ export class SupplierService {
     };
   }
 
-  static async seedSampleSuppliersIfEmpty(userId: string): Promise<boolean> {
-    const count = await db.suppliers.count();
-    if (count > 0) return false;
-
-    const samples = [
-      {
-        name: 'CV Beras Sumber Makmur Cipinang',
-        phone: '081234567890',
-        address: 'Pasar Induk Beras Cipinang Blok A2 No. 12, Jakarta Timur',
-        notes: 'Pemasok beras Setra Ramos, Pandan Wangi, & Ketan. Pembayaran tempo 14 hari.',
-        status: 'ACTIVE' as const,
-      },
-      {
-        name: 'PT Wings Surya Distributor',
-        phone: '081398765432',
-        address: 'Kawasan Industri Pulogadung Kav. 18, Jakarta',
-        notes: 'Distributor resmi minyak goreng Tropical, sabun cuci, mie Sedaap, dan deterjen.',
-        status: 'ACTIVE' as const,
-      },
-      {
-        name: 'Grosir Telur Ayam Berkah Jaya',
-        phone: '085712345678',
-        address: 'Jl. Raya Bogor KM 28, Cibubur, Ciracas',
-        notes: 'Pasokan telur ayam ras per peti (10 kg/peti) dan telur bebek. Pengiriman tiap Selasa & Jumat.',
-        status: 'ACTIVE' as const,
-      },
-      {
-        name: 'Supplier Ikan Cikande',
-        phone: '081288991122',
-        address: 'Kawasan Sentra Budidaya Cikande, Kab. Serang, Banten',
-        notes: 'Pemasok utama ikan konsumsi hidup: Nila, Ikan Mas, Lele, Patin per KG.',
-        status: 'ACTIVE' as const,
-      },
-      {
-        name: 'Supplier Ikan Pasar Rau',
-        phone: '085711223344',
-        address: 'Pasar Induk Rau Blok Ikan No. 15, Kota Serang, Banten',
-        notes: 'Pemasok harian ikan segar & hidup: Gurame, Nila, Lele konsumsi.',
-        status: 'ACTIVE' as const,
-      },
-      {
-        name: 'TPI Muara Angke (Ikan Basah & Segar)',
-        phone: '082188776655',
-        address: 'Dermaga TPI Muara Angke, Pluit, Penjaringan, Jakarta Utara',
-        notes: 'Pemasok ikan mas, nila, lele hidup, cumi, dan udang vaname segar langsung dari nelayan.',
-        status: 'ACTIVE' as const,
-      },
-      {
-        name: 'PT Indofood Sukses Makmur Tbk (Distribusi)',
-        phone: '081122334455',
-        address: 'Jl. Jend. Sudirman Kav. 76-78, Jakarta Selatan',
-        notes: 'Pemasok tepung terigu Segitiga Biru, Cakra Kembar, Indomie, dan minyak goreng Bimoli.',
-        status: 'ACTIVE' as const,
-      },
-      {
-        name: 'UD Bawang & Bumbu Dapur Brebes',
-        phone: '087855443322',
-        address: 'Pasar Induk Kramat Jati Blok C No. 44, Jakarta Timur',
-        notes: 'Bawang merah Brebes super, bawang putih honan, cabai rawit merah, dan rempah bumbu sembako.',
-        status: 'ACTIVE' as const,
-      },
-    ];
-
-    for (const sample of samples) {
-      await this.createSupplier({
-        ...sample,
-        userId,
-      });
-    }
-
-    return true;
+  static async seedSampleSuppliersIfEmpty(_userId: string): Promise<boolean> {
+    // Auto/sample seeding disabled: suppliers must be added manually by Admin/Owner
+    return false;
   }
 }

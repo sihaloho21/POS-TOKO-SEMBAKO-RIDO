@@ -5,14 +5,19 @@ import type { UnitConversion, Product } from '../types';
  * Example: 107 BATANG with rule (1 BUNGKUS = 20 BATANG) -> "5 BUNGKUS + 7 BATANG"
  */
 export function formatMultiUnitBreakdown(
-  stock: number,
+  stock: number | undefined | null,
   baseUnit: string,
   conversionRules?: UnitConversion[]
 ): string {
-  const currentStock = Math.round(stock);
+  const numericStock = Number(stock);
+  const currentStock = Number.isFinite(numericStock) ? Number(numericStock.toFixed(4)) : 0;
+  const formatQty = (val: number) => {
+    const rounded = Number(val.toFixed(2));
+    return Number.isInteger(rounded) ? rounded.toLocaleString('id-ID') : rounded.toString();
+  };
 
   if (!conversionRules || conversionRules.length === 0) {
-    return `${currentStock} ${baseUnit}`;
+    return `${formatQty(currentStock)} ${baseUnit}`;
   }
 
   // Filter valid rules where factor > 1 (packaging units) and sort descending
@@ -21,7 +26,7 @@ export function formatMultiUnitBreakdown(
     .sort((a, b) => b.factor - a.factor);
 
   if (packRules.length === 0) {
-    return `${currentStock} ${baseUnit}`;
+    return `${formatQty(currentStock)} ${baseUnit}`;
   }
 
   // Check if negative
@@ -33,12 +38,12 @@ export function formatMultiUnitBreakdown(
     const fullPacks = Math.floor(remaining / rule.factor);
     if (fullPacks > 0) {
       parts.push(`${fullPacks} ${rule.toUnit}`);
-      remaining = remaining % rule.factor;
+      remaining = Number((remaining % rule.factor).toFixed(4));
     }
   }
 
   if (remaining > 0 || parts.length === 0) {
-    parts.push(`${remaining} ${baseUnit}`);
+    parts.push(`${formatQty(remaining)} ${baseUnit}`);
   }
 
   const result = parts.join(' + ');
@@ -53,22 +58,29 @@ export function getProductAvailableUnits(
   fallbackBasePrice?: number
 ): { unit: string; price: number; factor: number; barcode?: string }[] {
   const basePrice = fallbackBasePrice ?? product.normalPrice;
+  const normBaseUnit = (product.baseUnit || 'PCS').trim().toUpperCase() || 'PCS';
   const list: { unit: string; price: number; factor: number; barcode?: string }[] = [
     {
-      unit: product.baseUnit,
+      unit: normBaseUnit,
       price: basePrice,
       factor: 1,
       barcode: product.barcode
     }
   ];
 
+  const seen = new Set<string>([normBaseUnit]);
+
   if (product.conversionRules && product.conversionRules.length > 0) {
     for (const rule of product.conversionRules) {
-      const unitPrice = rule.price && rule.price > 0 ? rule.price : basePrice * rule.factor;
+      const normToUnit = (rule.toUnit || '').trim().toUpperCase();
+      const factor = Number(rule.factor);
+      if (!normToUnit || seen.has(normToUnit) || !(factor > 0)) continue;
+      seen.add(normToUnit);
+      const unitPrice = rule.price && rule.price > 0 ? rule.price : basePrice * factor;
       list.push({
-        unit: rule.toUnit,
+        unit: normToUnit,
         price: unitPrice,
-        factor: rule.factor,
+        factor,
         barcode: rule.barcode
       });
     }

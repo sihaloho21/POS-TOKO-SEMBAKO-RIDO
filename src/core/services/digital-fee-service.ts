@@ -112,13 +112,7 @@ export class DigitalFeeService {
       console.warn('Gagal memuat digital fee settings dari database lokal, menggunakan default:', err);
     }
 
-    // Auto-seed default settings into Dexie if absent
-    try {
-      await db.settings.put(DEFAULT_DIGITAL_FEE_SETTINGS);
-    } catch {
-      // Ignore if db is busy
-    }
-
+    // Return in-memory default configuration without auto-writing to DB unless Admin explicitly saves
     return DEFAULT_DIGITAL_FEE_SETTINGS;
   }
 
@@ -155,24 +149,12 @@ export class DigitalFeeService {
       configs: mergedConfigs
     };
 
-    // 1. Save locally to Dexie
-    await db.settings.put(updated);
-
-    // 2. Queue sync to Firestore
+    // 1. Save locally to Dexie and sync to Firestore via single queue gateway
     try {
-      await db.syncQueue.add({
-        entityType: 'settings',
-        entityId: DIGITAL_FEE_SETTINGS_ID,
-        action: 'UPDATE',
-        payload: updated,
-        status: 'PENDING',
-        retryCount: 0,
-        createdAt: timestamp
-      });
-      // Fire-and-forget direct cloud push
       await cloudSetDoc('settings', DIGITAL_FEE_SETTINGS_ID, updated);
     } catch (e) {
-      console.warn('Cloud sync for digital fee settings deferred to queue:', e);
+      await db.settings.put(updated);
+      console.warn('Cloud sync for digital fee settings deferred:', e);
     }
 
     // 3. Audit log

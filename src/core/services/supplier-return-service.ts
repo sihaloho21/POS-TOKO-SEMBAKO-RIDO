@@ -62,18 +62,7 @@ export class SupplierReturnService {
       deviceId: params.deviceId,
       timestamp
     };
-    await db.financeEvents.add(financeEvent);
-    await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent).catch(() => {});
-
-    await db.syncQueue.add({
-      entityType: 'financeEvents',
-      entityId: financeEvent.financeEventId,
-      action: 'CREATE',
-      payload: financeEvent,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: timestamp
-    });
+    await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent);
 
     await AuditEngine.log({
       userId: params.userId,

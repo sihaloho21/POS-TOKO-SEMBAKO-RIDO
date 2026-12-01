@@ -89,16 +89,26 @@ export class PrintService {
           </div>`
         : '';
 
+      const qtyDisplay = Number.isInteger(item.quantity) ? String(item.quantity) : item.quantity.toFixed(2);
+      const priceDetailLeft = item.appliedTierLabel
+        ? `${qtyDisplay} ${item.unit || ''} · ${item.appliedTierLabel}`
+        : `@ ${item.unitPrice.toLocaleString()}${item.unit ? ` / ${item.unit}` : ''}`;
+
+      const savingsLine = settings.showSavings && item.tierSavings && item.tierSavings > 0
+        ? `<div style="padding-left: 8px; font-size: 0.78em; color: #166534; margin-bottom: 4px;">Hemat Paket: Rp ${item.tierSavings.toLocaleString()}</div>`
+        : '';
+
       return `
         <div style="display: flex; justify-content: space-between; margin-bottom: 2px;">
           <span style="text-transform: uppercase; font-weight: bold;">${item.nameSnapshot} ${item.isBundle ? '[PAKET]' : ''}</span>
-          <span>${item.quantity.toFixed(2)}</span>
+          <span>${qtyDisplay} ${item.unit || ''}</span>
         </div>
         ${bundleLines}
-        <div style="display: flex; justify-content: space-between; padding-left: 8px; margin-bottom: 6px; font-size: 0.9em;">
-          <span>@ ${item.unitPrice.toLocaleString()}</span>
+        <div style="display: flex; justify-content: space-between; padding-left: 8px; margin-bottom: ${savingsLine ? '2px' : '6px'}; font-size: 0.9em;">
+          <span>${priceDetailLeft}</span>
           <span>${item.subtotal.toLocaleString()}</span>
         </div>
+        ${savingsLine}
       `;
     }).join('');
 
