@@ -117,7 +117,26 @@ export class ProductService {
     const barcode = formData.barcode || sku;
     const normalizedBaseUnit = (formData.baseUnit || 'PCS').trim().toUpperCase() || 'PCS';
 
-    // Normalize and deduplicate conversion rules
+    const initialFormStock = Number(formData.stock || 0);
+    const preservedExistingStock = isNew ? 0 : (oldProduct?.stock ?? initialFormStock);
+
+    // Resolve canonical HPP so normal product edits (price/tags/conversions) never overwrite WAC with 0 or stale formData.hpp
+    let resolvedHpp: number;
+    if (hpp !== undefined) {
+      const parsed = Number(hpp);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error('Nilai HPP/WAC tidak valid.');
+      }
+      resolvedHpp = parsed;
+    } else if (isNew) {
+      const parsed = Number(formData.hpp || 0);
+      resolvedHpp = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+    } else {
+      const canonicalExisting = oldCost?.hpp ?? oldProduct?.hpp ?? Number(formData.hpp || 0);
+      resolvedHpp = Number.isFinite(canonicalExisting) && canonicalExisting >= 0 ? canonicalExisting : 0;
+    }
+
+    // Normalize and deduplicate conversion rules (preserving manual or auto per-unit HPP)
     const seenUnits = new Set<string>();
     const normalizedConversionRules = (formData.conversionRules || [])
       .map(r => {
@@ -125,11 +144,19 @@ export class ProductService {
         const factor = Number(r.factor);
         const price = r.price !== undefined && r.price !== null && Number(r.price) > 0 ? Number(r.price) : undefined;
         const ruleBarcode = r.barcode && r.barcode.trim() ? r.barcode.trim() : undefined;
+        const isHppManual = Boolean(r.isHppManual);
+        const ruleHpp = isHppManual && r.hpp !== undefined && r.hpp !== null && Number(r.hpp) >= 0
+          ? Math.round(Number(r.hpp))
+          : (resolvedHpp > 0 && factor > 0
+              ? Math.round(resolvedHpp * factor)
+              : (r.hpp !== undefined && r.hpp !== null && Number(r.hpp) > 0 ? Math.round(Number(r.hpp)) : undefined));
         return {
           fromUnit: normalizedBaseUnit,
           toUnit,
           factor,
           ...(price !== undefined ? { price } : {}),
+          ...(ruleHpp !== undefined ? { hpp: ruleHpp } : {}),
+          isHppManual,
           ...(ruleBarcode ? { barcode: ruleBarcode } : {})
         };
       })
@@ -160,25 +187,6 @@ export class ProductService {
       if (a.unit !== b.unit) return a.unit.localeCompare(b.unit);
       return a.qty - b.qty;
     });
-
-    const initialFormStock = Number(formData.stock || 0);
-    const preservedExistingStock = isNew ? 0 : (oldProduct?.stock ?? initialFormStock);
-
-    // Resolve canonical HPP so normal product edits (price/tags/conversions) never overwrite WAC with 0 or stale formData.hpp
-    let resolvedHpp: number;
-    if (hpp !== undefined) {
-      const parsed = Number(hpp);
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        throw new Error('Nilai HPP/WAC tidak valid.');
-      }
-      resolvedHpp = parsed;
-    } else if (isNew) {
-      const parsed = Number(formData.hpp || 0);
-      resolvedHpp = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-    } else {
-      const canonicalExisting = oldCost?.hpp ?? oldProduct?.hpp ?? Number(formData.hpp || 0);
-      resolvedHpp = Number.isFinite(canonicalExisting) && canonicalExisting >= 0 ? canonicalExisting : 0;
-    }
 
     const finalProduct: Product = {
       ...(formData as Product),

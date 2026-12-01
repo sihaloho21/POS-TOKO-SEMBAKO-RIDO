@@ -473,27 +473,30 @@ export default function POS() {
 
   // Recalculate cart item prices when customer or transactionType (SALE <-> GAJIAN) changes
   useEffect(() => {
-    if (cart.length === 0 || !products) return;
+    if (cart.length === 0 || !rawProducts) return;
     setCart(prevCart =>
       prevCart.map(item => {
-        const prod = products.find(p => p.productId === item.productId);
+        const prod = rawProducts.find(p => p.productId === item.productId);
         if (!prod) return item;
-        const pricing = PricingEngine.calculateItemPrice({
+        const pricing = PricingEngine.calculateCartItemPricing({
           product: prod,
           customer: selectedCustomer || undefined,
           transactionType,
-          unit: item.unit || prod.baseUnit
+          unit: item.unit || prod.baseUnit,
+          quantity: item.quantity
         });
         return {
           ...item,
-          unitPrice: pricing.price,
+          unitPrice: pricing.unitPrice,
           priceSource: pricing.priceSource,
-          netPrice: pricing.price,
-          subtotal: Math.round(pricing.price * item.quantity)
+          netPrice: pricing.unitPrice,
+          subtotal: pricing.subtotal,
+          appliedTierLabel: pricing.appliedTierLabel,
+          tierSavings: pricing.savings > 0 ? pricing.savings : undefined
         };
       })
     );
-  }, [selectedCustomer, transactionType]);
+  }, [selectedCustomer, transactionType, rawProducts]);
 
   const addToCart = (product: Product, qtyOrKg?: number, preferredUnit?: string) => {
     const isWeightedItem = product.productType === 'FISH' || product.productType === 'FRUIT' || (product.baseUnit === 'KG' && !product.productType);
@@ -503,14 +506,6 @@ export default function POS() {
     }
 
     const targetUnit = preferredUnit || product.baseUnit;
-
-    const pricing = PricingEngine.calculateItemPrice({
-      product,
-      customer: selectedCustomer || undefined,
-      transactionType,
-      unit: targetUnit
-    });
-
     const quantity = qtyOrKg || 1;
     // Distinguish cart items by productId AND unit (e.g. 1 BUNGKUS + 2 BATANG in the same cart)
     const existing = cart.find(item => item.productId === product.productId && item.unit === targetUnit);
@@ -520,23 +515,48 @@ export default function POS() {
       const newTotalQty = isWeighted
         ? Number((existing.quantity + quantity).toFixed(2))
         : existing.quantity + quantity;
+      const pricing = PricingEngine.calculateCartItemPricing({
+        product,
+        customer: selectedCustomer || undefined,
+        transactionType,
+        unit: targetUnit,
+        quantity: newTotalQty
+      });
       setCart(cart.map(item => 
         (item.productId === product.productId && item.unit === targetUnit)
-          ? { ...item, quantity: newTotalQty, subtotal: Math.round(newTotalQty * item.unitPrice) } 
+          ? {
+              ...item,
+              quantity: newTotalQty,
+              unitPrice: pricing.unitPrice,
+              netPrice: pricing.unitPrice,
+              priceSource: pricing.priceSource,
+              subtotal: pricing.subtotal,
+              appliedTierLabel: pricing.appliedTierLabel,
+              tierSavings: pricing.savings > 0 ? pricing.savings : undefined
+            }
           : item
       ));
     } else {
+      const pricing = PricingEngine.calculateCartItemPricing({
+        product,
+        customer: selectedCustomer || undefined,
+        transactionType,
+        unit: targetUnit,
+        quantity
+      });
       setCart([...cart, {
         productId: product.productId,
         nameSnapshot: product.name,
         barcodeSnapshot: product.barcode,
         quantity: quantity,
         unit: targetUnit,
-        unitPrice: pricing.price,
+        unitPrice: pricing.unitPrice,
         priceSource: pricing.priceSource,
         discount: 0,
-        netPrice: pricing.price,
-        subtotal: Math.round(pricing.price * quantity),
+        netPrice: pricing.unitPrice,
+        subtotal: pricing.subtotal,
+        appliedTierLabel: pricing.appliedTierLabel,
+        tierSavings: pricing.savings > 0 ? pricing.savings : undefined,
         hppSnapshot: ProductService.calculateUnitHpp(product, targetUnit),
         isBundle: product.productType === 'BUNDLE'
       }]);
@@ -551,6 +571,37 @@ export default function POS() {
     setWeightProduct(null);
   };
 
+  const setCartItemQuantity = (productId: string, exactQty: number, unit?: string) => {
+    setCart(cart.map(item => {
+      if (item.productId === productId && (!unit || item.unit === unit)) {
+        const newQty = Math.max(0, Number(exactQty.toFixed(2)));
+        if (newQty <= 0) return null;
+        const prod = rawProducts.find(p => p.productId === productId);
+        if (prod) {
+          const pricing = PricingEngine.calculateCartItemPricing({
+            product: prod,
+            customer: selectedCustomer || undefined,
+            transactionType,
+            unit: item.unit || prod.baseUnit,
+            quantity: newQty
+          });
+          return {
+            ...item,
+            quantity: newQty,
+            unitPrice: pricing.unitPrice,
+            netPrice: pricing.unitPrice,
+            priceSource: pricing.priceSource,
+            subtotal: pricing.subtotal,
+            appliedTierLabel: pricing.appliedTierLabel,
+            tierSavings: pricing.savings > 0 ? pricing.savings : undefined
+          };
+        }
+        return { ...item, quantity: newQty, subtotal: Math.round(newQty * item.unitPrice) };
+      }
+      return item;
+    }).filter(Boolean) as TransactionItem[]);
+  };
+
   const updateQuantity = (productId: string, delta: number, unit?: string) => {
     setCart(cart.map(item => {
       if (item.productId === productId && (!unit || item.unit === unit)) {
@@ -558,6 +609,26 @@ export default function POS() {
         const step = isKg ? (delta > 0 ? 0.25 : -0.25) : delta;
         const newQty = Math.max(0, Number((item.quantity + step).toFixed(2)));
         if (newQty <= 0) return null;
+        const prod = rawProducts.find(p => p.productId === productId);
+        if (prod) {
+          const pricing = PricingEngine.calculateCartItemPricing({
+            product: prod,
+            customer: selectedCustomer || undefined,
+            transactionType,
+            unit: item.unit || prod.baseUnit,
+            quantity: newQty
+          });
+          return {
+            ...item,
+            quantity: newQty,
+            unitPrice: pricing.unitPrice,
+            netPrice: pricing.unitPrice,
+            priceSource: pricing.priceSource,
+            subtotal: pricing.subtotal,
+            appliedTierLabel: pricing.appliedTierLabel,
+            tierSavings: pricing.savings > 0 ? pricing.savings : undefined
+          };
+        }
         return { ...item, quantity: newQty, subtotal: Math.round(newQty * item.unitPrice) };
       }
       return item;
@@ -565,16 +636,9 @@ export default function POS() {
   };
 
   const handleUnitChange = (productId: string, currentUnit: string, newUnit: string) => {
-    if (currentUnit === newUnit || !products) return;
-    const prod = products.find(p => p.productId === productId);
+    if (currentUnit === newUnit || !rawProducts) return;
+    const prod = rawProducts.find(p => p.productId === productId);
     if (!prod) return;
-
-    const pricing = PricingEngine.calculateItemPrice({
-      product: prod,
-      customer: selectedCustomer || undefined,
-      transactionType,
-      unit: newUnit
-    });
 
     setCart(prevCart => {
       const currentItem = prevCart.find(i => i.productId === productId && i.unit === currentUnit);
@@ -589,27 +653,46 @@ export default function POS() {
           .map(i => {
             if (i.productId === productId && i.unit === newUnit) {
               const combinedQty = i.quantity + currentItem.quantity;
+              const pricing = PricingEngine.calculateCartItemPricing({
+                product: prod,
+                customer: selectedCustomer || undefined,
+                transactionType,
+                unit: newUnit,
+                quantity: combinedQty
+              });
               return {
                 ...i,
                 quantity: combinedQty,
-                unitPrice: pricing.price,
-                netPrice: pricing.price,
-                subtotal: Math.round(combinedQty * pricing.price)
+                unitPrice: pricing.unitPrice,
+                netPrice: pricing.unitPrice,
+                priceSource: pricing.priceSource,
+                subtotal: pricing.subtotal,
+                appliedTierLabel: pricing.appliedTierLabel,
+                tierSavings: pricing.savings > 0 ? pricing.savings : undefined
               };
             }
             return i;
           });
       } else {
         // Switch unit in-place
+        const pricing = PricingEngine.calculateCartItemPricing({
+          product: prod,
+          customer: selectedCustomer || undefined,
+          transactionType,
+          unit: newUnit,
+          quantity: currentItem.quantity
+        });
         return prevCart.map(i => {
           if (i.productId === productId && i.unit === currentUnit) {
             return {
               ...i,
               unit: newUnit,
-              unitPrice: pricing.price,
-              netPrice: pricing.price,
+              unitPrice: pricing.unitPrice,
+              netPrice: pricing.unitPrice,
               priceSource: pricing.priceSource,
-              subtotal: Math.round(currentItem.quantity * pricing.price),
+              subtotal: pricing.subtotal,
+              appliedTierLabel: pricing.appliedTierLabel,
+              tierSavings: pricing.savings > 0 ? pricing.savings : undefined,
               hppSnapshot: ProductService.calculateUnitHpp(prod, newUnit)
             };
           }
@@ -1543,6 +1626,13 @@ export default function POS() {
                           </span>
                         </div>
 
+                        {product.qtyPriceTiers && product.qtyPriceTiers.length > 0 && (
+                          <div className="text-[8px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-1 py-0.5 rounded truncate">
+                            {product.qtyPriceTiers[0].qty} {product.qtyPriceTiers[0].unit} = Rp {product.qtyPriceTiers[0].price.toLocaleString()}
+                            {product.qtyPriceTiers.length > 1 ? ` (+${product.qtyPriceTiers.length - 1})` : ''}
+                          </div>
+                        )}
+
                         <div className="text-[9px] font-bold">
                           {isBundle ? (
                             <span className="text-indigo-600 bg-indigo-50 px-1 rounded truncate block">
@@ -1636,8 +1726,11 @@ export default function POS() {
                 </div>
               ) : (
                 cart.map((item) => {
-                  const prod = products?.find(p => p.productId === item.productId);
+                  const prod = rawProducts?.find(p => p.productId === item.productId);
                   const availableUnits = prod ? getProductAvailableUnits(prod) : [{ unit: item.unit, price: item.unitPrice, factor: 1 }];
+                  const currentUnitTiers = (prod?.qtyPriceTiers || [])
+                    .filter(t => t.unit.toUpperCase() === (item.unit || '').toUpperCase())
+                    .sort((a, b) => a.qty - b.qty);
 
                   return (
                     <motion.div 
@@ -1657,10 +1750,24 @@ export default function POS() {
                             </span>
                           )}
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <p className="text-[10px] text-slate-500 font-bold">
-                            Rp {item.unitPrice.toLocaleString()} / <span className="text-blue-700 font-black">{item.unit}</span>
+                            {item.appliedTierLabel ? (
+                              <>
+                                <span className="text-emerald-700 font-black">{item.appliedTierLabel}</span>
+                                <span className="text-slate-400 ml-1">(≈ Rp {item.unitPrice.toLocaleString()}/{item.unit})</span>
+                              </>
+                            ) : (
+                              <>
+                                Rp {item.unitPrice.toLocaleString()} / <span className="text-blue-700 font-black">{item.unit}</span>
+                              </>
+                            )}
                           </p>
+                          {item.tierSavings && item.tierSavings > 0 && (
+                            <span className="text-[8px] font-black bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded uppercase">
+                              Hemat Rp {item.tierSavings.toLocaleString()}
+                            </span>
+                          )}
                           {item.isBundle && (
                             <button
                               type="button"
@@ -1689,6 +1796,28 @@ export default function POS() {
                                 title={`Ganti satuan ke ${u.unit} (Rp ${u.price.toLocaleString()})`}
                               >
                                 {u.unit}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Quick Qty Tier Chips (e.g. "3 BATANG = Rp 5.000") */}
+                        {currentUnitTiers.length > 0 && (
+                          <div className="flex items-center gap-1 mt-1 flex-wrap">
+                            <span className="text-[8px] font-black text-emerald-600 uppercase tracking-wider">Paket:</span>
+                            {currentUnitTiers.map(tier => (
+                              <button
+                                key={`${tier.unit}-${tier.qty}`}
+                                type="button"
+                                onClick={() => setCartItemQuantity(item.productId, tier.qty, item.unit)}
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase transition-all cursor-pointer ${
+                                  item.quantity === tier.qty
+                                    ? 'bg-emerald-600 text-white shadow-xs'
+                                    : 'bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                                }`}
+                                title={`Pilih paket ${tier.qty} ${tier.unit} = Rp ${tier.price.toLocaleString()}`}
+                              >
+                                {tier.qty} {tier.unit}=Rp {tier.price.toLocaleString()}
                               </button>
                             ))}
                           </div>

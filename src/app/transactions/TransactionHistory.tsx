@@ -776,8 +776,17 @@ export default function TransactionHistory() {
                       </span>
                     </div>
 
-                    <div className="text-[10px] text-slate-500">
-                      {it.quantity} {it.unit} @ Rp {it.unitPrice.toLocaleString()}
+                    <div className="text-[10px] text-slate-500 flex items-center gap-1.5 flex-wrap">
+                      <span>
+                        {it.appliedTierLabel
+                          ? `${it.quantity} ${it.unit} · ${it.appliedTierLabel} (≈ Rp ${it.unitPrice.toLocaleString()}/${it.unit})`
+                          : `${it.quantity} ${it.unit} @ Rp ${it.unitPrice.toLocaleString()}`}
+                      </span>
+                      {it.tierSavings && it.tierSavings > 0 && (
+                        <span className="text-[9px] font-black text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded">
+                          Hemat Rp {it.tierSavings.toLocaleString()}
+                        </span>
+                      )}
                     </div>
 
                     {!it.isBundle && isOwner && it.hppSnapshot !== undefined && (() => {

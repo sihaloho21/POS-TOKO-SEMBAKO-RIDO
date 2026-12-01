@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import type { Product, ProductType, ConversionRule } from '@/core/types';
+import type { Product, ProductType, ConversionRule, QtyPriceTier } from '@/core/types';
 import { ProductService } from '@/core/services/product-service';
 import { CostingEngine, type WacSourceEvent } from '@/core/costing-engine';
-import { Save, Package, Barcode, Trash2, CheckCircle, XCircle, Lock, History, AlertTriangle, ShieldCheck, X, Camera, Plus, Scale } from 'lucide-react';
+import { Save, Package, Barcode, Trash2, CheckCircle, XCircle, Lock, History, AlertTriangle, ShieldCheck, X, Camera, Plus, Scale, Tag } from 'lucide-react';
 import { CameraBarcodeScanner } from '@/components/CameraBarcodeScanner';
 import { VisualUnitConversionHelper } from './VisualUnitConversionHelper';
 import { useAuthStore } from '@/core/auth-store';
@@ -36,6 +36,7 @@ export function ProductForm({ product, initialProductType, initialBaseUnit, onSa
     targetStock: product?.targetStock ?? 20,
     saleUnits: product?.saleUnits || [initialBaseUnit || (initialProductType === 'FISH' ? 'KG' : 'PCS')],
     conversionRules: product?.conversionRules || [],
+    qtyPriceTiers: product?.qtyPriceTiers || [],
     tags: product?.tags || []
   });
 
@@ -47,6 +48,7 @@ export function ProductForm({ product, initialProductType, initialBaseUnit, onSa
         sku: product.sku || '',
         barcode: product.barcode || '',
         conversionRules: product.conversionRules || [],
+        qtyPriceTiers: product.qtyPriceTiers || [],
         tags: product.tags || []
       });
     }
@@ -63,6 +65,13 @@ export function ProductForm({ product, initialProductType, initialBaseUnit, onSa
   const [newRulePrice, setNewRulePrice] = useState('');
   const [newRuleHpp, setNewRuleHpp] = useState('');
   const [newRuleBarcode, setNewRuleBarcode] = useState('');
+
+  // Quantity-Tier / Bundle Price Input State (e.g. 3 BATANG = Rp 5.000, 4 BATANG = Rp 5.000)
+  const [newTierUnit, setNewTierUnit] = useState(
+    (product?.baseUnit || initialBaseUnit || (initialProductType === 'FISH' ? 'KG' : 'PCS')).toUpperCase()
+  );
+  const [newTierQty, setNewTierQty] = useState('');
+  const [newTierPrice, setNewTierPrice] = useState('');
 
   // Cost Adjustment Modal State
   const [isCostModalOpen, setIsCostModalOpen] = useState(false);
@@ -188,10 +197,79 @@ export function ProductForm({ product, initialProductType, initialBaseUnit, onSa
     const baseUnit = (formData.baseUnit || 'PCS').toUpperCase();
     const updatedRules = (formData.conversionRules || []).filter(r => r.toUnit !== toUnit);
     const updatedSaleUnits = Array.from(new Set([baseUnit, ...updatedRules.map(r => r.toUnit)]));
+    const updatedTiers = (formData.qtyPriceTiers || []).filter(t => t.unit.toUpperCase() !== toUnit.toUpperCase());
     setFormData({
       ...formData,
       conversionRules: updatedRules,
-      saleUnits: updatedSaleUnits
+      saleUnits: updatedSaleUnits,
+      qtyPriceTiers: updatedTiers
+    });
+  };
+
+  const getSingleUnitNormalPrice = (targetUnit: string): number => {
+    const normBase = (formData.baseUnit || 'PCS').trim().toUpperCase();
+    const normTarget = (targetUnit || normBase).trim().toUpperCase();
+    const baseNormal = Number(formData.normalPrice || 0);
+    if (normTarget === normBase) return baseNormal;
+    const rule = (formData.conversionRules || []).find(r => r.toUnit.toUpperCase() === normTarget);
+    if (!rule) return baseNormal;
+    return rule.price && rule.price > 0 ? Number(rule.price) : Math.round(baseNormal * rule.factor);
+  };
+
+  const availableUnitsForTier = Array.from(
+    new Set([
+      (formData.baseUnit || 'PCS').trim().toUpperCase() || 'PCS',
+      ...(formData.conversionRules || []).map(r => r.toUnit.trim().toUpperCase()).filter(Boolean)
+    ])
+  );
+
+  useEffect(() => {
+    if (!availableUnitsForTier.includes(newTierUnit)) {
+      setNewTierUnit(availableUnitsForTier[0] || 'PCS');
+    }
+  }, [formData.baseUnit, formData.conversionRules]);
+
+  const handleAddQtyTier = () => {
+    const unit = (newTierUnit || formData.baseUnit || 'PCS').trim().toUpperCase();
+    const qty = Math.round(Number(newTierQty));
+    const price = Math.round(Number(newTierPrice));
+
+    if (!unit || !availableUnitsForTier.includes(unit)) {
+      addToast('Pilih satuan yang valid.', 'warning');
+      return;
+    }
+    if (!Number.isFinite(qty) || qty <= 1) {
+      addToast('Jumlah minimal paket harus lebih dari 1 (contoh: 3 atau 4).', 'warning');
+      return;
+    }
+    if (!Number.isFinite(price) || price <= 0) {
+      addToast('Masukkan total harga paket dalam Rupiah (> 0).', 'warning');
+      return;
+    }
+
+    const existing = (formData.qtyPriceTiers || []).filter(
+      t => !(t.unit.toUpperCase() === unit && Number(t.qty) === qty)
+    );
+    const nextTiers: QtyPriceTier[] = [...existing, { unit, qty, price }].sort((a, b) => {
+      if (a.unit !== b.unit) return a.unit.localeCompare(b.unit);
+      return a.qty - b.qty;
+    });
+
+    setFormData({
+      ...formData,
+      qtyPriceTiers: nextTiers
+    });
+    setNewTierQty('');
+    setNewTierPrice('');
+  };
+
+  const handleRemoveQtyTier = (unit: string, qty: number) => {
+    const nextTiers = (formData.qtyPriceTiers || []).filter(
+      t => !(t.unit.toUpperCase() === unit.toUpperCase() && Number(t.qty) === qty)
+    );
+    setFormData({
+      ...formData,
+      qtyPriceTiers: nextTiers
     });
   };
 
@@ -203,11 +281,24 @@ export function ProductForm({ product, initialProductType, initialBaseUnit, onSa
       const rules = (formData.conversionRules || []).map(r => ({ ...r, fromUnit: baseUnit }));
       const saleUnits = Array.from(new Set([baseUnit, ...rules.map(r => r.toUnit)]));
 
+      // Include any valid draft qty tier typed by user even if "+ Tambah Paket" was not clicked
+      let finalQtyTiers = [...(formData.qtyPriceTiers || [])];
+      const draftTierQty = Math.round(Number(newTierQty));
+      const draftTierPrice = Math.round(Number(newTierPrice));
+      const draftTierUnit = (newTierUnit || baseUnit).trim().toUpperCase();
+      if (draftTierQty > 1 && draftTierPrice > 0 && saleUnits.includes(draftTierUnit)) {
+        finalQtyTiers = [
+          ...finalQtyTiers.filter(t => !(t.unit.toUpperCase() === draftTierUnit && Number(t.qty) === draftTierQty)),
+          { unit: draftTierUnit, qty: draftTierQty, price: draftTierPrice }
+        ];
+      }
+
       const payload: Partial<Product> = {
         ...formData,
         baseUnit,
         conversionRules: rules,
-        saleUnits
+        saleUnits,
+        qtyPriceTiers: finalQtyTiers
       };
 
       // For existing product, pass undefined for hpp so it does not trigger No Direct Free Edit error
@@ -619,6 +710,153 @@ export function ProductForm({ product, initialProductType, initialBaseUnit, onSa
                 </div>
               </div>
             )}
+
+            {/* Harga Paket / Grosir per Jumlah (Multi-Qty Tier) */}
+            <div className="p-3.5 bg-white border border-emerald-200/90 rounded-xl space-y-3 shadow-2xs">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                <div>
+                  <label className="text-[10px] font-black text-emerald-800 uppercase tracking-widest flex items-center gap-1.5">
+                    <Tag size={13} className="text-emerald-600" />
+                    Harga Paket / Grosir per Jumlah (Contoh: Beli 3 {formData.baseUnit || 'BTG'} = Rp 5.000)
+                  </label>
+                  <p className="text-[10px] text-slate-500 font-medium mt-0.5">
+                    Atur harga jual manual jika pembeli ambil jumlah tertentu sekaligus (misal: 1 {formData.baseUnit || 'BTG'} = Rp 2.000, beli 3 {formData.baseUnit || 'BTG'} jadi Rp 5.000; atau beli 4 {formData.baseUnit || 'BTG'} jadi Rp 5.000).
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                <div className="sm:col-span-3">
+                  <label className="text-[9px] font-black text-slate-500 uppercase tracking-wider block mb-1">Satuan</label>
+                  <select
+                    value={newTierUnit}
+                    onChange={(e) => setNewTierUnit(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900 uppercase outline-none focus:ring-2 focus:ring-emerald-500"
+                  >
+                    {availableUnitsForTier.map((u) => (
+                      <option key={u} value={u}>
+                        {u} (Normal Rp {getSingleUnitNormalPrice(u).toLocaleString()})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-3">
+                  <label className="text-[9px] font-black text-slate-500 uppercase tracking-wider block mb-1">
+                    Beli Jumlah (Qty &gt; 1)
+                  </label>
+                  <input
+                    type="number"
+                    min="2"
+                    step="1"
+                    placeholder="Misal: 3 atau 4"
+                    value={newTierQty}
+                    onChange={(e) => setNewTierQty(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900 tabular-nums outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+
+                <div className="sm:col-span-4">
+                  <label className="text-[9px] font-black text-slate-500 uppercase tracking-wider block mb-1">
+                    Total Harga Paket (Rp)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    placeholder={
+                      Number(newTierQty) > 1 && getSingleUnitNormalPrice(newTierUnit) > 0
+                        ? `Normal: Rp ${(Number(newTierQty) * getSingleUnitNormalPrice(newTierUnit)).toLocaleString()}`
+                        : 'Misal: 5000'
+                    }
+                    value={newTierPrice}
+                    onChange={(e) => setNewTierPrice(e.target.value)}
+                    className="w-full px-3 py-2 bg-emerald-50/40 border border-emerald-200 rounded-xl text-xs font-black text-emerald-700 tabular-nums outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <button
+                    type="button"
+                    onClick={handleAddQtyTier}
+                    className="w-full px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1 transition-all cursor-pointer"
+                  >
+                    <Plus size={14} />
+                    Paket
+                  </button>
+                </div>
+              </div>
+
+              {Number(newTierQty) > 1 && Number(newTierPrice) > 0 && (() => {
+                const draftQty = Math.round(Number(newTierQty));
+                const draftPrice = Math.round(Number(newTierPrice));
+                const normalTotal = draftQty * getSingleUnitNormalPrice(newTierUnit);
+                const diff = normalTotal - draftPrice;
+                const perUnit = Math.round(draftPrice / draftQty);
+                return (
+                  <div className="text-[10px] font-bold bg-emerald-50 border border-emerald-200 text-emerald-900 px-3 py-2 rounded-lg flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      Preview: Beli <strong>{draftQty} {newTierUnit}</strong> = <strong>Rp {draftPrice.toLocaleString()}</strong> (≈ Rp {perUnit.toLocaleString()}/{newTierUnit})
+                    </span>
+                    {normalTotal > 0 && (
+                      <span className={diff >= 0 ? 'text-emerald-700 font-black' : 'text-amber-700 font-black'}>
+                        {diff > 0
+                          ? `Hemat Rp ${diff.toLocaleString()} dari harga normal Rp ${normalTotal.toLocaleString()}`
+                          : diff === 0
+                          ? 'Sama dengan harga normal'
+                          : `+Rp ${Math.abs(diff).toLocaleString()} dari harga normal`}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {formData.qtyPriceTiers && formData.qtyPriceTiers.length > 0 && (
+                <div className="flex flex-col gap-1.5 pt-2 border-t border-slate-100">
+                  <p className="text-[9px] font-black text-slate-400 uppercase tracking-wider">Aturan Harga Paket Qty Aktif:</p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {formData.qtyPriceTiers.map((tier) => {
+                      const singleNormal = getSingleUnitNormalPrice(tier.unit);
+                      const normalTotal = singleNormal * tier.qty;
+                      const savings = Math.max(0, normalTotal - tier.price);
+                      const effectivePerUnit = Math.round(tier.price / tier.qty);
+                      return (
+                        <div
+                          key={`${tier.unit}-${tier.qty}`}
+                          className="flex items-center justify-between gap-2 p-2.5 bg-emerald-50/50 border border-emerald-200 rounded-xl text-xs"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-black text-emerald-800 bg-emerald-100 px-1.5 py-0.5 rounded text-[10px] uppercase">
+                                Beli {tier.qty} {tier.unit}
+                              </span>
+                              <span className="font-black text-slate-900 text-xs tabular-nums">
+                                = Rp {tier.price.toLocaleString()}
+                              </span>
+                            </div>
+                            <p className="text-[10px] text-slate-600 font-medium">
+                              ≈ Rp {effectivePerUnit.toLocaleString()}/{tier.unit}
+                              {savings > 0 && (
+                                <span className="ml-1.5 font-black text-emerald-700">
+                                  • Hemat Rp {savings.toLocaleString()} (Normal Rp {normalTotal.toLocaleString()})
+                                </span>
+                              )}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveQtyTier(tier.unit, tier.qty)}
+                            className="p-1 text-slate-400 hover:text-rose-600 transition-colors cursor-pointer shrink-0"
+                            title="Hapus Harga Paket"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
 
             {/* Visual Unit Conversion Helper & Chain Formula */}
             <VisualUnitConversionHelper

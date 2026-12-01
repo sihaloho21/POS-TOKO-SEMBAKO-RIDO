@@ -1,6 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../database';
-import type { Purchase, PurchaseItem, StockMovement, FinanceEvent, SyncQueueItem } from '../types';
+import type { Purchase, PurchaseItem, StockMovement, FinanceEvent, SyncQueueItem, MoneyStorageId } from '../types';
 import { CostingEngine } from '../costing-engine';
 import { AuditEngine } from '../audit-engine';
 import { StockService } from './stock-service';
@@ -21,7 +21,7 @@ export class PurchaseService {
     additionalCostNotes?: string;
     paymentStatus: 'PAID' | 'PAYABLE' | 'SPAYLATER';
     tenor?: 1 | 3;
-    moneyStorageId?: 'WARUNG' | 'IKAN' | 'UANG_DIGITAL';
+    moneyStorageId?: MoneyStorageId;
     userId: string;
     deviceId: string;
   }): Promise<string> {
@@ -230,7 +230,7 @@ export class PurchaseService {
 
   static async payPurchasePayable(params: {
     purchaseId: string;
-    moneyStorageId: 'WARUNG' | 'IKAN' | 'UANG_DIGITAL';
+    moneyStorageId: MoneyStorageId;
     userId: string;
     deviceId: string;
   }): Promise<void> {
