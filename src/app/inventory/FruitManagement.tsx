@@ -170,6 +170,11 @@ export default function FruitManagement() {
       const normalizedTags = ProductService.normalizeTags([...formTags, ...ProductService.normalizeTags(formTagInput)]);
 
       if (editingProduct) {
+        await ProductService.assertUniqueIdentifiers({
+          productId: editingProduct.productId,
+          barcode: formBarcode.trim(),
+          sku: formSku.trim()
+        });
         const currentCanonicalHpp = costMap.get(editingProduct.productId) ?? editingProduct.hpp ?? 0;
 
         // Preserve canonical HPP on metadata updates; only Owner can intentionally adjust HPP via CostingEngine
@@ -208,12 +213,21 @@ export default function FruitManagement() {
       } else {
         // Create product & sync to Firestore
         const initialStockNum = Number(formStock) || 0;
+        if (initialStockNum < 0) {
+          addToast('Stok awal buah tidak boleh negatif.', 'error');
+          return;
+        }
         if (initialStockNum > 0 && hpp <= 0) {
           addToast('Stok awal buah (> 0) wajib memiliki Harga Modal / HPP lebih dari Rp 0.', 'error');
           return;
         }
 
         const newId = `fruit_${uuidv4().slice(0, 8)}`;
+        await ProductService.assertUniqueIdentifiers({
+          productId: newId,
+          barcode: formBarcode.trim(),
+          sku: formSku.trim()
+        });
         const newProduct: Product = {
           productId: newId,
           name: formName.trim(),
@@ -273,8 +287,13 @@ export default function FruitManagement() {
     if (!productToDelete) return;
     setIsDeleting(true);
     try {
-      await ProductService.deleteProduct(productToDelete.productId);
-      addToast(`Master buah ${productToDelete.name} berhasil dihapus.`, 'success');
+      const res = await ProductService.deleteProduct(productToDelete.productId, currentUser?.userId);
+      addToast(
+        res.mode === 'DEACTIVATED'
+          ? `Buah "${productToDelete.name}" memiliki stok/riwayat sehingga dinonaktifkan agar audit tetap utuh.`
+          : `Master buah ${productToDelete.name} berhasil dihapus.`,
+        'success'
+      );
       setProductToDelete(null);
     } catch (err: any) {
       addToast(err.message || 'Gagal menghapus produk.', 'error');
@@ -309,7 +328,7 @@ export default function FruitManagement() {
         deviceId
       });
 
-      addToast(`Kulakan buah berhasil! Stok bertambah ${kg} kg, total belanja Rp ${res.totalCost.toLocaleString()} dipotong dari Kas Buah. HPP baru: Rp ${res.newHpp.toLocaleString()}/kg`, 'success');
+      addToast(`Kulakan buah berhasil! Stok bertambah ${kg} ${res.unit}, total belanja Rp ${res.totalCost.toLocaleString()} dipotong dari Kas Buah. HPP baru: Rp ${res.newHpp.toLocaleString()}/${res.unit}`, 'success');
       setProcureKg('');
       setProcurePricePerKg('');
       setProcureSupplier('');
@@ -322,6 +341,17 @@ export default function FruitManagement() {
     }
   };
 
+  const selectedProcureFruit = React.useMemo(
+    () => fruits.find(f => f.productId === procureProductId),
+    [fruits, procureProductId]
+  );
+  const selectedWasteFruit = React.useMemo(
+    () => fruits.find(f => f.productId === wasteProductId),
+    [fruits, wasteProductId]
+  );
+  const procureUnit = selectedProcureFruit?.baseUnit || 'KG';
+  const wasteUnit = selectedWasteFruit?.baseUnit || 'KG';
+
   const handleSubmitWaste = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!wasteProductId) {
@@ -330,7 +360,7 @@ export default function FruitManagement() {
     }
     const kg = Number(wasteKg);
     if (kg <= 0) {
-      addToast('Masukkan berat susut yang valid (lebih dari 0 kg).', 'error');
+      addToast(`Masukkan jumlah susut yang valid (lebih dari 0 ${wasteUnit}).`, 'error');
       return;
     }
 
@@ -346,7 +376,7 @@ export default function FruitManagement() {
         deviceId
       });
 
-      addToast(`Penyesuaian susut berhasil! Stok buah dikurangi ${kg} kg dan tercatat dalam log audit.`, 'success');
+      addToast(`Penyesuaian susut berhasil! Stok buah dikurangi ${kg} ${wasteUnit} dan tercatat dalam log audit.`, 'success');
       setWasteKg('');
       setWasteNotes('');
       setIsWasteModalOpen(false);
@@ -920,12 +950,12 @@ export default function FruitManagement() {
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">Jumlah Kulakan (KG) *</label>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Jumlah Kulakan ({procureUnit}) *</label>
                     <input
                       type="number"
-                      step="0.01"
+                      step={procureUnit === 'KG' ? '0.01' : '1'}
                       required
-                      min="0.1"
+                      min={procureUnit === 'KG' ? '0.01' : '1'}
                       placeholder="Misal: 50"
                       value={procureKg}
                       onChange={(e) => setProcureKg(e.target.value)}
@@ -933,11 +963,11 @@ export default function FruitManagement() {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">Harga Beli per KG (Rp) *</label>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Harga Beli per {procureUnit} (Rp) *</label>
                     <input
                       type="number"
                       required
-                      min="1000"
+                      min="1"
                       placeholder="Misal: 19000"
                       value={procurePricePerKg}
                       onChange={(e) => setProcurePricePerKg(e.target.value)}
@@ -1033,7 +1063,7 @@ export default function FruitManagement() {
                     <option value="">-- Pilih Buah --</option>
                     {fruits?.map(f => (
                       <option key={f.productId} value={f.productId}>
-                        {f.name} (Stok: {f.stock} {f.baseUnit} | HPP: Rp {f.hpp.toLocaleString()}/kg)
+                        {f.name} (Stok: {f.stock} {f.baseUnit} | HPP: Rp {f.hpp.toLocaleString()}/{f.baseUnit})
                       </option>
                     ))}
                   </select>
@@ -1041,13 +1071,13 @@ export default function FruitManagement() {
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">Berat Susut/Rusak (KG) *</label>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Jumlah Susut/Rusak ({wasteUnit}) *</label>
                     <input
                       type="number"
-                      step="0.01"
+                      step={wasteUnit === 'KG' ? '0.01' : '1'}
                       required
-                      min="0.01"
-                      placeholder="Contoh: 1.5"
+                      min={wasteUnit === 'KG' ? '0.01' : '1'}
+                      placeholder={wasteUnit === 'KG' ? 'Contoh: 1.5' : 'Contoh: 2'}
                       value={wasteKg}
                       onChange={(e) => setWasteKg(e.target.value)}
                       className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-rose-700 tabular-nums focus:bg-white focus:ring-2 focus:ring-rose-500 outline-none"

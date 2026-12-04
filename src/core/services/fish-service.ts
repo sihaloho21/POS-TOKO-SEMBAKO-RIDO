@@ -3,8 +3,11 @@ import { db } from '../database';
 import type { Product, Supplier, StockMovement, ProductCost } from '../types';
 import { CostingEngine } from '../costing-engine';
 import { StockService } from './stock-service';
+import { FinanceService } from './finance-service';
 import { AuditEngine } from '../audit-engine';
 import { cloudSetDoc } from '../firestore-realtime';
+import { assertSessionRole, resolveAuthenticatedActor } from '../utils/security-guard';
+import { getLocalDateString } from '../utils/date-helper';
 
 export interface MinimalFishDef {
   productId: string;
@@ -136,12 +139,27 @@ export class FishService {
     wacSnapshot: number;
     lossAmountRp: number;
   }> {
+    const actor = await resolveAuthenticatedActor(params.userId);
+    if (!Number.isFinite(params.deathKg) || params.deathKg <= 0) {
+      throw new Error('Bobot ikan mati harus lebih besar dari 0 KG.');
+    }
+
     const product = await db.products.get(params.productId);
     if (!product) throw new Error('Produk ikan tidak ditemukan.');
+    if (product.productType !== 'FISH') {
+      throw new Error('Produk yang dipilih bukan kategori ikan.');
+    }
+
+    const currentStockKg = await StockService.getDerivedStock(params.productId);
+    const lossKg = Number(params.deathKg);
+    if (lossKg > currentStockKg + 0.0001) {
+      throw new Error(
+        `Stok ${product.name} tidak mencukupi (tersedia ${currentStockKg.toFixed(2)} KG, dicatat mati ${lossKg.toFixed(2)} KG).`
+      );
+    }
 
     const costDoc = await db.productCosts.get(params.productId);
     const currentWacKg = costDoc?.hpp ?? product.hpp ?? 0;
-    const lossKg = Math.abs(params.deathKg);
     const lossAmountRp = Math.round(lossKg * currentWacKg);
     let timestamp = new Date().toISOString();
     if (params.date) {
@@ -149,7 +167,11 @@ export class FishService {
         timestamp = params.date;
       } else {
         const timePart = new Date().toTimeString().split(' ')[0];
-        timestamp = new Date(`${params.date}T${timePart}`).toISOString();
+        const parsedDate = new Date(`${params.date}T${timePart}`);
+        if (Number.isNaN(parsedDate.getTime())) {
+          throw new Error('Tanggal mortalitas tidak valid.');
+        }
+        timestamp = parsedDate.toISOString();
       }
     }
     const reasonText = params.notes?.trim() 
@@ -167,15 +189,15 @@ export class FishService {
       segmentId: 'IKAN',
       reason: reasonText,
       costSnapshot: currentWacKg,
-      userId: params.userId,
+      userId: actor.userId,
       deviceId: params.deviceId || 'device-1',
       timestamp
     });
 
     // Audit log
     await AuditEngine.log({
-      userId: params.userId,
-      role: 'OWNER',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId || 'device-1',
       action: 'FISH_DEATH_LOSS',
       module: 'FISH_MANAGEMENT',
@@ -207,8 +229,34 @@ export class FishService {
     totalCost: number;
     newStockKg: number;
   }> {
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER'],
+      params.userId,
+      'Akses ditolak: Hanya OWNER atau MANAGER yang diperbolehkan melakukan restock pembelian ikan.'
+    );
+
+    if (!Number.isFinite(params.purchaseKg) || params.purchaseKg <= 0) {
+      throw new Error('Bobot pembelian ikan harus lebih besar dari 0 KG.');
+    }
+    if (!Number.isFinite(params.purchasePricePerKg) || params.purchasePricePerKg <= 0) {
+      throw new Error('Harga beli per KG harus lebih besar dari Rp 0.');
+    }
+
     const product = await db.products.get(params.productId);
     if (!product) throw new Error('Produk ikan tidak ditemukan.');
+    if (product.productType !== 'FISH') {
+      throw new Error('Produk yang dipilih bukan kategori ikan.');
+    }
+
+    const storageId = params.moneyStorageId || 'IKAN';
+    const totalCost = Math.round(params.purchaseKg * params.purchasePricePerKg);
+    const balances = await FinanceService.getLedgerBalances();
+    const availableBalance = balances[storageId] || 0;
+    if (availableBalance < totalCost) {
+      throw new Error(
+        `Saldo kas ${storageId} (Rp ${availableBalance.toLocaleString('id-ID')}) tidak mencukupi untuk pembayaran restock ikan sebesar Rp ${totalCost.toLocaleString('id-ID')}.`
+      );
+    }
 
     const costDoc = await db.productCosts.get(params.productId);
     const oldWacKg = costDoc?.hpp ?? product.hpp ?? 0;
@@ -223,10 +271,9 @@ export class FishService {
 
     const timestamp = new Date().toISOString();
     const purchaseId = uuidv4();
-    const totalCost = params.purchaseKg * params.purchasePricePerKg;
 
-    // 1. Update WAC in database
-    await CostingEngine.updateHpp(params.productId, wacCalc.newWacKg);
+    // 1. Update WAC in database with authorized actor ID
+    await CostingEngine.updateHpp(params.productId, wacCalc.newWacKg, actor.userId);
 
     // 2. Record Stock Movement (PURCHASE_IN)
     await StockService.recordMovement({
@@ -239,30 +286,29 @@ export class FishService {
       segmentId: 'IKAN',
       reason: `Restock Ikan: ${params.purchaseKg} KG @ Rp ${params.purchasePricePerKg.toLocaleString()}/kg`,
       costSnapshot: params.purchasePricePerKg,
-      userId: params.userId,
+      userId: actor.userId,
       deviceId: params.deviceId || 'device-1',
       timestamp
     });
 
-    // 3. Record Finance Outflow from IKAN storage
-    const storageId = params.moneyStorageId || 'IKAN';
-    const financeEventId = uuidv4();
-    await cloudSetDoc('financeEvents', financeEventId, {
-      financeEventId,
+    // 3. Record Finance Outflow via FinanceService ledger
+    await FinanceService.recordLedgerEntry({
       amount: totalCost,
       storageId,
       direction: 'OUT',
       referenceId: purchaseId,
       referenceType: 'PURCHASE',
-      userId: params.userId,
+      description: `Restock Ikan: ${product.name} (${params.purchaseKg} KG @ Rp ${params.purchasePricePerKg.toLocaleString('id-ID')})`,
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId || 'device-1',
       timestamp
     });
 
     // 4. Audit
     await AuditEngine.log({
-      userId: params.userId,
-      role: 'OWNER',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId || 'device-1',
       action: 'FISH_RESTOCK_WAC',
       module: 'FISH_MANAGEMENT',
@@ -278,8 +324,8 @@ export class FishService {
     });
 
     // 5. Record Procurement Cycle for WAC Evolution History Chart
-    const supplierDoc = await db.suppliers.get(params.supplierId);
-    const supplierName = supplierDoc?.name || (params.supplierId === 'sup_cikande' ? 'Supplier Ikan Cikande' : 'Supplier Ikan Pasar Rau');
+    const supplierDoc = params.supplierId ? await db.suppliers.get(params.supplierId) : undefined;
+    const supplierName = supplierDoc?.name || 'Supplier Ikan';
     const dateLabel = new Date(timestamp).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' });
 
     await this.recordProcurementCycle({
@@ -344,6 +390,7 @@ export class FishService {
           const prod = await db.products.get(m.productId);
           if (prod && prod.productType === 'FISH') {
             const costDoc = await db.productCosts.get(m.productId);
+            const currentDerivedStock = await StockService.getDerivedStock(m.productId);
             const ts = m.clientTimestamp || m.createdAt || m.timestamp || new Date().toISOString();
             const dateLabel = new Date(ts).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' });
             const purchasePrice = m.costSnapshot || prod.hpp || 0;
@@ -355,12 +402,12 @@ export class FishService {
               cycleNumber: cycles.filter(c => c.productId === m.productId).length + 1,
               productId: m.productId,
               productName: prod.name,
-              supplierName: m.reason?.includes('Supplier') ? (m.reason.split('Supplier')[1]?.trim() || 'Supplier Ikan') : 'Supplier Mitra Ikan',
+              supplierName: 'Supplier Ikan',
               purchaseKg: qty,
               purchasePriceKg: purchasePrice,
-              stockBeforeKg: Math.max(0, prod.stock - qty),
+              stockBeforeKg: Math.max(0, currentDerivedStock - qty),
               wacBeforeKg: currentWac,
-              stockAfterKg: prod.stock,
+              stockAfterKg: currentDerivedStock,
               wacAfterKg: currentWac,
               wacChange: 0,
               timestamp: ts,
@@ -406,13 +453,13 @@ export class FishService {
     deathEventsCount: number;
     netProfit: number;
   }> {
-    const todayPrefix = targetDateStr || new Date().toISOString().split('T')[0];
+    const todayPrefix = targetDateStr || getLocalDateString();
     
-    // 1. Transactions for today
+    // 1. Transactions for today (local calendar day)
     const txs = await db.transactions
       .where('status')
       .equals('COMPLETED')
-      .filter(tx => tx.clientTimestamp.startsWith(todayPrefix))
+      .filter(tx => getLocalDateString(tx.clientTimestamp) === todayPrefix)
       .toArray();
 
     let totalRevenue = 0;
@@ -434,11 +481,11 @@ export class FishService {
 
     const grossProfit = totalRevenue - totalHpp;
 
-    // 2. Fish death movements for today
+    // 2. Fish death movements for today (local calendar day)
     const movements = await db.stockMovements
       .filter(m => 
         (m.movementType === 'FISH_DEAD_OUT' || (m.segmentId === 'IKAN' && m.reason?.toLowerCase().includes('ikan mati'))) &&
-        (m.clientTimestamp?.startsWith(todayPrefix) || m.createdAt?.startsWith(todayPrefix))
+        getLocalDateString(m.clientTimestamp || m.createdAt || '') === todayPrefix
       )
       .toArray();
 
@@ -475,6 +522,12 @@ export class FishService {
     userId: string;
     deviceId?: string;
   }): Promise<{ opnameId: string; adjustmentsCount: number }> {
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER'],
+      params.userId,
+      'Akses ditolak: Hanya OWNER atau MANAGER yang dapat memfinalisasi stock opname ikan.'
+    );
+
     const opnameId = uuidv4();
     const timestamp = new Date().toISOString();
     let adjustmentsCount = 0;
@@ -487,11 +540,16 @@ export class FishService {
     }[] = [];
 
     for (const item of params.items) {
+      const physicalKg = Number(item.physicalKg);
+      if (!Number.isFinite(physicalKg) || physicalKg < 0) {
+        throw new Error('Berat timbangan fisik tidak boleh negatif.');
+      }
+
       const product = await db.products.get(item.productId);
       if (!product) continue;
 
       const currentStockKg = await StockService.getDerivedStock(item.productId);
-      const diffKg = Number((item.physicalKg - currentStockKg).toFixed(2));
+      const diffKg = Number((physicalKg - currentStockKg).toFixed(4));
       const costDoc = await db.productCosts.get(item.productId);
       const wacKg = costDoc?.hpp ?? product.hpp ?? 0;
 
@@ -499,10 +557,10 @@ export class FishService {
         productId: item.productId,
         nameSnapshot: product.name,
         expectedQty: currentStockKg,
-        physicalQty: item.physicalKg
+        physicalQty: physicalKg
       });
 
-      if (diffKg !== 0) {
+      if (Math.abs(diffKg) > 0.0001) {
         const movementType = diffKg > 0 ? 'STOCK_OPNAME_IN' : 'STOCK_OPNAME_OUT';
         const absDiff = Math.abs(diffKg);
 
@@ -516,7 +574,7 @@ export class FishService {
           segmentId: 'IKAN',
           reason: `Opname Ikan (${diffKg > 0 ? 'Surplus' : 'Susut Timbangan'} ${absDiff} KG) - ${params.notes || 'Penimbangan Fisik berkala'}`,
           costSnapshot: wacKg,
-          userId: params.userId,
+          userId: actor.userId,
           deviceId: params.deviceId || 'device-1',
           timestamp
         });
@@ -529,13 +587,23 @@ export class FishService {
     await cloudSetDoc('stockOpnames', opnameId, {
       opnameId,
       status: 'COMPLETED',
-      createdBy: params.userId,
+      createdBy: actor.userId,
       deviceId: params.deviceId || 'device-1',
       items: opnameItemsSnapshot,
-      finalizedBy: params.userId,
+      finalizedBy: actor.userId,
       finalizedAt: timestamp,
       createdAt: timestamp,
       updatedAt: timestamp
+    });
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: params.deviceId || 'device-1',
+      action: 'FISH_OPNAME',
+      module: 'FISH_MANAGEMENT',
+      referenceId: opnameId,
+      after: { adjustmentsCount, notes: params.notes }
     });
 
     return { opnameId, adjustmentsCount };

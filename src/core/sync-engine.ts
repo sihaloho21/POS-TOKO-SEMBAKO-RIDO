@@ -1,11 +1,12 @@
-import { doc, setDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
-import { signInAnonymously } from 'firebase/auth';
+import { doc, getDoc, setDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
+import { v4 as uuidv4 } from 'uuid';
 import { db as localDb } from './database';
 import { db as firestoreDb, auth, handleFirestoreError, OperationType } from '../firebase/config';
 import type { SyncQueueItem } from './types';
 import { addMinutes } from 'date-fns';
 import { StoreStatusService } from './services/store-status-service';
 import { PerformanceTracker } from './services/performance-tracker';
+import { useToastStore } from './toast-store';
 
 export interface ManualSyncResult {
   total: number;
@@ -15,15 +16,29 @@ export interface ManualSyncResult {
   errors: string[];
 }
 
+const CONFLICT_CHECK_COLLECTIONS = new Set([
+  'products',
+  'customers',
+  'suppliers',
+  'bundles',
+  'consignmentItems',
+  'settings',
+  'paymentMethods',
+]);
+
 export class SyncEngine {
-  private static isSyncing = false;
-  private static interval: any = null;
+  private static activeLock: Promise<any> | null = null;
+  private static syncEpoch = 0;
+  private static interval: ReturnType<typeof setInterval> | null = null;
+  private static hasShownSyncWarning = false;
 
   static start() {
     if (this.interval) return;
-    this.sanitizeSyncQueue().catch(() => {});
-    this.interval = setInterval(() => this.processQueue(), 10000); // Check every 10 seconds
-    this.processQueue();
+    this.sanitizeSyncQueue().catch((err) => console.warn('Initial syncQueue sanitize warning:', err));
+    this.interval = setInterval(() => {
+      this.processQueue().catch((err) => console.warn('Scheduled syncQueue error:', err));
+    }, 10000);
+    this.processQueue().catch((err) => console.warn('Initial processQueue error:', err));
   }
 
   static stop() {
@@ -31,62 +46,151 @@ export class SyncEngine {
       clearInterval(this.interval);
       this.interval = null;
     }
+    this.syncEpoch++;
+  }
+
+  static sanitizeCollectionName(entityType: string, entityId: string): string {
+    const idStr = String(entityId || '');
+    if (idStr.startsWith('po-')) return 'prepOrders';
+    if (
+      entityType === 'TRANSACTION' ||
+      entityType === 'TRANSACTIONS' ||
+      entityType === 'transaction'
+    ) {
+      return 'transactions';
+    }
+    if (entityType === 'SHIFT') return 'shifts';
+    return entityType;
   }
 
   /**
-   * Automatically repairs legacy or malformed items in the syncQueue
-   * (e.g. po-* items mistakenly stored as TRANSACTION)
+   * Automatically repairs legacy or malformed items in the syncQueue.
    */
   static async sanitizeSyncQueue(): Promise<void> {
     try {
       const items = await localDb.syncQueue.toArray();
       for (const item of items) {
         if (!item.queueId) continue;
-        const idStr = String(item.entityId || '');
-        if (idStr.startsWith('po-') && item.entityType !== 'prepOrders') {
-          await localDb.syncQueue.update(item.queueId, { entityType: 'prepOrders' });
-        } else if (item.entityType === 'TRANSACTION' || item.entityType === 'TRANSACTIONS' || item.entityType === 'transaction') {
-          await localDb.syncQueue.update(item.queueId, { entityType: 'transactions' });
-        } else if (item.entityType === 'SHIFT') {
-          await localDb.syncQueue.update(item.queueId, { entityType: 'shifts' });
+        const normalized = this.sanitizeCollectionName(item.entityType, String(item.entityId || ''));
+        const updates: Partial<SyncQueueItem> = {};
+        if (normalized !== item.entityType) {
+          updates.entityType = normalized;
+        }
+
+        if (normalized === 'users' && item.action !== 'DELETE') {
+          const payload = item.payload && typeof item.payload === 'object' ? item.payload : {};
+          const missingRequired =
+            !payload.userId || !payload.name || !payload.role || !payload.status;
+
+          if (missingRequired || item.status === 'FAILED') {
+            const localUser = await localDb.users.get(String(item.entityId || ''));
+            if (localUser) {
+              const nowIso = new Date().toISOString();
+              updates.payload = {
+                ...localUser,
+                ...payload,
+                userId: localUser.userId || String(item.entityId),
+                name: payload.name || localUser.name || (localUser.role === 'OWNER' ? 'Owner Rido' : 'Staff'),
+                role: payload.role || localUser.role || 'KASIR',
+                status: payload.status || localUser.status || 'ACTIVE',
+                createdAt: payload.createdAt || localUser.createdAt || nowIso,
+                updatedAt: payload.updatedAt || localUser.updatedAt || nowIso,
+              };
+              if (item.status === 'FAILED') {
+                updates.status = 'PENDING';
+                updates.retryCount = 0;
+                updates.lastError = undefined;
+                updates.nextRetryAt = undefined;
+              }
+            } else if (missingRequired) {
+              await localDb.syncQueue.delete(item.queueId);
+              continue;
+            }
+          }
+        }
+
+        if (Object.keys(updates).length > 0) {
+          await localDb.syncQueue.update(item.queueId, updates);
         }
       }
-    } catch {
-      // Non-blocking
+    } catch (err) {
+      console.warn('sanitizeSyncQueue error:', err);
     }
   }
 
-  static async processQueue() {
-    if (this.isSyncing || !navigator.onLine) return;
-    this.isSyncing = true;
+  private static runWithMutex<T>(fn: (epoch: number) => Promise<T>): Promise<T> {
+    const runEpoch = this.syncEpoch;
+    const prev = this.activeLock || Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(() => fn(runEpoch));
 
-    try {
-      if (!auth.currentUser) {
-        await signInAnonymously(auth).catch(() => {});
+    this.activeLock = next.finally(() => {
+      if (this.activeLock === next) {
+        this.activeLock = null;
       }
-      await this.sanitizeSyncQueue();
-      const now = new Date().toISOString();
-      const pendingItems = await localDb.syncQueue
-        .filter(item => 
-          (item.status === 'PENDING' || item.status === 'FAILED') && 
-          (!item.nextRetryAt || item.nextRetryAt <= now)
-        )
-        .toArray();
-
-      pendingItems.sort((a, b) => (a.queueId || 0) - (b.queueId || 0));
-
-      for (const item of pendingItems) {
-        await this.syncItem(item);
-      }
-    } catch (error) {
-      console.error('Global Sync Error:', error);
-    } finally {
-      this.isSyncing = false;
-    }
+    });
+    return next;
   }
 
-  private static async syncItem(item: SyncQueueItem) {
-    const queueWaitLatencyMs = item.createdAt 
+  private static hasVerifiedCloudSession(): boolean {
+    const user = auth.currentUser;
+    return Boolean(user && !user.isAnonymous && user.emailVerified);
+  }
+
+  static async processQueue(): Promise<void> {
+    if (!navigator.onLine) return;
+    if (this.activeLock) return; // Avoid queueing duplicate periodic background cycles
+    if (!this.hasVerifiedCloudSession()) return;
+
+    await this.runWithMutex(async (epoch) => {
+      if (epoch !== this.syncEpoch || !navigator.onLine || !this.hasVerifiedCloudSession()) return;
+
+      try {
+        await this.sanitizeSyncQueue();
+        const now = new Date().toISOString();
+        const pendingItems = await localDb.syncQueue
+          .filter(
+            (item) =>
+              (item.status === 'PENDING' || item.status === 'FAILED') &&
+              (!item.nextRetryAt || item.nextRetryAt <= now)
+          )
+          .toArray();
+
+        pendingItems.sort((a, b) => (a.queueId || 0) - (b.queueId || 0));
+
+        let persistentFailures = 0;
+        for (const item of pendingItems) {
+          if (epoch !== this.syncEpoch || !navigator.onLine) break;
+          const ok = await this.syncItem(item);
+          if (!ok && item.retryCount >= 2) {
+            persistentFailures++;
+          }
+        }
+
+        if (persistentFailures > 0 && !this.hasShownSyncWarning) {
+          this.hasShownSyncWarning = true;
+          try {
+            useToastStore
+              .getState()
+              .addToast(
+                `${persistentFailures} data antrean gagal disinkronkan ke Cloud. Periksa System Health -> Sync Queue.`,
+                'warning'
+              );
+          } catch {
+            // Toast store unavailable outside UI
+          }
+        } else if (persistentFailures === 0 && pendingItems.length > 0) {
+          this.hasShownSyncWarning = false;
+        }
+      } catch (error) {
+        console.error('Global Sync Error:', error);
+      }
+    });
+  }
+
+  private static async syncItem(item: SyncQueueItem): Promise<boolean> {
+    const queueWaitLatencyMs = item.createdAt
       ? Math.max(0, Date.now() - new Date(item.createdAt).getTime())
       : 0;
     const netStart = performance.now();
@@ -94,24 +198,19 @@ export class SyncEngine {
     try {
       await localDb.syncQueue.update(item.queueId!, { status: 'SYNCING' });
 
-      // Robust collection name normalization
-      let collectionName = item.entityType;
       const idStr = String(item.entityId || '');
-      if (idStr.startsWith('po-')) {
-        collectionName = 'prepOrders';
-      } else if (collectionName === 'TRANSACTION' || collectionName === 'TRANSACTIONS' || collectionName === 'transaction') {
-        collectionName = 'transactions';
-      } else if (collectionName === 'SHIFT') {
-        collectionName = 'shifts';
+      const collectionName = this.sanitizeCollectionName(item.entityType, idStr);
+      if (collectionName !== item.entityType && item.queueId) {
+        await localDb.syncQueue.update(item.queueId, { entityType: collectionName });
       }
 
       // Evaluate offline transaction for STORE_STATUS_CONFLICT
-      if ((collectionName === 'transactions' || item.entityType === 'transactions') && item.payload) {
+      if (collectionName === 'transactions' && item.payload) {
         await StoreStatusService.evaluateTransactionForConflict(item.payload);
       }
 
       const docRef = doc(firestoreDb, collectionName, idStr);
-      
+
       if (item.action === 'DELETE') {
         try {
           await deleteDoc(docRef);
@@ -119,13 +218,77 @@ export class SyncEngine {
           handleFirestoreError(error, OperationType.DELETE, collectionName);
         }
       } else {
-        // Sanitize payload: remove undefined values which Firestore doesn't accept
-        const sanitizedPayload = JSON.parse(JSON.stringify(item.payload, (_, v) => v === undefined ? null : v));
+        // Optimistic version / updatedAt conflict check for mutable master/config collections
+        if (
+          item.action === 'UPDATE' &&
+          item.baseUpdatedAt &&
+          CONFLICT_CHECK_COLLECTIONS.has(collectionName)
+        ) {
+          try {
+            const remoteSnap = await getDoc(docRef);
+            if (remoteSnap.exists()) {
+              const remoteData = remoteSnap.data() as any;
+              const remoteUpdated = typeof remoteData?.updatedAt === 'string' ? remoteData.updatedAt : null;
+              if (remoteUpdated && remoteUpdated > item.baseUpdatedAt) {
+                await localDb.syncQueue.update(item.queueId!, {
+                  status: 'CONFLICT',
+                  lastError: `Konflik versi: data cloud (${remoteUpdated}) lebih baru dari versi dasar lokal (${item.baseUpdatedAt}).`
+                });
+                await localDb.conflicts.put({
+                  conflictId: `conf_sync_${uuidv4().slice(0, 8)}`,
+                  type: collectionName === 'settings' ? 'CONFIG_CONFLICT' : 'PRICE_CONFLICT',
+                  entityType: collectionName,
+                  entityId: idStr,
+                  deviceId: item.payload?.deviceId || 'local',
+                  userId: item.payload?.updatedBy || item.payload?.userId || 'SYSTEM',
+                  timestamp: new Date().toISOString(),
+                  details: {
+                    message: `Versi cloud pada ${collectionName}/${idStr} lebih baru daripada edit lokal.`,
+                    localBaseUpdatedAt: item.baseUpdatedAt,
+                    cloudUpdatedAt: remoteUpdated,
+                    localPayload: item.payload,
+                    cloudSnapshot: remoteData,
+                  },
+                  status: 'PENDING',
+                });
+                return false;
+              }
+            }
+          } catch (conflictProbeErr) {
+            console.warn(`Conflict version probe skipped for ${collectionName}/${idStr}:`, conflictProbeErr);
+          }
+        }
+
+        let basePayload = item.payload && typeof item.payload === 'object' ? item.payload : {};
+
+        if (
+          collectionName === 'users' &&
+          (!basePayload.userId || !basePayload.name || !basePayload.role || !basePayload.status)
+        ) {
+          const localUser = await localDb.users.get(idStr);
+          if (localUser) {
+            const nowIso = new Date().toISOString();
+            basePayload = {
+              ...localUser,
+              ...basePayload,
+              userId: localUser.userId || idStr,
+              name: basePayload.name || localUser.name || (localUser.role === 'OWNER' ? 'Owner Rido' : 'Staff'),
+              role: basePayload.role || localUser.role || 'KASIR',
+              status: basePayload.status || localUser.status || 'ACTIVE',
+              createdAt: basePayload.createdAt || localUser.createdAt || nowIso,
+              updatedAt: basePayload.updatedAt || localUser.updatedAt || nowIso,
+            };
+          }
+        }
+
+        const sanitizedPayload = JSON.parse(
+          JSON.stringify(basePayload, (_, v) => (v === undefined ? null : v))
+        );
 
         const payload = {
           ...sanitizedPayload,
           syncStatus: 'SYNCED',
-          serverTimestamp: serverTimestamp()
+          serverTimestamp: serverTimestamp(),
         };
 
         try {
@@ -137,26 +300,25 @@ export class SyncEngine {
 
       const networkDurationMs = Math.round(performance.now() - netStart);
 
-      await localDb.syncQueue.update(item.queueId!, { 
+      await localDb.syncQueue.update(item.queueId!, {
         status: 'SYNCED',
-        lastError: undefined
+        lastError: undefined,
       });
 
-      // Log successful sync metric
       PerformanceTracker.recordSyncMetric({
-        entityType: item.entityType,
-        entityId: String(item.entityId),
+        entityType: collectionName,
+        entityId: idStr,
         networkDurationMs,
         queueWaitLatencyMs,
         totalLatencyMs: queueWaitLatencyMs + networkDurationMs,
         success: true,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
       });
+      return true;
     } catch (error: any) {
       const networkDurationMs = Math.round(performance.now() - netStart);
       console.error(`Sync failure for ${item.entityType}/${item.entityId}:`, error);
 
-      // Log failed sync metric
       PerformanceTracker.recordSyncMetric({
         entityType: item.entityType,
         entityId: String(item.entityId),
@@ -165,91 +327,84 @@ export class SyncEngine {
         totalLatencyMs: queueWaitLatencyMs + networkDurationMs,
         success: false,
         error: error?.message || 'Gagal mengirim ke cloud Firestore',
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
       });
-      
-      // If a newer queued write already superseded this entity while syncing, discard this stale failed entry
+
       const newerQueued = await localDb.syncQueue
         .where('entityType')
         .equals(item.entityType)
-        .filter(q =>
-          String(q.entityId) === String(item.entityId) &&
-          (q.queueId || 0) > (item.queueId || 0) &&
-          q.status !== 'SYNCED'
+        .filter(
+          (q) =>
+            String(q.entityId) === String(item.entityId) &&
+            (q.queueId || 0) > (item.queueId || 0) &&
+            q.status !== 'SYNCED'
         )
         .first();
 
       if (newerQueued && item.queueId) {
         await localDb.syncQueue.delete(item.queueId);
-        return;
+        return false;
       }
 
       const retryCount = item.retryCount + 1;
-      const backoffMinutes = Math.pow(2, Math.min(retryCount, 5)); // Exp backoff
+      const backoffMinutes = Math.pow(2, Math.min(retryCount, 5));
       const nextRetryAt = addMinutes(new Date(), backoffMinutes).toISOString();
 
       await localDb.syncQueue.update(item.queueId!, {
         status: 'FAILED',
         retryCount,
-        lastError: error.message,
-        nextRetryAt
+        lastError: error?.message || 'Gagal sinkronisasi ke cloud',
+        nextRetryAt,
       });
+      return false;
     }
   }
 
   /**
-   * Pushes all pending, failed, or stalled sync queue items directly to Cloud Firestore
-   * without waiting for the 10-second interval or backoff countdown.
+   * Pushes all pending, failed, or stalled sync queue items directly to Cloud Firestore.
+   * Serialized with the global sync mutex, ordered by queueId, and sanitized across all paths.
    */
   static async forcePushAll(): Promise<ManualSyncResult> {
     if (!navigator.onLine) {
-      throw new Error('Perangkat sedang offline. Sambungkan ke jaringan internet untuk mengunggah antrian ke cloud.');
+      throw new Error(
+        'Perangkat sedang offline. Sambungkan ke jaringan internet untuk mengunggah antrian ke cloud.'
+      );
     }
 
-    if (!auth.currentUser) {
-      try {
-        await signInAnonymously(auth);
-      } catch (err: any) {
-        console.warn('Anonymous auth sign-in failed during forcePushAll:', err);
-      }
+    if (!this.hasVerifiedCloudSession()) {
+      throw new Error(
+        'Perangkat belum terhubung ke akun Google Cloud terverifikasi. Silakan hubungkan akun Google Owner terlebih dahulu.'
+      );
     }
 
-    // If an automatic interval cycle is actively syncing, wait briefly
-    if (this.isSyncing) {
-      let waitCount = 0;
-      while (this.isSyncing && waitCount < 10) {
-        await new Promise(res => setTimeout(res, 300));
-        waitCount++;
-      }
-    }
+    return this.runWithMutex(async () => {
+      await this.sanitizeSyncQueue();
 
-    this.isSyncing = true;
-    const summary: ManualSyncResult = {
-      total: 0,
-      success: 0,
-      failed: 0,
-      remaining: 0,
-      errors: []
-    };
+      const summary: ManualSyncResult = {
+        total: 0,
+        success: 0,
+        failed: 0,
+        remaining: 0,
+        errors: [],
+      };
 
-    try {
-      // Find all items not yet marked SYNCED (including PENDING, FAILED, and any stalled SYNCING)
-      // We intentionally ignore nextRetryAt so manual push can bypass interval & backoff cooldown!
       const items = await localDb.syncQueue
-        .filter(item => item.status !== 'SYNCED')
+        .filter((item) => item.status !== 'SYNCED' && item.status !== 'CONFLICT')
         .toArray();
 
+      items.sort((a, b) => (a.queueId || 0) - (b.queueId || 0));
       summary.total = items.length;
 
       if (items.length === 0) {
+        summary.remaining = await localDb.syncQueue.filter((item) => item.status !== 'SYNCED').count();
         return summary;
       }
 
       for (const item of items) {
         try {
-          await this.syncItem(item);
+          const ok = await this.syncItem(item);
           const updated = await localDb.syncQueue.get(item.queueId!);
-          if (updated && updated.status === 'SYNCED') {
+          if (ok && updated && updated.status === 'SYNCED') {
             summary.success++;
           } else {
             summary.failed++;
@@ -267,43 +422,42 @@ export class SyncEngine {
       }
 
       summary.remaining = await localDb.syncQueue
-        .filter(item => item.status !== 'SYNCED')
+        .filter((item) => item.status !== 'SYNCED')
         .count();
 
       return summary;
-    } finally {
-      this.isSyncing = false;
-    }
+    });
   }
 
-  /**
-   * Flushes and pushes all queue items, returning processedCount and remainingCount.
-   */
   static async flushQueue(): Promise<{ processedCount: number; remainingCount: number }> {
     const res = await this.forcePushAll();
     return {
       processedCount: res.success,
-      remainingCount: res.remaining
+      remainingCount: res.remaining,
     };
   }
 
   static async manualRetry(queueId: number): Promise<boolean> {
-    const item = await localDb.syncQueue.get(queueId);
-    if (!item) return false;
     if (!navigator.onLine) {
       throw new Error('Perangkat sedang offline.');
     }
-    if (!auth.currentUser) {
-      await signInAnonymously(auth).catch(() => {});
+    if (!this.hasVerifiedCloudSession()) {
+      throw new Error('Perangkat belum terhubung ke akun Google Cloud terverifikasi.');
     }
-    await this.syncItem(item);
-    const updated = await localDb.syncQueue.get(queueId);
-    return updated?.status === 'SYNCED';
+
+    return this.runWithMutex(async () => {
+      await this.sanitizeSyncQueue();
+      const item = await localDb.syncQueue.get(queueId);
+      if (!item) return false;
+      await this.syncItem(item);
+      const updated = await localDb.syncQueue.get(queueId);
+      return updated?.status === 'SYNCED';
+    });
   }
 
   static async clearSyncedLogs(): Promise<number> {
     const syncedItems = await localDb.syncQueue.where('status').equals('SYNCED').toArray();
-    const ids = syncedItems.map(it => it.queueId!).filter(Boolean);
+    const ids = syncedItems.map((it) => it.queueId!).filter(Boolean);
     if (ids.length > 0) {
       await localDb.syncQueue.bulkDelete(ids);
     }

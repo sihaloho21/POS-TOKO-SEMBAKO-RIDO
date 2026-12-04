@@ -16,8 +16,8 @@ export class SupplierAnalyticsService {
     const allPurchases = await db.purchases.toArray();
 
     return suppliers.map(supplier => {
-      const vendorPurchases = allPurchases.filter(p => p.supplierId === supplier.supplierId && p.status === 'PAID');
-      
+      const vendorPurchases = allPurchases.filter(p => p.supplierId === supplier.supplierId && p.status !== 'CANCELLED');
+
       if (vendorPurchases.length === 0) {
         return {
           supplierId: supplier.supplierId,
@@ -29,15 +29,11 @@ export class SupplierAnalyticsService {
         };
       }
 
-      // 1. Calculate Avg Delivery Days (Time between Created and Confirmed/Paid)
-      // For this simple mock/system, we'll assume a delivery cycle if we had more timestamps
-      // Let's assume stability based on price changes
-      
-      const priceChanges: number[] = [];
       const productPriceHistory: Record<string, number[]> = {};
 
       vendorPurchases.forEach(p => {
-        p.items.forEach(item => {
+        (p.items || []).forEach(item => {
+          if (!Number.isFinite(item.purchasePrice) || item.purchasePrice <= 0) return;
           if (!productPriceHistory[item.productId]) productPriceHistory[item.productId] = [];
           productPriceHistory[item.productId].push(item.purchasePrice);
         });
@@ -51,15 +47,16 @@ export class SupplierAnalyticsService {
         trackedProducts++;
         const variances: number[] = [];
         for (let i = 1; i < prices.length; i++) {
-          variances.push(Math.abs(prices[i] - prices[i-1]) / prices[i-1]);
+          if (prices[i - 1] > 0) {
+            variances.push(Math.abs(prices[i] - prices[i - 1]) / prices[i - 1]);
+          }
         }
-        const avgVariance = variances.reduce((a, b) => a + b, 0) / variances.length;
+        const avgVariance = variances.length > 0 ? variances.reduce((a, b) => a + b, 0) / variances.length : 0;
         stabilityScore += Math.max(0, 1 - avgVariance);
       });
 
       const finalStability = trackedProducts > 0 ? (stabilityScore / trackedProducts) : 1;
-      
-      // Delivery score is hard without "receivedAt" field, so we prioritize stability and volume
+
       const volumeScore = Math.min(1, vendorPurchases.length / 10);
       const reliabilityScore = Math.round((finalStability * 0.7 + volumeScore * 0.3) * 100);
 
@@ -67,7 +64,7 @@ export class SupplierAnalyticsService {
         supplierId: supplier.supplierId,
         name: supplier.name,
         reliabilityScore,
-        avgDeliveryDays: 2.5, // Placeholder as we lack separate tracking for delivery time
+        avgDeliveryDays: 0,
         priceStability: finalStability,
         totalOrders: vendorPurchases.length
       };

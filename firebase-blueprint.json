@@ -7,13 +7,14 @@
       "properties": {
         "userId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 256 },
-        "role": { "type": "string", "enum": ["OWNER", "KASIR"] },
-        "pinHash": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 256 },
+        "role": { "type": "string", "enum": ["OWNER", "KASIR", "MANAGER", "WAREHOUSE"] },
+        "pinHash": { "type": "string", "maxLength": 256 },
         "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["userId", "name", "role", "pinHash", "status", "createdAt", "updatedAt"]
+      "required": ["userId", "name", "role", "status"]
     },
     "Product": {
       "title": "Product",
@@ -25,16 +26,21 @@
         "barcode": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 256 },
         "categoryId": { "type": "string", "maxLength": 128 },
-        "productType": { "type": "string", "enum": ["SEMBAKO", "FISH", "SIDE_PRODUCT", "DIGITAL", "BUNDLE", "PACKAGE"] },
+        "productType": { "type": "string", "enum": ["SEMBAKO", "FISH", "FRUIT", "SIDE_PRODUCT", "DIGITAL", "BUNDLE", "PACKAGE"] },
         "baseUnit": { "type": "string", "maxLength": 32 },
+        "saleUnits": { "type": "array" },
+        "conversionRules": { "type": "array" },
+        "qtyPriceTiers": { "type": "array" },
         "normalPrice": { "type": "number" },
+        "minimumStock": { "type": "number" },
+        "targetStock": { "type": "number" },
         "priceAlertThreshold": { "type": "number" },
         "stock": { "type": "number" },
         "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["productId", "name", "productType", "normalPrice", "status", "createdAt", "updatedAt"]
+      "required": ["productId", "name", "productType", "normalPrice", "status"]
     },
     "ProductCost": {
       "title": "Product Cost",
@@ -45,7 +51,7 @@
         "hpp": { "type": "number" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["productId", "hpp", "updatedAt"]
+      "required": ["productId", "hpp"]
     },
     "Bundle": {
       "title": "Bundle",
@@ -95,6 +101,7 @@
         "status": { "type": "string", "enum": ["COMPLETED", "PENDING", "VOIDED", "CANCELLED", "HOLD", "approval_pending"] },
         "total": { "type": "number" },
         "cashierId": { "type": "string", "maxLength": 128 },
+        "shiftId": { "type": "string", "maxLength": 128 },
         "clientTimestamp": { "type": "string", "format": "date-time" }
       },
       "required": ["transactionId", "receiptNumber", "type", "status", "total", "cashierId", "clientTimestamp"]
@@ -109,6 +116,7 @@
         "customerId": { "type": "string", "maxLength": 128 },
         "totalAmount": { "type": "number" },
         "paidAmount": { "type": "number" },
+        "remainingAmount": { "type": "number" },
         "status": { "type": "string", "enum": ["OPEN", "PARTIAL", "PAID", "OVERDUE", "VOIDED"] }
       },
       "required": ["receivableId", "transactionId", "customerId", "totalAmount", "status"]
@@ -122,7 +130,7 @@
         "receivableId": { "type": "string", "maxLength": 128 },
         "amount": { "type": "number" },
         "paymentMethodId": { "type": "string", "maxLength": 64 },
-        "moneyStorageId": { "type": "string", "enum": ["WARUNG", "IKAN", "UANG_DIGITAL"] },
+        "moneyStorageId": { "type": "string", "enum": ["WARUNG", "IKAN", "UANG_DIGITAL", "BUAH"] },
         "userId": { "type": "string", "maxLength": 128 },
         "timestamp": { "type": "string", "format": "date-time" }
       },
@@ -137,18 +145,61 @@
         "supplierId": { "type": "string", "maxLength": 128 },
         "invoiceNumber": { "type": "string", "maxLength": 128 },
         "total": { "type": "number" },
-        "status": { "type": "string", "enum": ["DRAFT", "CONFIRMED", "PAID", "CANCELLED"] }
+        "status": { "type": "string", "enum": ["DRAFT", "CONFIRMED", "PAID", "CANCELLED", "PAYABLE"] }
       },
       "required": ["purchaseId", "supplierId", "total", "status"]
     },
+    "SupplierReturn": {
+      "title": "Supplier Return",
+      "description": "Return of purchased goods to supplier",
+      "type": "object",
+      "properties": {
+        "returnId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "purchaseId": { "type": "string", "maxLength": 128 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "totalRefundAmount": { "type": "number" },
+        "cashRefundAmount": { "type": "number" },
+        "payableReducedAmount": { "type": "number" },
+        "moneyStorageId": { "type": "string", "enum": ["WARUNG", "IKAN", "UANG_DIGITAL", "BUAH"] },
+        "reason": { "type": "string", "maxLength": 512 },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["returnId", "supplierId", "totalRefundAmount", "timestamp"]
+    },
+    "PayLaterBill": {
+      "title": "PayLater Bill",
+      "description": "PayLater supplier credit bill",
+      "type": "object",
+      "properties": {
+        "billId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "purchaseId": { "type": "string", "maxLength": 128 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "totalAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["ACTIVE", "PAID", "CANCELLED"] }
+      },
+      "required": ["billId", "purchaseId", "supplierId", "totalAmount", "status"]
+    },
+    "PayLaterInstallment": {
+      "title": "PayLater Installment",
+      "description": "PayLater installment schedule item",
+      "type": "object",
+      "properties": {
+        "installmentId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "billId": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "dueDate": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["PENDING", "PAID"] }
+      },
+      "required": ["installmentId", "billId", "amount", "dueDate", "status"]
+    },
     "FinanceEvent": {
       "title": "Finance Event",
-      "description": "Money movement",
+      "description": "Money movement ledger",
       "type": "object",
       "properties": {
         "financeEventId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "amount": { "type": "number" },
-        "storageId": { "type": "string", "enum": ["WARUNG", "IKAN", "UANG_DIGITAL"] },
+        "storageId": { "type": "string", "enum": ["WARUNG", "IKAN", "UANG_DIGITAL", "BUAH"] },
         "direction": { "type": "string", "enum": ["IN", "OUT"] },
         "referenceType": { "type": "string", "maxLength": 64 },
         "timestamp": { "type": "string", "format": "date-time" }
@@ -157,16 +208,17 @@
     },
     "StockMovement": {
       "title": "Stock Movement",
-      "description": "Inventory movement",
+      "description": "Inventory movement ledger",
       "type": "object",
       "properties": {
         "stockMovementId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "productId": { "type": "string", "maxLength": 128 },
-        "quantity": { "type": "number" },
-        "type": { "type": "string", "enum": ["IN", "OUT", "ADJUST"] },
-        "timestamp": { "type": "string", "format": "date-time" }
+        "movementType": { "type": "string", "maxLength": 64 },
+        "qty": { "type": "number" },
+        "baseQty": { "type": "number" },
+        "clientTimestamp": { "type": "string", "format": "date-time" }
       },
-      "required": ["stockMovementId", "productId", "quantity", "type", "timestamp"]
+      "required": ["stockMovementId", "productId", "movementType", "baseQty"]
     },
     "AuditLog": {
       "title": "Audit Log",
@@ -183,7 +235,7 @@
     },
     "BusinessConflict": {
       "title": "Business Conflict",
-      "description": "Sync conflicts",
+      "description": "Sync and business conflicts",
       "type": "object",
       "properties": {
         "conflictId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
@@ -214,6 +266,7 @@
         "shiftId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "userId": { "type": "string", "maxLength": 128 },
         "status": { "type": "string", "enum": ["OPEN", "CLOSED"] },
+        "startingCash": { "type": "number" },
         "startTime": { "type": "string", "format": "date-time" }
       },
       "required": ["shiftId", "userId", "status", "startTime"]
@@ -224,7 +277,7 @@
       "type": "object",
       "properties": {
         "opnameId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
-        "status": { "type": "string", "enum": ["DRAFT", "COMPLETED"] },
+        "status": { "type": "string", "enum": ["DRAFT", "FINALIZING", "COMPLETED"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["opnameId", "status", "createdAt"]
@@ -236,37 +289,69 @@
       "properties": {
         "serviceId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "serviceType": { "type": "string", "enum": ["PULSA", "PAKET_DATA", "TOKEN_LISTRIK", "TOPUP", "TRANSFER", "TARIK_TUNAI"] },
+        "principal": { "type": "number" },
+        "fee": { "type": "number" },
+        "total": { "type": "number" },
         "status": { "type": "string", "enum": ["PENDING", "SUCCESS", "FAILED"] }
       },
       "required": ["serviceId", "serviceType", "status"]
     },
     "LoyaltyEvent": {
       "title": "Loyalty Event",
-      "description": "Points earn/redeem",
+      "description": "Points earn/redeem ledger",
       "type": "object",
       "properties": {
         "loyaltyEventId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "customerId": { "type": "string", "maxLength": 128 },
         "type": { "type": "string", "enum": ["EARN", "REDEEM", "REVERSAL"] },
         "points": { "type": "number" },
+        "referenceId": { "type": "string", "maxLength": 128 },
+        "referenceType": { "type": "string", "enum": ["TRANSACTION", "REDEEM", "ADJUSTMENT"] },
+        "notes": { "type": "string", "maxLength": 512 },
         "timestamp": { "type": "string", "format": "date-time" }
       },
       "required": ["loyaltyEventId", "customerId", "type", "points", "timestamp"]
     },
-    "SyncQueueItem": {
-      "title": "Sync Queue Item",
-      "description": "Local-to-Cloud sync tasks",
+    "PayrollRecord": {
+      "title": "Payroll Record",
+      "description": "Staff payroll payouts",
       "type": "object",
       "properties": {
-        "queueId": { "type": "string" },
-        "entityType": { "type": "string" },
-        "entityId": { "type": "string" },
-        "action": { "type": "string", "enum": ["CREATE", "UPDATE", "DELETE"] },
-        "payload": { "type": "object" },
-        "status": { "type": "string", "enum": ["PENDING", "SYNCED", "FAILED"] },
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "employeeName": { "type": "string", "maxLength": 256 },
+        "periodMonth": { "type": "number" },
+        "periodYear": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["CASH_WARUNG", "CASH_IKAN", "TRANSFER", "DIGITAL"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["entityType", "entityId", "action", "payload", "status", "createdAt"]
+      "required": ["id", "employeeName", "periodMonth", "periodYear", "totalAmount", "paymentMethod"]
+    },
+    "BonusCategory": {
+      "title": "Bonus Category",
+      "description": "Payroll bonus category definitions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 128 },
+        "isSystem": { "type": "boolean" },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "name", "isActive"]
+    },
+    "PrepOrder": {
+      "title": "Prep Order",
+      "description": "Scheduled preparation and fulfillment orders",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 64 },
+        "customerName": { "type": "string", "maxLength": 256 },
+        "scheduledDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["PENDING", "IN_PROGRESS", "READY", "COMPLETED", "CANCELLED"] },
+        "totalEstimatedPrice": { "type": "number" }
+      },
+      "required": ["orderId", "orderNumber", "customerName", "scheduledDate", "status"]
     },
     "ConsignmentItem": {
       "title": "Consignment Item",
@@ -274,7 +359,12 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 256 },
         "supplierId": { "type": "string", "maxLength": 128 },
+        "costPrice": { "type": "number" },
+        "salePrice": { "type": "number" },
+        "currentStock": { "type": "number" },
+        "totalSold": { "type": "number" },
         "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] }
       },
       "required": ["id", "supplierId", "status"]
@@ -286,9 +376,10 @@
       "properties": {
         "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "itemId": { "type": "string", "maxLength": 128 },
+        "qty": { "type": "number" },
         "timestamp": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "itemId", "timestamp"]
+      "required": ["id", "itemId", "qty", "timestamp"]
     },
     "ConsignmentSettlement": {
       "title": "Consignment Settlement",
@@ -297,9 +388,34 @@
       "properties": {
         "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "itemId": { "type": "string", "maxLength": 128 },
+        "soldQty": { "type": "number" },
+        "totalPayment": { "type": "number" },
         "timestamp": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "itemId", "timestamp"]
+      "required": ["id", "itemId", "soldQty", "totalPayment", "timestamp"]
+    },
+    "PaymentMethod": {
+      "title": "Payment Method",
+      "description": "Accepted store payment methods",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["CASH", "QRIS", "CARD", "TRANSFER"] },
+        "mdrPercent": { "type": "number" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] }
+      },
+      "required": ["id", "name", "type", "status"]
+    },
+    "Setting": {
+      "title": "Setting",
+      "description": "Store configuration documents",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id"]
     }
   },
   "firestore": {
@@ -313,8 +429,9 @@
     "receivables": { "schema": "Receivable", "description": "Customer debts" },
     "receivablePayments": { "schema": "ReceivablePayment", "description": "Receivable installment payments" },
     "purchases": { "schema": "Purchase", "description": "Supplier purchases" },
-    "payLaterBills": { "schema": "Purchase", "description": "ShopeePayLater supplier bills" },
-    "payLaterInstallments": { "schema": "ReceivablePayment", "description": "PayLater installment schedules" },
+    "supplierReturns": { "schema": "SupplierReturn", "description": "Supplier returns" },
+    "payLaterBills": { "schema": "PayLaterBill", "description": "PayLater supplier bills" },
+    "payLaterInstallments": { "schema": "PayLaterInstallment", "description": "PayLater installment schedules" },
     "financeEvents": { "schema": "FinanceEvent", "description": "Financial ledger" },
     "stockMovements": { "schema": "StockMovement", "description": "Inventory ledger" },
     "auditLogs": { "schema": "AuditLog", "description": "Audit trails" },
@@ -324,9 +441,13 @@
     "stockOpnames": { "schema": "StockOpname", "description": "Stock takes" },
     "digitalServices": { "schema": "DigitalService", "description": "Digital service records" },
     "loyaltyEvents": { "schema": "LoyaltyEvent", "description": "Loyalty program history" },
-    "syncQueue": { "schema": "SyncQueueItem", "description": "Cloud sync queue" },
+    "payrolls": { "schema": "PayrollRecord", "description": "Staff payrolls" },
+    "bonusCategories": { "schema": "BonusCategory", "description": "Payroll bonus categories" },
+    "prepOrders": { "schema": "PrepOrder", "description": "Preparation order schedules" },
     "consignmentItems": { "schema": "ConsignmentItem", "description": "Consignment items" },
     "consignmentArrivals": { "schema": "ConsignmentArrival", "description": "Consignment stock arrivals" },
-    "consignmentSettlements": { "schema": "ConsignmentSettlement", "description": "Consignment settlements" }
+    "consignmentSettlements": { "schema": "ConsignmentSettlement", "description": "Consignment settlements" },
+    "paymentMethods": { "schema": "PaymentMethod", "description": "Payment methods" },
+    "settings": { "schema": "Setting", "description": "Store settings" }
   }
 }

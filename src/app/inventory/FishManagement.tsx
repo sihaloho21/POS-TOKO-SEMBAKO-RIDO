@@ -57,6 +57,7 @@ import {
 import { StockService } from '@/core/services/stock-service';
 import { SupplierModal } from '@/app/suppliers/SupplierModal';
 import { DataResetService } from '@/core/services/data-reset-service';
+import { getLocalDateString } from '@/core/utils/date-helper';
 
 const SPECIES_CHART_COLORS: Record<string, string> = {
   fish_nila: '#10b981',    // Emerald
@@ -84,7 +85,7 @@ export default function FishManagement() {
   const [isDeathModalOpen, setIsDeathModalOpen] = useState(false);
   const [deathProductId, setDeathProductId] = useState<string>('');
   const [deathKg, setDeathKg] = useState<string>('');
-  const [deathDate, setDeathDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+  const [deathDate, setDeathDate] = useState<string>(() => getLocalDateString());
   const [deathNotes, setDeathNotes] = useState<string>('');
   const [isSubmittingDeath, setIsSubmittingDeath] = useState(false);
   const [deathSuccessMsg, setDeathSuccessMsg] = useState('');
@@ -214,8 +215,8 @@ export default function FishManagement() {
     return allFishProducts?.reduce((acc, p) => acc + ((p.stock || 0) * getHpp(p.productId, p.hpp)), 0) || 0;
   }, [allFishProducts, costMap]);
 
-  // Today prefix for daily profit report
-  const todayPrefix = useMemo(() => new Date().toISOString().split('T')[0], []);
+  // Today prefix for daily profit report (WIB local date)
+  const todayPrefix = useMemo(() => getLocalDateString(), []);
   const currentMonthPrefix = useMemo(() => todayPrefix.slice(0, 7), [todayPrefix]);
 
   // Filtered Death Movements
@@ -223,16 +224,17 @@ export default function FishManagement() {
     if (!deathMovements) return [];
     return deathMovements.filter(m => {
       const timestamp = m.clientTimestamp || m.createdAt || '';
+      const localDay = getLocalDateString(timestamp);
       
       // Period filter
       let matchPeriod = true;
       if (deathDateFilter === 'TODAY') {
-        matchPeriod = timestamp.startsWith(todayPrefix);
+        matchPeriod = localDay === todayPrefix;
       } else if (deathDateFilter === 'WEEK') {
-        const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-        matchPeriod = timestamp >= weekAgo;
+        const weekAgoDay = getLocalDateString(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
+        matchPeriod = localDay >= weekAgoDay;
       } else if (deathDateFilter === 'MONTH') {
-        matchPeriod = timestamp.startsWith(currentMonthPrefix);
+        matchPeriod = localDay.startsWith(currentMonthPrefix);
       }
 
       // Species filter
@@ -322,14 +324,16 @@ export default function FishManagement() {
       const loss = qty * wac;
       const ts = m.clientTimestamp || m.createdAt || '';
 
+      const localDay = getLocalDateString(ts);
+
       totalKg += qty;
       totalRp += loss;
 
-      if (ts.startsWith(todayPrefix)) {
+      if (localDay === todayPrefix) {
         todayKg += qty;
         todayRp += loss;
       }
-      if (ts.startsWith(currentMonthPrefix)) {
+      if (localDay.startsWith(currentMonthPrefix)) {
         monthKg += qty;
         monthRp += loss;
       }
@@ -390,8 +394,8 @@ export default function FishManagement() {
   // Submit Quick Restock & WAC
   const handleSaveRestock = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!restockProductId || !restockSupplierId || !restockKg || !restockPriceKg) {
-      addToast('Lengkapi semua data pembelian (Ikan, Supplier, KG, Harga/KG).', 'warning');
+    if (!restockProductId || !restockSupplierId || Number(restockKg) <= 0 || Number(restockPriceKg) <= 0) {
+      addToast('Lengkapi data pembelian yang valid (Ikan, Supplier, KG > 0, Harga/KG > 0).', 'warning');
       return;
     }
 
@@ -700,7 +704,7 @@ export default function FishManagement() {
               {procurementCycles.length} <span className="text-xs font-bold text-slate-400">Siklus</span>
             </p>
             <p className="text-[10px] font-bold text-indigo-600 mt-0.5">
-              Cikande & Pasar Rau
+              Riwayat pengadaan aktual
             </p>
           </div>
         </div>
@@ -1450,10 +1454,12 @@ export default function FishManagement() {
                 Siklus Pengadaan Terakhir:
               </span>
               <p className="text-base font-black text-slate-900">
-                {selectedSpeciesWacSummary.lastCycle ? selectedSpeciesWacSummary.lastCycle.supplierName : 'Supplier Cikande'}
+                {selectedSpeciesWacSummary.lastCycle ? selectedSpeciesWacSummary.lastCycle.supplierName : 'Belum ada siklus'}
               </p>
               <p className="text-xs text-slate-400 font-medium mt-1">
-                {selectedSpeciesWacSummary.lastCycle?.dateLabel || 'Baru-baru ini'} • {selectedSpeciesWacSummary.lastCycle?.purchaseKg || 25} KG @ Rp {selectedSpeciesWacSummary.lastCycle?.purchasePriceKg.toLocaleString() || '30.000'}
+                {selectedSpeciesWacSummary.lastCycle
+                  ? `${selectedSpeciesWacSummary.lastCycle.dateLabel} • ${selectedSpeciesWacSummary.lastCycle.purchaseKg} KG @ Rp ${selectedSpeciesWacSummary.lastCycle.purchasePriceKg.toLocaleString()}`
+                  : 'Catat restock terlebih dahulu'}
               </p>
             </div>
 

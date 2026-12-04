@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -177,6 +178,33 @@ Ketentuan:
         return res.status(500).json({ 
           error: 'Format pembacaan struk tidak valid dari AI.',
           raw: responseText 
+        });
+      }
+
+      const unitAliasMap: Record<string, string> = {
+        BKS: 'BUNGKUS',
+        BGKS: 'BUNGKUS',
+        DUS: 'KARDUS',
+        KTN: 'KARDUS',
+        KARTON: 'KARDUS',
+        PC: 'PCS',
+        BH: 'PCS',
+        BUAH: 'PCS',
+        L: 'LITER',
+        LTR: 'LITER',
+        BTL: 'BOTOL',
+        SLOP: 'SLOP',
+        PACK: 'PAK',
+        RTG: 'RENCENG',
+      };
+
+      if (parsedData && Array.isArray(parsedData.items)) {
+        parsedData.items = parsedData.items.map((it: any) => {
+          const rawUnit = String(it?.unit || 'PCS').trim().toUpperCase();
+          return {
+            ...it,
+            unit: unitAliasMap[rawUnit] || rawUnit,
+          };
         });
       }
 

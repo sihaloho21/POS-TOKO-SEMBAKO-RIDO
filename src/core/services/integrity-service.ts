@@ -4,6 +4,7 @@ import { ProductService } from './product-service';
 import { BundleService } from './bundle-service';
 import { AuditEngine } from '../audit-engine';
 import { cloudSetDoc } from '../firestore-realtime';
+import { assertOwnerSession } from '../utils/security-guard';
 
 export interface IntegrityReport {
   timestamp: string;
@@ -26,8 +27,6 @@ export class IntegrityService {
       let stockIssues = 0;
       for (const p of products) {
         const calculatedStock = await StockService.getDerivedStock(p.productId);
-        
-        // Allow for some minor deviation if initial stock wasn't from a movement (though in this system it should be)
         if (Math.abs(calculatedStock - p.stock) > 0.001) {
           stockIssues++;
         }
@@ -35,24 +34,29 @@ export class IntegrityService {
       checks.push({
         name: 'Stock Consistency',
         status: stockIssues === 0 ? 'PASS' : 'FAIL',
-        message: stockIssues === 0 
-          ? 'Semua stok produk konsisten dengan histori mutasi.' 
+        message: stockIssues === 0
+          ? 'Semua stok produk konsisten dengan histori mutasi.'
           : `Ditemukan ${stockIssues} produk dengan ketidaksesuaian histori stok.`
       });
-    } catch (err) {
+    } catch {
       checks.push({ name: 'Stock Consistency', status: 'FAIL', message: 'Gagal memproses pengecekan stok.' });
     }
 
-    // 2. Finance Integrity Check
+    // 2. Finance Integrity Check (all 4 storages including BUAH)
     try {
       const financeEvents = await db.financeEvents.toArray();
       const storageTotals: Record<string, number> = {
-        'WARUNG': 0,
-        'IKAN': 0,
-        'UANG_DIGITAL': 0
+        WARUNG: 0,
+        IKAN: 0,
+        BUAH: 0,
+        UANG_DIGITAL: 0
       };
 
       for (const event of financeEvents) {
+        if (event.isNonCash) continue;
+        if (typeof storageTotals[event.storageId] !== 'number') {
+          storageTotals[event.storageId] = 0;
+        }
         if (event.direction === 'IN') {
           storageTotals[event.storageId] += event.amount;
         } else {
@@ -60,38 +64,36 @@ export class IntegrityService {
         }
       }
 
-      // In this app, we don't store "currentBalance" in a separate table yet, 
-      // it's always derived from events. So it's inherently consistent with itself,
-      // but we check if any storage has negative balance which might be an operational issue.
-      const negativeStorages = Object.entries(storageTotals).filter(([_, bal]) => bal < 0);
-      
+      const negativeStorages = Object.entries(storageTotals).filter(([, bal]) => bal < 0);
+
       checks.push({
         name: 'Finance Health',
         status: negativeStorages.length === 0 ? 'PASS' : 'FAIL',
         message: negativeStorages.length === 0
-          ? 'Semua saldo penyimpanan uang valid.'
-          : `Peringatan: Saldo negatif terdeteksi pada ${negativeStorages.map(s => s[0]).join(', ')}.`
+          ? 'Semua saldo penyimpanan uang (WARUNG, IKAN, BUAH, UANG_DIGITAL) valid.'
+          : `Peringatan: Saldo negatif terdeteksi pada ${negativeStorages.map(s => `${s[0]} (Rp ${s[1].toLocaleString()})`).join(', ')}.`
       });
-    } catch (err) {
+    } catch {
       checks.push({ name: 'Finance Health', status: 'FAIL', message: 'Gagal memproses pengecekan finansial.' });
     }
 
-    // 3. Orphaned Transactions Check
+    // 3. Sync Integrity Check (failed, conflict, or stalled sync queue items)
     try {
-      const transactions = await db.transactions.toArray();
-      const syncQueue = await db.syncQueue.toArray();
-      const unsyncedTx = transactions.filter(tx => 
-        tx.status === 'COMPLETED' && !syncQueue.find(q => q.entityId === tx.transactionId)
-      );
+      const [failedOrConflictQueue, pendingConflicts] = await Promise.all([
+        db.syncQueue.where('status').anyOf(['FAILED', 'CONFLICT']).toArray(),
+        db.conflicts.where('status').equals('PENDING').count()
+      ]);
+
+      const issueCount = failedOrConflictQueue.length + pendingConflicts;
 
       checks.push({
         name: 'Sync Integrity',
-        status: unsyncedTx.length === 0 ? 'PASS' : 'FAIL',
-        message: unsyncedTx.length === 0
-          ? 'Semua transaksi terdaftar di antrian sinkronisasi.'
-          : `${unsyncedTx.length} transaksi tidak ditemukan di antrian sinkronisasi (Data Loss Risk).`
+        status: issueCount === 0 ? 'PASS' : 'FAIL',
+        message: issueCount === 0
+          ? 'Tidak ada antrian sinkronisasi gagal atau konflik data tertunda.'
+          : `${failedOrConflictQueue.length} item antrian gagal/konflik & ${pendingConflicts} konflik bisnis menunggu resolusi.`
       });
-    } catch (err) {
+    } catch {
       checks.push({ name: 'Sync Integrity', status: 'FAIL', message: 'Gagal memproses pengecekan sinkronisasi.' });
     }
 
@@ -113,18 +115,19 @@ export class IntegrityService {
   }
 
   /**
-   * Recalculates historical transaction item hppSnapshot values based on product conversion rules
-   * and current WAC/HPP data so Finance P&L and Receipt Details reflect true unit costs.
-   * Strictly restricted to OWNER role.
+   * Repairs missing or invalid (<= 0) historical transaction item hppSnapshot values.
+   * Existing non-zero frozen hppSnapshot values are preserved unless `forceOverwrite: true` is explicitly passed by Owner.
    */
   static async recalculateHistoricalTransactionHpp(params: {
     userId: string;
-    role: string;
+    role?: string;
     deviceId: string;
+    forceOverwrite?: boolean;
   }): Promise<{ totalChecked: number; updatedTransactions: number; updatedItems: number }> {
-    if (params.role !== 'OWNER') {
-      throw new Error('Hanya Owner yang berhak melakukan rekalkulasi HPP transaksi historis.');
-    }
+    const actor = await assertOwnerSession(
+      params.userId,
+      'Hanya Owner terverifikasi yang berhak memperbaiki HPP transaksi historis.'
+    );
 
     const [transactions, products, costs, bundles] = await Promise.all([
       db.transactions.toArray(),
@@ -140,6 +143,7 @@ export class IntegrityService {
     let totalChecked = 0;
     let updatedTransactions = 0;
     let updatedItems = 0;
+    const beforeSample: any[] = [];
 
     for (const tx of transactions) {
       if (tx.status === 'VOIDED' || tx.status === 'CANCELLED') continue;
@@ -151,6 +155,12 @@ export class IntegrityService {
 
       for (const item of tx.items) {
         const nextItem = { ...item };
+        const hasFrozenSnapshot = typeof item.hppSnapshot === 'number' && Number.isFinite(item.hppSnapshot) && item.hppSnapshot > 0;
+
+        if (hasFrozenSnapshot && !params.forceOverwrite) {
+          updatedTxItems.push(nextItem);
+          continue;
+        }
 
         if (item.isBundle || bundleMap.has(item.productId)) {
           nextItem.isBundle = true;
@@ -168,6 +178,7 @@ export class IntegrityService {
           }
 
           if (Math.abs(Number(item.hppSnapshot || 0) - targetBundleHpp) > 0.01) {
+            beforeSample.push({ txId: tx.transactionId, productId: item.productId, prevHpp: item.hppSnapshot, nextHpp: targetBundleHpp });
             nextItem.hppSnapshot = targetBundleHpp;
             txChanged = true;
             updatedItems++;
@@ -179,6 +190,7 @@ export class IntegrityService {
             const correctUnitHpp = ProductService.calculateUnitHpp(prod, item.unit, baseHpp);
 
             if (Number(item.hppSnapshot ?? -1) !== correctUnitHpp) {
+              beforeSample.push({ txId: tx.transactionId, productId: item.productId, prevHpp: item.hppSnapshot, nextHpp: correctUnitHpp });
               nextItem.hppSnapshot = correctUnitHpp;
               txChanged = true;
               updatedItems++;
@@ -201,14 +213,17 @@ export class IntegrityService {
     }
 
     await AuditEngine.log({
-      userId: params.userId,
-      role: params.role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'RECALCULATE_HISTORICAL_HPP',
       module: 'FINANCE',
       referenceId: `RECALC-${Date.now()}`,
-      after: { totalChecked, updatedTransactions, updatedItems },
-      reason: 'Rekalkulasi HPP Snapshot transaksi lama sesuai aturan konversi multi-satuan'
+      before: { sampleChanges: beforeSample.slice(0, 20) },
+      after: { totalChecked, updatedTransactions, updatedItems, forceOverwrite: !!params.forceOverwrite },
+      reason: params.forceOverwrite
+        ? 'Rekalkulasi paksa HPP Snapshot transaksi historis oleh Owner'
+        : 'Perbaikan HPP Snapshot transaksi yang kosong/nol tanpa menimpa snapshot historis yang sudah valid'
     });
 
     return { totalChecked, updatedTransactions, updatedItems };

@@ -277,8 +277,43 @@ export function ProductForm({ product, initialProductType, initialBaseUnit, onSa
     e.preventDefault();
     setIsSaving(true);
     try {
-      const baseUnit = (formData.baseUnit || 'PCS').toUpperCase();
-      const rules = (formData.conversionRules || []).map(r => ({ ...r, fromUnit: baseUnit }));
+      const baseUnit = (formData.baseUnit || 'PCS').trim().toUpperCase() || 'PCS';
+      let rules = (formData.conversionRules || []).map(r => ({ ...r, fromUnit: baseUnit }));
+
+      // Include any valid draft multi-unit conversion rule typed by user even if "+ Tambah" was not clicked
+      const draftRuleUnit = newRuleUnit.trim().toUpperCase();
+      const draftRuleFactor = Number(newRuleFactor);
+      if (draftRuleUnit || newRuleFactor || newRulePrice || newRuleHpp || newRuleBarcode.trim()) {
+        if (!draftRuleUnit || !Number.isFinite(draftRuleFactor) || draftRuleFactor <= 0 || draftRuleUnit === baseUnit) {
+          throw new Error('Aturan multi-satuan yang sedang diisi belum lengkap (nama satuan harus berbeda dari satuan dasar dan isi > 0).');
+        }
+        const parsedDraftPrice = newRulePrice ? Number(newRulePrice) : undefined;
+        const parsedDraftHpp = newRuleHpp ? Number(newRuleHpp) : undefined;
+        const parsedDraftBarcode = newRuleBarcode.trim() || undefined;
+        const draftRule: ConversionRule = {
+          fromUnit: baseUnit,
+          toUnit: draftRuleUnit,
+          factor: draftRuleFactor,
+          ...(parsedDraftPrice && parsedDraftPrice > 0 ? { price: parsedDraftPrice } : {}),
+          ...(isOwner && parsedDraftHpp && parsedDraftHpp > 0 ? { hpp: parsedDraftHpp, isHppManual: true } : { isHppManual: false }),
+          ...(parsedDraftBarcode ? { barcode: parsedDraftBarcode } : {})
+        };
+        rules = [...rules.filter(r => r.toUnit !== draftRuleUnit), draftRule];
+      }
+
+      // Validate duplicate barcodes within the product and its conversion rules
+      const mainBarcode = (formData.barcode || '').trim().toUpperCase();
+      const seenBarcodes = new Set<string>(mainBarcode ? [mainBarcode] : []);
+      for (const rule of rules) {
+        const rb = (rule.barcode || '').trim().toUpperCase();
+        if (rb) {
+          if (seenBarcodes.has(rb)) {
+            throw new Error(`Barcode kemasan "${rule.barcode}" duplikat dengan barcode utama atau satuan lain.`);
+          }
+          seenBarcodes.add(rb);
+        }
+      }
+
       const saleUnits = Array.from(new Set([baseUnit, ...rules.map(r => r.toUnit)]));
 
       // Include any valid draft qty tier typed by user even if "+ Tambah Paket" was not clicked

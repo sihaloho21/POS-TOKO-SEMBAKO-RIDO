@@ -347,9 +347,14 @@ export default function Inventory() {
   const confirmDelete = async () => {
     if (!deletingProductId) return;
     try {
-      await ProductService.deleteProduct(deletingProductId);
+      const res = await ProductService.deleteProduct(deletingProductId, currentUser?.userId);
       setSelectedIds(prev => prev.filter(id => id !== deletingProductId));
-      addToast('Produk berhasil dihapus.', 'success');
+      addToast(
+        res.mode === 'DEACTIVATED'
+          ? 'Produk memiliki saldo/riwayat transaksi sehingga dinonaktifkan (status INACTIVE) agar pembukuan tetap aman.'
+          : 'Produk berhasil dihapus permanen.',
+        'success'
+      );
     } catch (err: any) {
       addToast('Gagal menghapus produk: ' + err.message, 'error');
     } finally {
@@ -368,7 +373,10 @@ export default function Inventory() {
         currentUser?.userId || 'OWNER',
         currentUser?.role || 'OWNER'
       );
-      addToast(`Berhasil menghapus ${result.successCount} produk dari inventaris.`, 'success');
+      const parts: string[] = [];
+      if (result.deletedIds.length > 0) parts.push(`${result.deletedIds.length} dihapus permanen`);
+      if (result.deactivatedIds.length > 0) parts.push(`${result.deactivatedIds.length} dinonaktifkan (punya riwayat stok)`);
+      addToast(`Berhasil memproses ${result.successCount} produk (${parts.join(', ')}).`, 'success');
       setSelectedIds([]);
       setIsBulkDeleteModalOpen(false);
     } catch (err: any) {
@@ -380,7 +388,11 @@ export default function Inventory() {
   };
 
   const handleToggleStatus = async (productId: string) => {
-    await ProductService.toggleStatus(productId);
+    try {
+      await ProductService.toggleStatus(productId, currentUser?.userId);
+    } catch (err: any) {
+      addToast(err?.message || 'Gagal mengubah status produk.', 'error');
+    }
   };
 
   const handleResetAll = async () => {

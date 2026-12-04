@@ -74,15 +74,20 @@ export default function StockOpname() {
 
   const handleStart = async () => {
     if (!currentUser) return;
-    const id = await StockOpnameService.startOpname(currentUser.userId, deviceId);
-    setActiveOpnameId(id);
-    setIsCreating(true);
+    try {
+      const id = await StockOpnameService.startOpname(currentUser.userId, deviceId);
+      setActiveOpnameId(id);
+      setIsCreating(true);
+    } catch (err: any) {
+      addToast(err?.message || 'Gagal memulai sesi Stock Opname.', 'error');
+    }
   };
 
   const handleUpdateQty = async (productId: string, qty: number) => {
     if (!activeOpname) return;
+    const safeQty = Number.isFinite(qty) && qty >= 0 ? qty : 0;
     const newItems = activeOpname.items.map((item: any) => 
-      item.productId === productId ? { ...item, physicalQty: qty } : item
+      item.productId === productId ? { ...item, physicalQty: safeQty } : item
     );
     await db.stockOpnames.update(activeOpname.opnameId, { items: newItems, updatedAt: new Date().toISOString() });
   };
@@ -97,17 +102,20 @@ export default function StockOpname() {
   const handleConfirmFinalize = async () => {
     if (!activeOpname || !currentUser) return;
 
+    let authorizedOwnerId = currentUser.userId;
     if (currentUser.role !== 'OWNER') {
-      const ownerUser = await db.users.filter(u => u.role === 'OWNER' && u.pinHash === ownerPin.trim()).first();
-      if (!ownerUser) {
-        setPinError('PIN Owner salah! Otorisasi finalisasi opname ditolak.');
+      try {
+        const ownerUser = await useAuthStore.getState().verifyRolePin(['OWNER'], ownerPin.trim(), 'stock_opname');
+        authorizedOwnerId = ownerUser.userId;
+      } catch (err: any) {
+        setPinError(err?.message || 'PIN Owner salah! Otorisasi finalisasi opname ditolak.');
         return;
       }
     }
 
     setIsFinalizing(true);
     try {
-      await StockOpnameService.finalizeOpname(activeOpname.opnameId, currentUser.userId, deviceId);
+      await StockOpnameService.finalizeOpname(activeOpname.opnameId, currentUser.userId, deviceId, authorizedOwnerId);
       addToast('Stock Opname berhasil difinalisasi dan saldo stok diperbarui!', 'success');
       setIsFinalizeModalOpen(false);
       setIsCreating(false);

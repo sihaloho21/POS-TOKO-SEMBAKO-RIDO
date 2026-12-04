@@ -1,33 +1,51 @@
 import { initializeApp } from 'firebase/app';
-import { 
-  getAuth, 
-  initializeAuth, 
-  indexedDBLocalPersistence, 
-  browserLocalPersistence, 
-  browserPopupRedirectResolver 
+import {
+  getAuth,
+  initializeAuth,
+  indexedDBLocalPersistence,
+  browserLocalPersistence,
+  browserPopupRedirectResolver,
 } from 'firebase/auth';
-import { initializeFirestore } from 'firebase/firestore';
+import { initializeFirestore, doc, getDocFromServer } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 
-// Use initializeFirestore with forced long polling for maximum stability in restricted network environments
-// This prevents 'INTERNAL ASSERTION FAILED' errors related to websocket stream corruption.
-export const db = initializeFirestore(app, {
-  experimentalForceLongPolling: true,
-}, firebaseConfig.firestoreDatabaseId);
+export const db = initializeFirestore(
+  app,
+  {
+    experimentalForceLongPolling: true,
+  },
+  firebaseConfig.firestoreDatabaseId
+);
 
-// Use indexedDB persistence with fallback and popupRedirectResolver for iframe & popup compatibility
 let authInstance;
 try {
   authInstance = initializeAuth(app, {
     persistence: [indexedDBLocalPersistence, browserLocalPersistence],
-    popupRedirectResolver: browserPopupRedirectResolver
+    popupRedirectResolver: browserPopupRedirectResolver,
   });
 } catch {
   authInstance = getAuth(app);
 }
 export const auth = authInstance;
+
+export async function testConnection(): Promise<{ ok: boolean; latencyMs: number | null; error?: string }> {
+  const start = performance.now();
+  try {
+    await getDocFromServer(doc(db, 'settings', 'store'));
+    return { ok: true, latencyMs: Math.max(1, Math.round(performance.now() - start)) };
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    if (msg.includes('the client is offline')) {
+      return { ok: false, latencyMs: null, error: 'Klien offline atau konfigurasi Firebase belum terjangkau.' };
+    }
+    if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
+      return { ok: false, latencyMs: null, error: 'Akses ditolak: perlu login Google yang terverifikasi.' };
+    }
+    return { ok: false, latencyMs: null, error: msg };
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -52,7 +70,7 @@ interface FirestoreErrorInfo {
       providerId?: string | null;
       email?: string | null;
     }[];
-  }
+  };
 }
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
@@ -64,14 +82,15 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
       emailVerified: auth.currentUser?.emailVerified,
       isAnonymous: auth.currentUser?.isAnonymous,
       tenantId: auth.currentUser?.tenantId,
-      providerInfo: auth.currentUser?.providerData?.map(provider => ({
-        providerId: provider.providerId,
-        email: provider.email,
-      })) || []
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
     },
     operationType,
-    path
-  }
+    path,
+  };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }

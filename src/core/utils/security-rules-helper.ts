@@ -1,10 +1,12 @@
 /**
  * Firestore Security Rules Helper & Advisor
- * Provides programmatic security rule suggestions, RBAC mapping, and error diagnosis
- * specifically aligned with the Harapan Jaya POS RBAC hierarchy.
+ * Strictly aligned with actual RBAC helpers in firestore.rules:
+ * - isOwner()
+ * - isKasir()
+ * - isStaff()
  */
 
-export type AppRole = 'OWNER' | 'MANAGER' | 'KASIR' | 'WAREHOUSE';
+export type AppRole = 'OWNER' | 'KASIR' | 'STAFF';
 
 export type FirestoreOperation = 'read' | 'get' | 'list' | 'create' | 'update' | 'delete' | 'write';
 
@@ -31,64 +33,41 @@ export interface FirestoreErrorDiagnostic {
   rawErrorParsed?: any;
 }
 
-/**
- * Maps application roles to their corresponding security rule helper functions in firestore.rules.
- * Follows the existing RBAC hierarchy where:
- * - isOwner() checks owner UID, owner email, or users collection role == 'OWNER'
- * - isManager() allows OWNER or users collection role in ['MANAGER', 'OWNER']
- * - isKasir() allows OWNER, MANAGER, or users collection role in ['KASIR', 'MANAGER', 'OWNER']
- * - isWarehouse() allows OWNER, MANAGER, or users collection role in ['WAREHOUSE', 'MANAGER', 'OWNER']
- */
 export const RBAC_HELPER_MAP: Record<AppRole, string> = {
   OWNER: 'isOwner()',
-  MANAGER: 'isManager()',
   KASIR: 'isKasir()',
-  WAREHOUSE: 'isWarehouse()',
+  STAFF: 'isStaff()',
 };
 
-/**
- * Suggests the required Firestore Security Rule to allow ONLY users with an 'OWNER' role
- * to perform 'delete' operations on the 'products' collection.
- * 
- * Ensures strict consistency with the existing RBAC functions in firestore.rules:
- * - Read remains open to Kasir, Warehouse, and Owner (catalog lookup in POS and warehouse).
- * - Create & Update remain accessible to Kasir, Manager, Warehouse, and Owner (stock adjustments, price updates, incoming goods).
- * - Delete is restricted EXCLUSIVELY to isOwner() to prevent accidental loss of master catalog data,
- *   unauthorized item deletion, and integrity violations with historical transactions.
- */
 export function suggestProductDeleteSecurityRule(): SecurityRuleSuggestion {
   const targetCollection = 'products';
   const documentWildcard = '{productId}';
   const targetOperation: FirestoreOperation = 'delete';
   const allowedRole: AppRole = 'OWNER';
-  const suggestedRbacFunction = RBAC_HELPER_MAP[allowedRole]; // 'isOwner()'
+  const suggestedRbacFunction = RBAC_HELPER_MAP[allowedRole];
 
   const ruleStatement = `allow delete: if ${suggestedRbacFunction};`;
 
   const completeMatchBlock = [
     `match /${targetCollection}/${documentWildcard} {`,
-    `  allow read: if isKasir() || isWarehouse() || isOwner();`,
-    `  allow create, update: if isKasir() || isManager() || isWarehouse() || isOwner();`,
-    `  ${ruleStatement}`,
+    `  allow read: if isStaff();`,
+    `  allow create, update, delete: if isOwner();`,
     `}`,
   ].join('\n');
 
-  const rationale = 
-    `Restricting 'delete' on the 'products' collection strictly to 'isOwner()' ensures that only users with the ` +
-    `OWNER role (verified via users/{uid}.role == 'OWNER' or direct owner credentials in firestore.rules) ` +
-    `can permanently remove items from the catalog. Operational roles (Kasir, Warehouse) retain read/write access ` +
-    `for sales, barcode scanning, and receiving, but cannot erase master records.`;
+  const rationale =
+    `Pada firestore.rules aktif, master 'products' hanya mengizinkan read untuk isStaff() (Owner/Kasir terverifikasi), ` +
+    `sedangkan create, update, dan delete dibatasi eksklusif untuk isOwner() agar katalog, harga jual, dan stok master tidak dapat diubah sepihak.`;
 
-  const rbacConsistencyNotes = 
-    `1. Leverages the existing 'isOwner()' helper already defined in firestore.rules (checking request.auth.uid, email, and role == 'OWNER').\n` +
-    `2. Preserves existing read & create/update access for isKasir() and isWarehouse() without breaking POS or Goods Receipt flows.\n` +
-    `3. Eliminates privilege escalation where non-owner roles could delete inventory items with past sales history.\n` +
-    `4. Directly addresses permission failure when deleting products by non-owners or when rules lack proper owner-only delete guards.`;
+  const rbacConsistencyNotes =
+    `1. Menggunakan helper nyata isOwner() dan isStaff() yang didefinisikan di firestore.rules.\n` +
+    `2. Menjaga katalog dapat dibaca oleh Kasir saat transaksi POS.\n` +
+    `3. Memastikan operasi create/update/delete master produk hanya dilakukan oleh Owner terverifikasi.`;
 
   const securityImpact = [
-    'Catalog Tampering Prevention: Cashiers and warehouse staff cannot erase product listings.',
-    'Referential Integrity: Past transactions referencing productId will not have their master records deleted by unauthorized staff.',
-    'Audit Trail Protection: Any product removal requires explicit Owner authority.'
+    'Mencegah manipulasi katalog & harga oleh non-Owner.',
+    'Menjaga integritas referensial histori transaksi.',
+    'Semua perubahan master produk terikat pada identitas Owner terverifikasi.',
   ];
 
   return {
@@ -105,10 +84,6 @@ export function suggestProductDeleteSecurityRule(): SecurityRuleSuggestion {
   };
 }
 
-/**
- * General helper to generate or suggest security rule configurations for any entity and role,
- * maintaining consistency with the established RBAC helper functions.
- */
 export function suggestFirestoreSecurityRule(
   collection: string,
   operation: FirestoreOperation,
@@ -130,25 +105,20 @@ export function suggestFirestoreSecurityRule(
     suggestedRbacFunction: rbacFunction,
     ruleStatement,
     completeMatchBlock: `match /${collection}/${wildcard} {\n  ${ruleStatement}\n}`,
-    rationale: `Grants ${operation} access on '${collection}' solely to role '${role}' via helper '${rbacFunction}'.`,
-    rbacConsistencyNotes: `Utilizes standard ${rbacFunction} helper to evaluate role claims consistently with firestore.rules.`,
-    securityImpact: [`Restricts ${operation} on ${collection} to ${role}.`],
+    rationale: `Membatasi akses ${operation} pada '${collection}' untuk peran '${role}' via helper '${rbacFunction}'.`,
+    rbacConsistencyNotes: `Menggunakan helper standar ${rbacFunction} yang terdefinisi di firestore.rules.`,
+    securityImpact: [`Membatasi ${operation} pada ${collection} ke ${role}.`],
   };
 }
 
-/**
- * Analyzes a Firestore error message (such as the one reported from System Health sync queue)
- * and produces a diagnostic breakdown along with the suggested Firestore security rule fix.
- */
 export function diagnoseFirestorePermissionError(errorInput: unknown): FirestoreErrorDiagnostic {
   let errorObj: any = null;
-  const rawString = typeof errorInput === 'string' ? errorInput : JSON.stringify(errorInput);
+  const rawString = typeof errorInput === 'string' ? errorInput : JSON.stringify(errorInput || '');
 
   try {
     if (typeof errorInput === 'object' && errorInput !== null) {
       errorObj = errorInput;
     } else if (typeof errorInput === 'string') {
-      // Find JSON substring if embedded in "Status : FAILED : { ... }"
       const jsonStart = rawString.indexOf('{');
       const jsonEnd = rawString.lastIndexOf('}');
       if (jsonStart !== -1 && jsonEnd !== -1 && jsonEnd > jsonStart) {
@@ -156,44 +126,59 @@ export function diagnoseFirestorePermissionError(errorInput: unknown): Firestore
       }
     }
   } catch {
-    // If not JSON, analyze as plain string
+    // plain string
   }
 
-  const isMissingPermission = 
+  const isMissingPermission =
     rawString.includes('Missing or insufficient permissions') ||
     rawString.includes('permission-denied') ||
-    errorObj?.error?.includes('Missing or insufficient permissions');
+    Boolean(errorObj?.error?.includes('Missing or insufficient permissions'));
 
-  const operationType = errorObj?.operationType || (rawString.includes('delete') ? 'delete' : undefined);
-  const collectionPath = errorObj?.path || (rawString.includes('products') ? 'products' : undefined);
+  const operationType =
+    errorObj?.operationType ||
+    (rawString.toLowerCase().includes('delete')
+      ? 'delete'
+      : rawString.toLowerCase().includes('write') || rawString.toLowerCase().includes('update')
+      ? 'write'
+      : rawString.toLowerCase().includes('create')
+      ? 'create'
+      : 'read');
+
+  const rawPath: string | undefined = errorObj?.path;
+  const collectionPath = rawPath
+    ? rawPath.replace(/^\/+/, '').split('/')[0]
+    : rawString.includes('products')
+    ? 'products'
+    : undefined;
   const userId = errorObj?.authInfo?.userId;
 
   if (isMissingPermission && collectionPath === 'products' && operationType === 'delete') {
-    const suggestedFix = suggestProductDeleteSecurityRule();
     return {
       isPermissionError: true,
       operationType: 'delete',
       collectionPath: 'products',
       userId,
-      diagnosticSummary: 
-        `Terjadi kegagalan hak akses (Missing or insufficient permissions) saat mencoba melakukan operasi DELETE pada koleksi 'products'. ` +
-        `Operasi ini membutuhkan rule 'allow delete: if isOwner();' yang memverifikasi role OWNER pengguna.`,
-      suggestedFix,
+      diagnosticSummary:
+        `Penolakan izin (permission-denied) saat operasi DELETE pada koleksi 'products'. ` +
+        `Pastikan akun Google yang login terdaftar sebagai OWNER terverifikasi (email_verified == true) di firestore.rules.`,
+      suggestedFix: suggestProductDeleteSecurityRule(),
       rawErrorParsed: errorObj,
     };
   }
+
+  const suggestedFix = collectionPath
+    ? suggestFirestoreSecurityRule(collectionPath, operationType as FirestoreOperation, 'OWNER')
+    : undefined;
 
   return {
     isPermissionError: isMissingPermission,
     operationType,
     collectionPath,
     userId,
-    diagnosticSummary: isMissingPermission 
-      ? `Terdeteksi penolakan izin Firestore pada path '${collectionPath || 'unknown'}' untuk operasi '${operationType || 'unknown'}'. Periksa konfigurasi firestore.rules.`
+    diagnosticSummary: isMissingPermission
+      ? `Terdeteksi penolakan izin Firestore pada koleksi '${collectionPath || 'unknown'}' untuk operasi '${operationType}'. Pastikan login Google terverifikasi dan role pengguna sesuai dengan firestore.rules.`
       : `Error tidak berhubungan langsung dengan Firestore Security Rule permissions.`,
-    suggestedFix: (collectionPath && operationType) 
-      ? suggestFirestoreSecurityRule(collectionPath, operationType as FirestoreOperation, 'OWNER') 
-      : undefined,
+    suggestedFix,
     rawErrorParsed: errorObj,
   };
 }

@@ -18,18 +18,29 @@ export class PricingEngine {
     const normUnit = (unit || product.baseUnit || 'PCS').trim().toUpperCase();
     const normBase = (product.baseUnit || 'PCS').trim().toUpperCase();
     if (normUnit !== normBase) {
-      const conversion = product.conversionRules?.find(
-        r => (r.toUnit || '').trim().toUpperCase() === normUnit
+      const rules = product.conversionRules || [];
+      const conversion = rules.find(
+        r => (r.toUnit || '').trim().toUpperCase() === normUnit && Number(r.factor) > 0
       );
-      if (conversion && conversion.factor > 0) {
-        if (conversion.price !== undefined && conversion.price > 0) {
+      if (conversion) {
+        if (conversion.price !== undefined && Number(conversion.price) > 0) {
           basePrice = Number(conversion.price);
         } else {
           basePrice = basePrice * Number(conversion.factor);
         }
+      } else {
+        const inverse = rules.find(
+          r =>
+            (r.fromUnit || '').trim().toUpperCase() === normUnit &&
+            (r.toUnit || '').trim().toUpperCase() === normBase &&
+            Number(r.factor) > 0
+        );
+        if (inverse) {
+          basePrice = basePrice * Number(inverse.factor);
+        }
       }
     }
-    return basePrice;
+    return Number.isFinite(basePrice) && basePrice > 0 ? basePrice : 0;
   }
 
   /**
@@ -46,14 +57,16 @@ export class PricingEngine {
 
     if (customer?.isReseller) {
       if (transactionType === 'SALE' && product.resellerCashRule) {
+        const discountPct = Math.min(100, Math.max(0, Number(product.resellerCashRule.discountPercent || 0)));
         return {
-          price: basePrice * (1 - product.resellerCashRule.discountPercent / 100),
+          price: Math.max(0, Math.round(basePrice * (1 - discountPct / 100))),
           priceSource: 'RESELLER'
         };
       }
       if (transactionType === 'GAJIAN' && product.resellerGajianRule) {
+        const markupPct = Math.max(0, Number(product.resellerGajianRule.markupPercent || 0));
         return {
-          price: basePrice * (1 + product.resellerGajianRule.markupPercent / 100),
+          price: Math.max(0, Math.round(basePrice * (1 + markupPct / 100))),
           priceSource: 'RESELLER'
         };
       }
@@ -67,7 +80,7 @@ export class PricingEngine {
     }
 
     return {
-      price: basePrice,
+      price: Math.round(basePrice),
       priceSource: 'NORMAL'
     };
   }
@@ -75,7 +88,7 @@ export class PricingEngine {
   /**
    * Quantity-aware pricing engine:
    * - Exact match if admin defined a tier for the exact quantity (e.g. 3 BATANG = Rp 5.000, 4 BATANG = Rp 6.500)
-   * - Otherwise uses minimum-cost DP decomposition across configured tiers + base unit price
+   * - Otherwise uses minimum-cost DP decomposition across configured tiers + base unit price (supporting arbitrary quantities)
    * - Keeps integer Rupiah subtotal as the authoritative figure (prevents 5000/3 = 1666.67 rounding drift)
    */
   static calculateCartItemPricing(params: {
@@ -87,17 +100,20 @@ export class PricingEngine {
   }): CartItemPricingResult {
     const { product, customer, transactionType, unit, quantity } = params;
     const normUnit = (unit || product.baseUnit || 'PCS').trim().toUpperCase() || 'PCS';
-    const qty = Math.max(0, Number(quantity || 0));
+    const rawQty = Number(quantity || 0);
+    const qty = Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 0;
     const unitBasePrice = this.getUnitBasePrice(product, normUnit);
 
     let multiplier = 1;
     let priceSource: 'NORMAL' | 'RESELLER' | 'CUSTOMER_SPECIFIC' = 'NORMAL';
     if (customer?.isReseller) {
       if (transactionType === 'SALE' && product.resellerCashRule) {
-        multiplier = 1 - product.resellerCashRule.discountPercent / 100;
+        const discountPct = Math.min(100, Math.max(0, Number(product.resellerCashRule.discountPercent || 0)));
+        multiplier = 1 - discountPct / 100;
         priceSource = 'RESELLER';
       } else if (transactionType === 'GAJIAN' && product.resellerGajianRule) {
-        multiplier = 1 + product.resellerGajianRule.markupPercent / 100;
+        const markupPct = Math.max(0, Number(product.resellerGajianRule.markupPercent || 0));
+        multiplier = 1 + markupPct / 100;
         priceSource = 'RESELLER';
       }
     }
@@ -125,68 +141,100 @@ export class PricingEngine {
       if (exactMatch) {
         rawTierSubtotal = exactMatch.price;
         appliedTierLabel = `Paket ${intQty} ${normUnit}`;
-      } else if (intQty <= 5000) {
-        // 2. Minimum-cost dynamic programming combination over tiers + 1-unit normal price
-        const dp = new Array<number>(intQty + 1).fill(0);
-        const choiceQty = new Array<number>(intQty + 1).fill(1);
+      } else {
+        // 2. Minimum-cost decomposition over tiers + 1-unit normal price
+        // For huge quantities (> 2000), peel bulk multiples of the best unit-rate tier so DP remains fast and exact
+        let bulkPacks = 0;
+        let bulkTier: QtyPriceTier | null = null;
+        let remQty = intQty;
 
-        for (let q = 1; q <= intQty; q++) {
-          let bestCost = dp[q - 1] + unitBasePrice;
-          let bestStep = 1;
+        if (intQty > 2000) {
+          const discountedTiers = unitTiers
+            .filter(t => t.price / t.qty < unitBasePrice)
+            .sort((a, b) => {
+              const rateDiff = a.price / a.qty - b.price / b.qty;
+              return Math.abs(rateDiff) > 1e-6 ? rateDiff : b.qty - a.qty;
+            });
 
-          for (const tier of unitTiers) {
-            if (tier.qty <= q) {
-              const candidateCost = dp[q - tier.qty] + tier.price;
-              if (candidateCost < bestCost) {
-                bestCost = candidateCost;
-                bestStep = tier.qty;
-              }
+          if (discountedTiers.length > 0) {
+            bulkTier = discountedTiers[0];
+            const dpCap = Math.min(1500, intQty);
+            if (bulkTier.qty <= 2000) {
+              bulkPacks = Math.max(0, Math.floor((intQty - dpCap) / bulkTier.qty));
+            } else {
+              bulkPacks = Math.floor(intQty / bulkTier.qty);
             }
+            remQty = intQty - bulkPacks * bulkTier.qty;
+          } else {
+            remQty = 0;
           }
-
-          dp[q] = bestCost;
-          choiceQty[q] = bestStep;
         }
 
-        if (dp[intQty] < rawNormalSubtotal) {
-          rawTierSubtotal = dp[intQty];
+        if (remQty <= 4000) {
+          const dp = new Array<number>(remQty + 1).fill(0);
+          const choiceQty = new Array<number>(remQty + 1).fill(1);
 
-          // Reconstruct applied breakdown summary
-          const counts = new Map<number, number>();
-          let rem = intQty;
-          while (rem > 0) {
-            const step = choiceQty[rem] || 1;
-            counts.set(step, (counts.get(step) || 0) + 1);
-            rem -= step;
-          }
+          for (let q = 1; q <= remQty; q++) {
+            let bestCost = dp[q - 1] + unitBasePrice;
+            let bestStep = 1;
 
-          const tierParts: string[] = [];
-          const sortedSteps = Array.from(counts.keys()).sort((a, b) => b - a);
-          for (const step of sortedSteps) {
-            const count = counts.get(step) || 0;
-            if (step === 1) {
-              tierParts.push(`${count} ${normUnit}`);
-            } else {
-              tierParts.push(count > 1 ? `${count}× Paket ${step} ${normUnit}` : `Paket ${step} ${normUnit}`);
+            for (const tier of unitTiers) {
+              if (tier.qty <= q) {
+                const candidateCost = dp[q - tier.qty] + tier.price;
+                if (candidateCost < bestCost) {
+                  bestCost = candidateCost;
+                  bestStep = tier.qty;
+                }
+              }
             }
+
+            dp[q] = bestCost;
+            choiceQty[q] = bestStep;
           }
-          appliedTierLabel = tierParts.join(' + ');
+
+          const combinedCost = (bulkTier ? bulkPacks * bulkTier.price : 0) + dp[remQty];
+          if (combinedCost < rawNormalSubtotal) {
+            rawTierSubtotal = combinedCost;
+
+            const counts = new Map<number, number>();
+            if (bulkTier && bulkPacks > 0) {
+              counts.set(bulkTier.qty, bulkPacks);
+            }
+            let cur = remQty;
+            while (cur > 0) {
+              const step = choiceQty[cur] || 1;
+              counts.set(step, (counts.get(step) || 0) + 1);
+              cur -= step;
+            }
+
+            const tierParts: string[] = [];
+            const sortedSteps = Array.from(counts.keys()).sort((a, b) => b - a);
+            for (const step of sortedSteps) {
+              const count = counts.get(step) || 0;
+              if (step === 1) {
+                tierParts.push(`${count} ${normUnit}`);
+              } else {
+                tierParts.push(count > 1 ? `${count}× Paket ${step} ${normUnit}` : `Paket ${step} ${normUnit}`);
+              }
+            }
+            appliedTierLabel = tierParts.join(' + ');
+          }
         }
       }
     }
 
-    let finalNormalSubtotal = Math.round(rawNormalSubtotal * multiplier);
-    let finalSubtotal = Math.round(rawTierSubtotal * multiplier);
+    let finalNormalSubtotal = Math.max(0, Math.round(rawNormalSubtotal * multiplier));
+    let finalSubtotal = Math.max(0, Math.round(rawTierSubtotal * multiplier));
 
     if (transactionType === 'GAJIAN' && !customer?.isReseller) {
-      finalNormalSubtotal = Math.ceil(rawNormalSubtotal);
-      finalSubtotal = Math.ceil(rawTierSubtotal);
+      finalNormalSubtotal = Math.max(0, Math.ceil(rawNormalSubtotal));
+      finalSubtotal = Math.max(0, Math.ceil(rawTierSubtotal));
     }
 
     const savings = Math.max(0, finalNormalSubtotal - finalSubtotal);
     const effectiveUnitPrice = qty > 0
       ? Math.round(finalSubtotal / qty)
-      : Math.round(unitBasePrice * multiplier);
+      : Math.max(0, Math.round(unitBasePrice * multiplier));
 
     return {
       unitPrice: effectiveUnitPrice,

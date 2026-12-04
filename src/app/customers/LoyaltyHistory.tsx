@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 
 import { useToastStore } from '@/core/toast-store';
+import { useAuthStore } from '@/core/auth-store';
 
 interface LoyaltyHistoryProps {
   customerId: string;
@@ -36,6 +37,7 @@ const TIER_GRADIENT_MAP: Record<string, string> = {
 
 export function LoyaltyHistory({ customerId }: LoyaltyHistoryProps) {
   const { addToast } = useToastStore();
+  const { currentUser } = useAuthStore();
   const customer = useLiveQuery(() => db.customers.get(customerId), [customerId]);
   const history = useLiveQuery(() => LoyaltyEngine.getHistory(customerId), [customerId]);
 
@@ -71,7 +73,8 @@ export function LoyaltyHistory({ customerId }: LoyaltyHistoryProps) {
         customerId,
         type: adjustType,
         points: adjustPoints,
-        reason: adjustReason.trim()
+        reason: adjustReason.trim(),
+        actorUserId: currentUser?.userId
       });
 
       addToast(

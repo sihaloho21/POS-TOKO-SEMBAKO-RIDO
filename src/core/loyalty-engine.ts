@@ -2,6 +2,9 @@ import { db } from './database';
 import type { LoyaltyEvent, Transaction, Customer, MemberTierConfig } from './types';
 import { v4 as uuidv4 } from 'uuid';
 import { LoyaltySettingsService, DEFAULT_LOYALTY_SETTINGS } from './services/loyalty-settings-service';
+import { cloudSetDoc, cloudUpdateDoc } from './firestore-realtime';
+import { assertSessionRole } from './utils/security-guard';
+import { AuditEngine } from './audit-engine';
 
 export interface CustomerLoyaltyStats {
   currentPoints: number;
@@ -58,46 +61,30 @@ export class LoyaltyEngine {
    * Record earn event when transaction is completed in POS.
    */
   static async recordEarnEvent(customerId: string, points: number, transactionId: string): Promise<void> {
-    if (points <= 0) return;
+    const cleanPoints = Math.floor(Number(points));
+    if (!Number.isFinite(cleanPoints) || cleanPoints <= 0) return;
 
+    const timestamp = new Date().toISOString();
     const event: LoyaltyEvent = {
       loyaltyEventId: uuidv4(),
       customerId,
       type: 'EARN',
-      points,
+      points: cleanPoints,
       referenceId: transactionId,
       referenceType: 'TRANSACTION',
-      timestamp: new Date().toISOString()
+      timestamp
     };
 
-    await db.loyaltyEvents.add(event);
-
-    // Update customer total points
     const customer = await db.customers.get(customerId);
-    if (customer) {
-      const newTotal = (customer.loyaltyPoints || 0) + points;
-      await db.customers.update(customerId, { loyaltyPoints: newTotal });
-      
-      // Sync queue
-      await db.syncQueue.add({
-        entityType: 'customers',
-        entityId: customerId,
-        action: 'UPDATE',
-        payload: { ...customer, loyaltyPoints: newTotal },
-        status: 'PENDING',
-        retryCount: 0,
-        createdAt: new Date().toISOString()
-      });
-    }
-
-    await db.syncQueue.add({
-      entityType: 'loyaltyEvents',
-      entityId: event.loyaltyEventId,
-      action: 'CREATE',
-      payload: event,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: event.timestamp
+    await db.transaction('rw', [db.loyaltyEvents, db.customers, db.syncQueue], async () => {
+      await cloudSetDoc('loyaltyEvents', event.loyaltyEventId, event);
+      if (customer) {
+        const newTotal = (customer.loyaltyPoints || 0) + cleanPoints;
+        await cloudUpdateDoc('customers', customerId, {
+          loyaltyPoints: newTotal,
+          updatedAt: timestamp
+        });
+      }
     });
   }
 
@@ -105,45 +92,30 @@ export class LoyaltyEngine {
    * Record reversal event when a transaction is refunded/returned.
    */
   static async recordReversalEvent(customerId: string, points: number, transactionId: string): Promise<void> {
-    if (points <= 0) return;
+    const cleanPoints = Math.floor(Number(points));
+    if (!Number.isFinite(cleanPoints) || cleanPoints <= 0) return;
 
     const timestamp = new Date().toISOString();
     const event: LoyaltyEvent = {
       loyaltyEventId: uuidv4(),
       customerId,
       type: 'REVERSAL',
-      points: -points,
+      points: -cleanPoints,
       referenceId: transactionId,
       referenceType: 'TRANSACTION',
       timestamp
     };
 
-    await db.loyaltyEvents.add(event);
-
     const customer = await db.customers.get(customerId);
-    if (customer) {
-      const newTotal = Math.max(0, (customer.loyaltyPoints || 0) - points);
-      await db.customers.update(customerId, { loyaltyPoints: newTotal });
-
-      await db.syncQueue.add({
-        entityType: 'customers',
-        entityId: customerId,
-        action: 'UPDATE',
-        payload: { ...customer, loyaltyPoints: newTotal },
-        status: 'PENDING',
-        retryCount: 0,
-        createdAt: timestamp
-      });
-    }
-
-    await db.syncQueue.add({
-      entityType: 'loyaltyEvents',
-      entityId: event.loyaltyEventId,
-      action: 'CREATE',
-      payload: event,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: timestamp
+    await db.transaction('rw', [db.loyaltyEvents, db.customers, db.syncQueue], async () => {
+      await cloudSetDoc('loyaltyEvents', event.loyaltyEventId, event);
+      if (customer) {
+        const newTotal = Math.max(0, (customer.loyaltyPoints || 0) - cleanPoints);
+        await cloudUpdateDoc('customers', customerId, {
+          loyaltyPoints: newTotal,
+          updatedAt: timestamp
+        });
+      }
     });
   }
 
@@ -156,12 +128,39 @@ export class LoyaltyEngine {
     points: number;
     reason: string;
     referenceId?: string;
+    actorUserId?: string;
+    deviceId?: string;
   }): Promise<void> {
-    const { customerId, type, points, reason, referenceId } = params;
-    if (points <= 0) return;
+    const { customerId, type, points, reason, referenceId, actorUserId, deviceId } = params;
+    const cleanPoints = Math.floor(Number(points));
+    if (!Number.isFinite(cleanPoints) || cleanPoints <= 0) {
+      throw new Error('Jumlah poin penyesuaian harus lebih besar dari 0.');
+    }
+    if (!reason || !reason.trim()) {
+      throw new Error('Alasan / keterangan penyesuaian poin wajib diisi.');
+    }
+
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER', 'KASIR'],
+      actorUserId,
+      'Akses ditolak: Anda harus login sebagai staf aktif untuk menyesuaikan poin loyalitas.'
+    );
+
+    const customer = await db.customers.get(customerId);
+    if (!customer) {
+      throw new Error('Pelanggan tidak ditemukan.');
+    }
+
+    const currentPoints = customer.loyaltyPoints || 0;
+    if (type === 'REDEEM' && currentPoints < cleanPoints) {
+      throw new Error(
+        `Saldo poin tidak mencukupi (tersedia ${currentPoints.toLocaleString()} Pts, diminta ${cleanPoints.toLocaleString()} Pts).`
+      );
+    }
 
     const timestamp = new Date().toISOString();
-    const eventPoints = type === 'EARN' ? points : -points;
+    const eventPoints = type === 'EARN' ? cleanPoints : -cleanPoints;
+    const newTotal = Math.max(0, currentPoints + eventPoints);
 
     const event: LoyaltyEvent = {
       loyaltyEventId: uuidv4(),
@@ -171,35 +170,26 @@ export class LoyaltyEngine {
       referenceId: referenceId || `ADJ-${Date.now().toString().slice(-6)}`,
       referenceType: type === 'REDEEM' ? 'REDEEM' : 'ADJUSTMENT',
       timestamp,
-      notes: reason
+      notes: reason.trim()
     };
 
-    await db.loyaltyEvents.add(event);
-
-    const customer = await db.customers.get(customerId);
-    if (customer) {
-      const newTotal = Math.max(0, (customer.loyaltyPoints || 0) + eventPoints);
-      await db.customers.update(customerId, { loyaltyPoints: newTotal });
-
-      await db.syncQueue.add({
-        entityType: 'customers',
-        entityId: customerId,
-        action: 'UPDATE',
-        payload: { ...customer, loyaltyPoints: newTotal },
-        status: 'PENDING',
-        retryCount: 0,
-        createdAt: timestamp
+    await db.transaction('rw', [db.loyaltyEvents, db.customers, db.syncQueue], async () => {
+      await cloudSetDoc('loyaltyEvents', event.loyaltyEventId, event);
+      await cloudUpdateDoc('customers', customerId, {
+        loyaltyPoints: newTotal,
+        updatedAt: timestamp
       });
-    }
+    });
 
-    await db.syncQueue.add({
-      entityType: 'loyaltyEvents',
-      entityId: event.loyaltyEventId,
-      action: 'CREATE',
-      payload: event,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: timestamp
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: deviceId || 'system',
+      action: type === 'REDEEM' ? 'LOYALTY_POINTS_REDEEMED' : 'LOYALTY_POINTS_ADJUSTED',
+      module: 'CUSTOMERS',
+      referenceId: event.loyaltyEventId,
+      before: { customerId, loyaltyPoints: currentPoints },
+      after: { customerId, loyaltyPoints: newTotal, delta: eventPoints, reason: reason.trim() }
     });
   }
 
@@ -234,15 +224,20 @@ export class LoyaltyEngine {
     for (const ev of events) {
       if (ev.type === 'EARN') {
         totalEarned += ev.points;
+      } else if (ev.type === 'REVERSAL') {
+        totalEarned = Math.max(0, totalEarned + ev.points);
       } else if (ev.type === 'REDEEM') {
         totalRedeemed += Math.abs(ev.points);
       }
     }
 
-    // Total spend in completed sales
-    const totalSpend = transactions
-      .filter(tx => tx.status === 'COMPLETED' && tx.type !== 'RETURN')
-      .reduce((sum, tx) => sum + (tx.total || 0), 0);
+    // Total net spend in completed sales (subtract returns)
+    const totalSpend = Math.max(
+      0,
+      transactions
+        .filter(tx => tx.status === 'COMPLETED')
+        .reduce((sum, tx) => sum + (tx.type === 'RETURN' ? -(tx.total || 0) : (tx.total || 0)), 0)
+    );
 
     // Score for tier qualification
     const qualificationScore = settings.qualificationBasis === 'LIFETIME_SPEND'

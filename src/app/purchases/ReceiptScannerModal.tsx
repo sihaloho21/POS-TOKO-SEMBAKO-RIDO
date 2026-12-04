@@ -277,13 +277,9 @@ export function ReceiptScannerModal({
         const matchedSup = suppliers.find(s => 
           calculateSimilarity(s.name, data.storeName) >= 0.5
         );
-        if (matchedSup) {
-          setSelectedSupplierId(matchedSup.supplierId);
-        } else if (suppliers.length > 0) {
-          setSelectedSupplierId(suppliers[0].supplierId);
-        }
-      } else if (suppliers.length > 0) {
-        setSelectedSupplierId(suppliers[0].supplierId);
+        setSelectedSupplierId(matchedSup ? matchedSup.supplierId : '');
+      } else {
+        setSelectedSupplierId('');
       }
 
       // Map scanned items to our internal state with auto-matching
@@ -360,11 +356,11 @@ export function ReceiptScannerModal({
     const newItem: ScannedReceiptItem = {
       id: `manual-${Date.now()}`,
       rawName: 'Item Tambahan Manual',
-      matchedProductId: products[0]?.productId || '',
-      matchedProductName: products[0]?.name || '',
-      matchConfidence: 'HIGH',
+      matchedProductId: '',
+      matchedProductName: '',
+      matchConfidence: 'NONE',
       quantity: 1,
-      unit: products[0]?.baseUnit || 'PCS',
+      unit: 'PCS',
       purchasePrice: 0,
       discount: 0,
       lineTotal: 0

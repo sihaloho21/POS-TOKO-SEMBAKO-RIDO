@@ -195,6 +195,9 @@ export interface Receivable {
   createdAt: string;
   notes?: string;
   updatedAt?: string;
+  isStaffDebt?: boolean;
+  sourceType?: 'POS_SALE' | 'GAJIAN' | 'SHIFT_DISCREPANCY' | 'DIRECT_CASH_ADVANCE';
+  shiftId?: string;
 }
 
 export interface ReceivablePayment {
@@ -208,6 +211,8 @@ export interface ReceivablePayment {
   paymentDate?: string;
   notes?: string;
   deviceId?: string;
+  shiftId?: string;
+  financeEventId?: string;
 }
 
 export interface Purchase {
@@ -237,10 +242,12 @@ export interface FinanceEvent {
   storageId: MoneyStorageId;
   direction: 'IN' | 'OUT';
   referenceId: string;
-  referenceType: 'TRANSACTION' | 'PURCHASE' | 'RECEIVABLE_PAYMENT' | 'ADJUSTMENT' | 'EXPENSE' | 'CAPITAL' | 'PRIVE' | 'INTERNAL_TRANSFER' | 'SERVICE_REVENUE' | 'MDR_COST' | 'VOID' | 'RETURN';
+  referenceType: 'TRANSACTION' | 'PURCHASE' | 'RECEIVABLE_PAYMENT' | 'ADJUSTMENT' | 'EXPENSE' | 'CAPITAL' | 'PRIVE' | 'INTERNAL_TRANSFER' | 'SERVICE_REVENUE' | 'MDR_COST' | 'VOID' | 'RETURN' | 'POTONG_GAJI';
   description?: string;
   userId: string;
   deviceId: string;
+  shiftId?: string;
+  isNonCash?: boolean;
   timestamp: string;
 }
 
@@ -313,11 +320,13 @@ export interface AuditLog {
   before?: any;
   after?: any;
   reason?: string;
+  prevHash?: string;
+  hash?: string;
 }
 
 export interface BusinessConflict {
   conflictId: string;
-  type: 'STOCK_CONFLICT' | 'STOCK_PENDING_REVIEW' | 'PRICE_CONFLICT' | 'STORE_STATUS_CONFLICT' | 'CONFIG_CONFLICT' | 'SHIFT_DISCREPANCY';
+  type: 'STOCK_CONFLICT' | 'STOCK_PENDING_REVIEW' | 'PRICE_CONFLICT' | 'STORE_STATUS_CONFLICT' | 'CONFIG_CONFLICT' | 'SHIFT_DISCREPANCY' | 'SYNC_CONFLICT';
   entityType: string;
   entityId: string;
   deviceId: string;
@@ -347,7 +356,7 @@ export interface StockOpnameItem {
 
 export interface StockOpname {
   opnameId: string;
-  status: 'DRAFT' | 'COMPLETED';
+  status: 'DRAFT' | 'FINALIZING' | 'COMPLETED';
   createdBy: string;
   deviceId: string;
   items: StockOpnameItem[];
@@ -418,6 +427,7 @@ export interface SyncQueueItem {
   retryCount: number;
   lastError?: string;
   nextRetryAt?: string;
+  baseUpdatedAt?: string;
   createdAt: string;
 }
 
@@ -697,5 +707,33 @@ export interface ConsignmentSettlement {
   notes?: string;
   userId?: string;
   timestamp: string;
+  idempotencyKey?: string;
 }
 
+export interface SupplierReturnItem {
+  productId: string;
+  nameSnapshot?: string;
+  quantity: number;
+  baseQty: number;
+  unit: string;
+  price: number;
+  subtotal: number;
+}
+
+export interface SupplierReturn {
+  returnId: string;
+  supplierId: string;
+  purchaseId: string;
+  invoiceNumber?: string;
+  items: SupplierReturnItem[];
+  totalRefundAmount: number;
+  cashRefundAmount: number;
+  payableReducedAmount: number;
+  moneyStorageId: MoneyStorageId;
+  reason: string;
+  financeEventId?: string;
+  userId: string;
+  deviceId: string;
+  timestamp: string;
+  createdAt: string;
+}

@@ -1,15 +1,15 @@
 import React, { useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
 import { 
   X, 
-  Share2, 
   Copy, 
   CheckCircle, 
   MessageCircle,
-  ExternalLink,
-  Smartphone
+  ExternalLink
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import { format } from 'date-fns';
+import { db } from '@/core/database';
 import type { ShiftClosingMetrics } from '@/core/services/shift-service';
 import { useToastStore } from '@/core/toast-store';
 
@@ -23,9 +23,15 @@ export default function ShiftClosingShareModal({ isOpen, metrics, onClose }: Shi
   const { addToast } = useToastStore();
   const [isCopied, setIsCopied] = useState(false);
 
+  const cashierUser = useLiveQuery(
+    () => (metrics?.shift?.userId ? db.users.get(metrics.shift.userId) : undefined),
+    [metrics?.shift?.userId]
+  );
+
   if (!isOpen) return null;
 
   const { shift, transactionCount, omzet, cashIn, cashOut, paymentBreakdown, expectedCash, storageBreakdown } = metrics;
+  const cashierDisplayName = cashierUser?.name || shift.userId;
 
   const generateSummaryText = () => {
     const startTime = format(new Date(shift.startTime), 'dd MMM yyyy, HH:mm');
@@ -34,7 +40,7 @@ export default function ShiftClosingShareModal({ isOpen, metrics, onClose }: Shi
     let text = `*RINGKASAN CLOSING KASIR*\n`;
     text += `-------------------------\n`;
     text += `*Shift ID:* ${shift.shiftId.slice(-8).toUpperCase()}\n`;
-    text += `*Kasir:* ${shift.userId}\n`;
+    text += `*Kasir:* ${cashierDisplayName}\n`;
     text += `*Waktu:* ${startTime} - ${endTime}\n`;
     text += `*Terminal:* ${shift.deviceId}\n\n`;
 
@@ -75,25 +81,18 @@ export default function ShiftClosingShareModal({ isOpen, metrics, onClose }: Shi
     return text;
   };
 
+  const summaryText = generateSummaryText();
+  const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(summaryText)}`;
+
   const handleCopyToClipboard = async () => {
-    const text = generateSummaryText();
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(summaryText);
       setIsCopied(true);
       addToast('Ringkasan berhasil disalin ke clipboard!', 'success');
       setTimeout(() => setIsCopied(false), 2000);
-    } catch (err) {
+    } catch {
       addToast('Gagal menyalin teks.', 'error');
     }
-  };
-
-  const handleShareToWhatsApp = () => {
-    const text = generateSummaryText();
-    handleCopyToClipboard(); // Automatically copy as requested
-    
-    const encodedText = encodeURIComponent(text);
-    const whatsappUrl = `https://wa.me/?text=${encodedText}`;
-    window.open(whatsappUrl, '_blank');
   };
 
   return (
@@ -124,8 +123,13 @@ export default function ShiftClosingShareModal({ isOpen, metrics, onClose }: Shi
           </div>
 
           <div className="grid grid-cols-1 gap-4">
-            <button
-              onClick={handleShareToWhatsApp}
+            <a
+              href={whatsappUrl}
+              target="_blank"
+              rel="noreferrer"
+              onClick={() => {
+                void handleCopyToClipboard();
+              }}
               className="group relative flex items-center justify-center gap-4 py-6 bg-[#25D366] hover:bg-[#128C7E] text-white rounded-3xl shadow-xl shadow-emerald-200 transition-all active:scale-95"
             >
               <div className="w-12 h-12 bg-white/20 rounded-2xl flex items-center justify-center transition-transform group-hover:scale-110">
@@ -136,7 +140,7 @@ export default function ShiftClosingShareModal({ isOpen, metrics, onClose }: Shi
                 <span className="block text-lg font-black tracking-tight">WhatsApp Owner</span>
               </div>
               <ExternalLink size={18} className="absolute right-6 opacity-40" />
-            </button>
+            </a>
 
             <button
               onClick={handleCopyToClipboard}

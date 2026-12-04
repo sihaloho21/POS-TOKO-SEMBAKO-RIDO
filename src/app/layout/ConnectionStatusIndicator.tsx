@@ -26,7 +26,7 @@ export function ConnectionStatusIndicator() {
   const handleConnectGoogle = async () => {
     setIsLoggingInGoogle(true);
     try {
-      await CloudAuthService.loginWithGoogle(currentUser?.role || 'OWNER', currentUser?.name);
+      await CloudAuthService.loginWithGoogle();
     } catch (err: any) {
       console.warn('Google connection notice:', err?.message || err);
     } finally {

@@ -7,6 +7,7 @@ import type {
   TransactionBundleComponentSnapshot 
 } from '../types';
 import { StockService, type StockShortage } from './stock-service';
+import { ProductService } from './product-service';
 import { AuditEngine } from '../audit-engine';
 import { cloudSetDoc, cloudUpdateDoc, cloudDeleteDoc } from '../firestore-realtime';
 
@@ -105,17 +106,23 @@ export class BundleService {
         );
         flattened.push(...nestedFlattened);
       } else {
-        // Physical component
+        // Physical component — normalize quantity to baseUnit so WAC & stock deductions match base stock
         const product = await db.products.get(compId);
+        const resolvedCompUnit = comp.unit || product?.baseUnit || 'PCS';
+        const baseConversion = product
+          ? ProductService.convertToBaseUnit(product, effectiveQty, resolvedCompUnit)
+          : { baseQty: effectiveQty, baseUnit: resolvedCompUnit, factor: 1, unit: resolvedCompUnit };
+        const baseQtyTotal = baseConversion.baseQty;
+        const baseQtyPerBundle = parentMultiplier > 0 ? Number((baseQtyTotal / parentMultiplier).toFixed(4)) : qtyPerBundle;
         const wac = costMap.get(compId) ?? product?.hpp ?? 0;
-        const subtotalHpp = Number((effectiveQty * wac).toFixed(2));
+        const subtotalHpp = Number((baseQtyTotal * wac).toFixed(2));
 
         flattened.push({
           componentProductId: compId,
           name: product?.name || comp.nameSnapshot || 'Unknown Product',
-          qtyPerBundle,
-          totalQty: effectiveQty,
-          unit: comp.unit || product?.baseUnit || 'PCS',
+          qtyPerBundle: baseQtyPerBundle,
+          totalQty: baseQtyTotal,
+          unit: product?.baseUnit || resolvedCompUnit,
           wac,
           subtotalHpp,
           status: product?.status || 'ACTIVE',
@@ -195,6 +202,10 @@ export class BundleService {
     shortages: StockShortage[];
     error?: string;
   }> {
+    if (!Number.isFinite(bundleQty) || bundleQty <= 0) {
+      return { valid: false, totalHpp: 0, flattenedComponents: [], shortages: [], error: 'Kuantitas paket harus lebih besar dari 0.' };
+    }
+
     const bundle = await db.bundles.get(bundleId);
     if (!bundle) {
       return { valid: false, totalHpp: 0, flattenedComponents: [], shortages: [], error: 'Paket bundle tidak ditemukan.' };

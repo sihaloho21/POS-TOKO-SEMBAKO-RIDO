@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
-import { doc, onSnapshot, enableNetwork } from 'firebase/firestore';
-import { db as firestoreDb } from '@/firebase/config';
+import { doc, onSnapshot, enableNetwork, getDocFromServer } from 'firebase/firestore';
+import { db as firestoreDb, auth } from '@/firebase/config';
 
 export type FirestoreConnectionState = 'ONLINE' | 'RECONNECTING' | 'OFFLINE';
 
@@ -11,6 +11,7 @@ export interface FirestoreConnectionInfo {
   latencyMs: number | null;
   lastConnectedAt: Date | null;
   errorMessage: string | null;
+  isFromCache: boolean;
   retryConnection: () => Promise<boolean>;
 }
 
@@ -18,53 +19,78 @@ export function useFirestoreConnection(): FirestoreConnectionInfo {
   const [isBrowserOnline, setIsBrowserOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
-  const [state, setState] = useState<FirestoreConnectionState>('ONLINE');
+  const [state, setState] = useState<FirestoreConnectionState>(
+    typeof navigator !== 'undefined' && !navigator.onLine ? 'OFFLINE' : 'RECONNECTING'
+  );
   const [isRetrying, setIsRetrying] = useState<boolean>(false);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
-  const [lastConnectedAt, setLastConnectedAt] = useState<Date | null>(new Date());
+  const [lastConnectedAt, setLastConnectedAt] = useState<Date | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isFromCache, setIsFromCache] = useState<boolean>(false);
 
-  /**
-   * Force reconnection to Firestore using enableNetwork()
-   */
+  const measureServerPing = useCallback(async (): Promise<boolean> => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setState('OFFLINE');
+      setErrorMessage('Koneksi internet perangkat terputus.');
+      return false;
+    }
+    if (!auth.currentUser || auth.currentUser.isAnonymous || !auth.currentUser.emailVerified) {
+      setState('OFFLINE');
+      setErrorMessage('Akun Google Cloud belum terhubung/terverifikasi.');
+      return false;
+    }
+
+    try {
+      const start = performance.now();
+      await getDocFromServer(doc(firestoreDb, 'settings', 'store'));
+      const ping = Math.max(1, Math.round(performance.now() - start));
+      setLatencyMs(ping);
+      setIsFromCache(false);
+      setState('ONLINE');
+      setErrorMessage(null);
+      setLastConnectedAt(new Date());
+      return true;
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
+        setState('OFFLINE');
+        setErrorMessage('Izin Firestore ditolak (permission-denied). Periksa akun/rules.');
+      } else if (!navigator.onLine) {
+        setState('OFFLINE');
+        setErrorMessage('Koneksi internet perangkat terputus.');
+      } else {
+        setState('RECONNECTING');
+        setErrorMessage('Server Firestore belum merespons (mode cache/reconnect).');
+      }
+      return false;
+    }
+  }, []);
+
   const retryConnection = useCallback(async (): Promise<boolean> => {
     setIsRetrying(true);
     setState('RECONNECTING');
-    setErrorMessage('Menghubungkan kembali ke database cloud Firestore...');
+    setErrorMessage('Menyambungkan kembali ke database cloud Firestore...');
 
     try {
-      // Force Firestore reconnection attempt
       await enableNetwork(firestoreDb);
-      
-      // Allow brief handshake window
-      await new Promise((resolve) => setTimeout(resolve, 600));
-
-      if (typeof navigator !== 'undefined' && navigator.onLine) {
-        setState('ONLINE');
-        setErrorMessage(null);
-        setLastConnectedAt(new Date());
-      }
-      return true;
+      return await measureServerPing();
     } catch (err: any) {
       console.warn('Firestore enableNetwork retry error:', err);
+      setState(navigator.onLine ? 'RECONNECTING' : 'OFFLINE');
       setErrorMessage(err?.message || 'Gagal menyambungkan kembali ke Firestore');
       return false;
     } finally {
       setIsRetrying(false);
     }
-  }, []);
+  }, [measureServerPing]);
 
-  // 1. Browser network listeners + automatic reconnection attempt when internet is restored
   useEffect(() => {
     const handleOnline = async () => {
       setIsBrowserOnline(true);
       setState('RECONNECTING');
-      // Automatically trigger enableNetwork() when internet connection is restored
       try {
         await enableNetwork(firestoreDb);
-        setState('ONLINE');
-        setErrorMessage(null);
-        setLastConnectedAt(new Date());
+        await measureServerPing();
       } catch (err) {
         console.warn('Auto enableNetwork upon online event error:', err);
       }
@@ -83,9 +109,8 @@ export function useFirestoreConnection(): FirestoreConnectionInfo {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, []);
+  }, [measureServerPing]);
 
-  // 2. Real-time Firestore snapshot connection check
   useEffect(() => {
     if (!isBrowserOnline) {
       setState('OFFLINE');
@@ -93,25 +118,23 @@ export function useFirestoreConnection(): FirestoreConnectionInfo {
     }
 
     let isMounted = true;
-    let startPing = performance.now();
+    measureServerPing();
 
     try {
-      // Listen to the store settings doc as connection anchor
       const settingsRef = doc(firestoreDb, 'settings', 'store');
-      
       const unsubscribe = onSnapshot(
         settingsRef,
         { includeMetadataChanges: true },
         (snapshot) => {
           if (!isMounted) return;
-          const pingTime = Math.round(performance.now() - startPing);
-          setLatencyMs(pingTime > 0 && pingTime < 5000 ? pingTime : null);
-          startPing = performance.now();
+          setIsFromCache(snapshot.metadata.fromCache);
 
-          // snapshot.metadata.fromCache indicates whether data is local or acknowledged by cloud server
-          if (snapshot.metadata.fromCache && !navigator.onLine) {
+          if (!navigator.onLine) {
             setState('OFFLINE');
-            setErrorMessage('Tersambung ke cache lokal (Server Firestore offline)');
+            setErrorMessage('Koneksi internet terputus (data dari cache lokal)');
+          } else if (snapshot.metadata.fromCache) {
+            setState('RECONNECTING');
+            setErrorMessage('Menampilkan cache lokal — menunggu konfirmasi server Cloud.');
           } else {
             setState('ONLINE');
             setErrorMessage(null);
@@ -121,7 +144,11 @@ export function useFirestoreConnection(): FirestoreConnectionInfo {
         (error) => {
           if (!isMounted) return;
           console.warn('Firestore connection listener error:', error);
-          if (!navigator.onLine) {
+          const msg = error?.message || '';
+          if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
+            setState('OFFLINE');
+            setErrorMessage('Akses Firestore ditolak (login Google / cek Security Rules).');
+          } else if (!navigator.onLine) {
             setState('OFFLINE');
             setErrorMessage('Koneksi internet terputus');
           } else {
@@ -139,7 +166,7 @@ export function useFirestoreConnection(): FirestoreConnectionInfo {
       setState('RECONNECTING');
       setErrorMessage(err?.message || 'Menghubungkan ke cloud...');
     }
-  }, [isBrowserOnline]);
+  }, [isBrowserOnline, measureServerPing]);
 
   return {
     state,
@@ -148,6 +175,7 @@ export function useFirestoreConnection(): FirestoreConnectionInfo {
     latencyMs,
     lastConnectedAt,
     errorMessage,
-    retryConnection
+    isFromCache,
+    retryConnection,
   };
 }

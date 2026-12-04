@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { db } from '@/core/database';
 import { useLiveQuery } from 'dexie-react-hooks';
 import type { ReceiptSettings as ReceiptSettingsType } from '@/core/types';
@@ -39,6 +39,11 @@ import { DataResetService } from '@/core/services/data-reset-service';
 import { auth } from '@/firebase/config';
 import { useAuthStore } from '@/core/auth-store';
 import { useDeviceId } from '@/core/device-store';
+import { cloudSetDoc } from '@/core/firestore-realtime';
+import { AuditEngine } from '@/core/audit-engine';
+import { assertOwnerSession } from '@/core/utils/security-guard';
+import ConfirmModal from '@/app/components/ConfirmModal';
+import firebaseConfig from '../../../firebase-applet-config.json';
 
 const DEFAULT_SETTINGS: ReceiptSettingsType = {
   id: 'current',
@@ -70,9 +75,61 @@ export default function ReceiptSettings() {
   const [resetConfirmWord, setResetConfirmWord] = useState('');
   const [isGlobalResetting, setIsGlobalResetting] = useState(false);
   const [resetProgressText, setResetProgressText] = useState('');
+  const [pendingRestoreFile, setPendingRestoreFile] = useState<File | null>(null);
+  const [restorePreview, setRestorePreview] = useState<{ exportedAt?: string; totalRows: number } | null>(null);
+  const [isRestoring, setIsRestoring] = useState(false);
+  const restoreInputRef = useRef<HTMLInputElement>(null);
 
   const isOwner = currentUser?.role === 'OWNER';
   const pendingQueueCount = useLiveQuery(() => db.syncQueue.where('status').anyOf(['PENDING', 'FAILED', 'SYNCING']).count());
+
+  const handleRestoreFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!isOwner) {
+      addToast('Hanya OWNER yang dapat merestorasi data backup.', 'error');
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.zip')) {
+      addToast('Format file backup harus berupa .zip.', 'error');
+      return;
+    }
+    try {
+      const info = await BackupService.inspectBackupFile(file);
+      setPendingRestoreFile(file);
+      setRestorePreview({ exportedAt: info.exportedAt, totalRows: info.totalRows });
+    } catch (err: any) {
+      console.error(err);
+      addToast(err?.message || 'File backup tidak valid.', 'error');
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!pendingRestoreFile || !isOwner) return;
+    setIsRestoring(true);
+    try {
+      await BackupService.restoreBackup(pendingRestoreFile);
+      addToast('Data berhasil direstorasi! Memuat ulang aplikasi...', 'success');
+      setPendingRestoreFile(null);
+      setRestorePreview(null);
+      setTimeout(() => window.location.reload(), 1200);
+    } catch (err: any) {
+      console.error(err);
+      addToast('Gagal merestorasi data: ' + (err?.message || 'Kesalahan sistem'), 'error');
+    } finally {
+      setIsRestoring(false);
+    }
+  };
+
+  const handleCloudLogout = async () => {
+    try {
+      await CloudAuthService.logout();
+      addToast('Koneksi akun Google Cloud berhasil diputuskan.', 'info');
+    } catch (err: any) {
+      addToast(err?.message || 'Gagal memutuskan koneksi Google Cloud.', 'error');
+    }
+  };
 
   const handleGlobalSelectiveReset = async () => {
     if (!currentUser || !isOwner) {
@@ -109,7 +166,7 @@ export default function ReceiptSettings() {
     setIsConnectingGoogle(true);
     setUnauthorizedDomain(null);
     try {
-      await CloudAuthService.loginWithGoogle(currentUser?.role || 'OWNER', currentUser?.name);
+      await CloudAuthService.loginWithGoogle();
       addToast('Akun Google berhasil terhubung! Izin Cloud Firestore aktif.', 'success');
     } catch (err: any) {
       if (err?.message?.includes('popup-closed-by-user') || err?.message?.includes('Login dibatalkan')) {
@@ -138,9 +195,9 @@ export default function ReceiptSettings() {
     try {
       if (!auth.currentUser) {
         addToast('Menghubungkan ke Cloud Firestore...', 'info');
-        const user = await CloudAuthService.ensureAuthenticated(currentUser?.role || 'OWNER', currentUser?.name);
+        const user = await CloudAuthService.ensureAuthenticated();
         if (!user) {
-          await CloudAuthService.loginWithGoogle(currentUser?.role || 'OWNER', currentUser?.name);
+          await CloudAuthService.loginWithGoogle();
         }
       }
       const stats = await CloudSyncService.pullAllFromCloud(currentUser?.userId, deviceId);
@@ -166,9 +223,9 @@ export default function ReceiptSettings() {
     try {
       if (!auth.currentUser) {
         addToast('Menghubungkan ke Cloud Firestore...', 'info');
-        const user = await CloudAuthService.ensureAuthenticated(currentUser?.role || 'OWNER', currentUser?.name);
+        const user = await CloudAuthService.ensureAuthenticated();
         if (!user) {
-          await CloudAuthService.loginWithGoogle(currentUser?.role || 'OWNER', currentUser?.name);
+          await CloudAuthService.loginWithGoogle();
         }
       }
       const res = await CloudSyncService.pushAllPendingQueue();
@@ -215,13 +272,35 @@ export default function ReceiptSettings() {
   const handleSave = async () => {
     setIsSaving(true);
     try {
-      await db.settings.put(formData);
+      const actor = await assertOwnerSession(
+        currentUser?.userId,
+        'Hanya OWNER yang dapat mengubah pengaturan struk toko.'
+      );
+      const payload: ReceiptSettingsType = {
+        ...formData,
+        id: 'current',
+        storeName: formData.storeName.trim() || DEFAULT_SETTINGS.storeName,
+        address: formData.address.trim() || DEFAULT_SETTINGS.address,
+        phone: formData.phone.trim() || DEFAULT_SETTINGS.phone,
+        footerMessage: formData.footerMessage.trim() || DEFAULT_SETTINGS.footerMessage,
+      };
+      await cloudSetDoc('settings', 'current', payload);
+      await AuditEngine.log({
+        userId: actor.userId,
+        role: actor.role,
+        deviceId,
+        action: 'UPDATE_RECEIPT_SETTINGS',
+        module: 'SETTINGS',
+        referenceId: 'current',
+        before: existingSettings,
+        after: payload,
+      });
       setShowSuccess(true);
-      addToast('Pengaturan struk berhasil disimpan!', 'success');
+      addToast('Pengaturan struk berhasil disimpan & disinkronkan!', 'success');
       setTimeout(() => setShowSuccess(false), 3000);
-    } catch (error) {
+    } catch (error: any) {
       console.error('Failed to save settings:', error);
-      addToast('Gagal menyimpan pengaturan.', 'error');
+      addToast(error?.message || 'Gagal menyimpan pengaturan.', 'error');
     } finally {
       setIsSaving(false);
     }
@@ -234,18 +313,21 @@ export default function ReceiptSettings() {
           <h2 className="text-2xl font-black text-slate-900 uppercase tracking-tight">Receipt Settings</h2>
           <p className="text-slate-500 text-sm font-medium">Atur tampilan struk dan branding toko Anda.</p>
         </div>
-        <button 
-          onClick={handleSave}
-          disabled={isSaving}
-          className="flex items-center gap-2 px-8 py-3 bg-blue-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-blue-500 transition-all shadow-lg shadow-blue-200 disabled:bg-slate-200"
-        >
-          {isSaving ? 'Menyimpan...' : (
-            <>
-              <Save size={18} />
-              Simpan Pengaturan
-            </>
-          )}
-        </button>
+        {isOwner && (
+          <button 
+            type="button"
+            onClick={handleSave}
+            disabled={isSaving}
+            className="flex items-center gap-2 px-8 py-3 bg-blue-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-blue-500 transition-all shadow-lg shadow-blue-200 disabled:bg-slate-200"
+          >
+            {isSaving ? 'Menyimpan...' : (
+              <>
+                <Save size={18} />
+                Simpan Pengaturan
+              </>
+            )}
+          </button>
+        )}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
@@ -260,7 +342,8 @@ export default function ReceiptSettings() {
               <div className="space-y-2">
                 <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Nama Toko</label>
                 <input 
-                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500"
+                  disabled={!isOwner}
+                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60"
                   value={formData.storeName ?? ''}
                   onChange={e => setFormData({ ...formData, storeName: e.target.value })}
                 />
@@ -269,7 +352,8 @@ export default function ReceiptSettings() {
               <div className="space-y-2">
                 <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Alamat</label>
                 <textarea 
-                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 min-h-[80px]"
+                  disabled={!isOwner}
+                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 min-h-[80px] disabled:opacity-60"
                   value={formData.address ?? ''}
                   onChange={e => setFormData({ ...formData, address: e.target.value })}
                 />
@@ -278,7 +362,8 @@ export default function ReceiptSettings() {
               <div className="space-y-2">
                 <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Nomor Telepon</label>
                 <input 
-                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500"
+                  disabled={!isOwner}
+                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60"
                   value={formData.phone ?? ''}
                   onChange={e => setFormData({ ...formData, phone: e.target.value })}
                 />
@@ -299,8 +384,10 @@ export default function ReceiptSettings() {
                   {(['58mm', '80mm'] as const).map(w => (
                     <button
                       key={w}
+                      type="button"
+                      disabled={!isOwner}
                       onClick={() => setFormData({ ...formData, paperWidth: w })}
-                      className={`py-3 rounded-xl font-black text-xs uppercase tracking-widest border transition-all ${
+                      className={`py-3 rounded-xl font-black text-xs uppercase tracking-widest border transition-all disabled:opacity-60 ${
                         formData.paperWidth === w ? 'bg-slate-900 text-white border-slate-900 shadow-lg' : 'bg-white text-slate-400 border-slate-200 hover:border-slate-300'
                       }`}
                     >
@@ -313,7 +400,8 @@ export default function ReceiptSettings() {
               <div className="space-y-2 pt-4">
                 <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Pesan Penutup (Footer)</label>
                 <textarea 
-                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 min-h-[80px]"
+                  disabled={!isOwner}
+                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 min-h-[80px] disabled:opacity-60"
                   value={formData.footerMessage ?? ''}
                   onChange={e => setFormData({ ...formData, footerMessage: e.target.value })}
                 />
@@ -333,6 +421,7 @@ export default function ReceiptSettings() {
                   Ekspor seluruh basis data lokal (IndexedDB) ke dalam format ZIP terkompresi. Simpan file ini sebagai cadangan manual di perangkat Anda.
                 </p>
                 <button 
+                  type="button"
                   onClick={() => BackupService.createBackup()}
                   className="w-full flex items-center justify-center gap-2 px-6 py-4 bg-white border border-slate-200 text-slate-900 rounded-xl font-black text-xs uppercase tracking-widest hover:bg-slate-50 hover:border-slate-300 transition-all shadow-sm mb-3"
                 >
@@ -340,30 +429,25 @@ export default function ReceiptSettings() {
                   Backup Now (.zip)
                 </button>
 
-                <div className="relative">
-                  <input 
-                    type="file" 
-                    accept=".zip"
-                    onChange={async (e) => {
-                      const file = e.target.files?.[0];
-                      if (file) {
-                        try {
-                          await BackupService.restoreBackup(file);
-                          addToast('Data berhasil direstorasi! Memuat ulang aplikasi...', 'success');
-                          setTimeout(() => window.location.reload(), 1200);
-                        } catch (err) {
-                          console.error(err);
-                          addToast('Gagal merestorasi data: ' + (err as Error).message, 'error');
-                        }
-                      }
-                    }}
-                    className="absolute inset-0 opacity-0 cursor-pointer"
-                  />
-                  <button className="w-full flex items-center justify-center gap-2 px-6 py-4 bg-slate-100 border border-slate-200 text-slate-500 rounded-xl font-black text-xs uppercase tracking-widest hover:bg-slate-200 transition-all">
-                    <RefreshCw size={18} />
-                    Restore From Backup
-                  </button>
-                </div>
+                {isOwner && (
+                  <div className="relative">
+                    <input 
+                      ref={restoreInputRef}
+                      type="file" 
+                      accept=".zip"
+                      onChange={handleRestoreFileSelected}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => restoreInputRef.current?.click()}
+                      className="w-full flex items-center justify-center gap-2 px-6 py-4 bg-slate-100 border border-slate-200 text-slate-600 rounded-xl font-black text-xs uppercase tracking-widest hover:bg-slate-200 transition-all cursor-pointer"
+                    >
+                      <RefreshCw size={18} />
+                      Restore From Backup
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Cloud Sync Multi-Perangkat */}
@@ -389,7 +473,8 @@ export default function ReceiptSettings() {
                       ✓ {firebaseUser?.email || 'Cloud Terhubung'}
                     </span>
                     <button 
-                      onClick={() => CloudAuthService.logout()}
+                      type="button"
+                      onClick={handleCloudLogout}
                       className="text-[10px] text-slate-400 hover:text-rose-300 font-bold uppercase tracking-wider transition-colors"
                     >
                       Putuskan
@@ -397,6 +482,7 @@ export default function ReceiptSettings() {
                   </div>
                 ) : (
                   <button
+                    type="button"
                     onClick={handleConnectGoogle}
                     disabled={isConnectingGoogle}
                     className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-md cursor-pointer disabled:opacity-50"
@@ -444,7 +530,7 @@ export default function ReceiptSettings() {
                     </div>
 
                     <a
-                      href="https://console.firebase.google.com/project/gen-lang-client-0877581905/authentication/settings"
+                      href={`https://console.firebase.google.com/project/${firebaseConfig.projectId || 'solid-sprite-dq6d2'}/authentication/settings`}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="w-full flex items-center justify-center gap-1.5 py-2 px-3 bg-white/20 hover:bg-white/30 text-white font-bold text-[10px] uppercase tracking-wider rounded-lg transition-all shadow cursor-pointer text-center"
@@ -477,6 +563,7 @@ export default function ReceiptSettings() {
 
                 <div className="space-y-2">
                   <button 
+                    type="button"
                     onClick={handlePullCloud}
                     disabled={isPullingCloud}
                     className="w-full flex items-center justify-center gap-2 px-6 py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-black text-xs uppercase tracking-widest transition-all shadow-md shadow-indigo-600/30 disabled:opacity-50 cursor-pointer"
@@ -486,6 +573,7 @@ export default function ReceiptSettings() {
                   </button>
 
                   <button 
+                    type="button"
                     onClick={handlePushQueue}
                     disabled={isPushingCloud || (pendingQueueCount === 0)}
                     className="w-full flex items-center justify-center gap-2 px-6 py-3 bg-white/10 hover:bg-white/15 text-slate-200 border border-white/10 rounded-xl font-black text-xs uppercase tracking-widest transition-all disabled:opacity-40 cursor-pointer"
@@ -711,6 +799,21 @@ export default function ReceiptSettings() {
           </div>
         </div>
       )}
+      <ConfirmModal
+        isOpen={Boolean(pendingRestoreFile)}
+        onClose={() => {
+          setPendingRestoreFile(null);
+          setRestorePreview(null);
+        }}
+        onConfirm={handleConfirmRestore}
+        isProcessing={isRestoring}
+        variant="warning"
+        title="Konfirmasi Restore Data Backup?"
+        message={`File "${pendingRestoreFile?.name || ''}" berisi ${restorePreview?.totalRows ?? 0} data${
+          restorePreview?.exportedAt ? ` (diekspor: ${new Date(restorePreview.exportedAt).toLocaleString('id-ID')})` : ''
+        }. Data lokal saat ini akan dicadangkan otomatis lalu digantikan dengan isi backup ini.`}
+        confirmText="Ya, Restore Sekarang"
+      />
     </div>
   );
 }

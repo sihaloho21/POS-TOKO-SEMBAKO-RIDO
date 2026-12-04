@@ -2,10 +2,11 @@ import { db } from '../database';
 import type { StoreStatusConfig, StoreStatus, Transaction, BusinessConflict } from '../types';
 import { AuditEngine } from '../audit-engine';
 import { cloudSetDoc } from '../firestore-realtime';
+import { assertOwnerSession } from '../utils/security-guard';
 import { v4 as uuidv4 } from 'uuid';
 
 const STORE_STATUS_KEY = 'store_status';
-const DEFAULT_DISCREPANCY_THRESHOLD = 25000; // Rp 25.000 default threshold
+const DEFAULT_DISCREPANCY_THRESHOLD = 25000;
 
 export class StoreStatusService {
   static async getStoreStatus(): Promise<StoreStatusConfig> {
@@ -38,7 +39,6 @@ export class StoreStatusService {
   }
 
   static async ensureInitialized(): Promise<void> {
-    // Auto-writing settings disabled; getStoreStatus() provides default in-memory config until Owner explicitly saves.
     return;
   }
 
@@ -52,15 +52,24 @@ export class StoreStatusService {
     userId: string,
     closedReason?: string
   ): Promise<StoreStatusConfig> {
+    const actor = await assertOwnerSession(
+      userId,
+      'Hanya OWNER terverifikasi yang dapat mengubah status BUKA/TUTUP toko.'
+    );
+
     const current = await this.getStoreStatus();
     const timestamp = new Date().toISOString();
+    const deviceId =
+      typeof localStorage !== 'undefined'
+        ? localStorage.getItem('harapan_jaya_device_id') || 'device-local'
+        : 'device-local';
 
     const updatedConfig: StoreStatusConfig = {
       ...current,
       id: STORE_STATUS_KEY,
       status,
       updatedAt: timestamp,
-      updatedBy: userId,
+      updatedBy: actor.userId,
       closedReason: status === 'TUTUP' ? (closedReason || current.closedReason || 'Tutup Operasional') : undefined,
       openedAt: status === 'BUKA' ? timestamp : current.openedAt,
       closedAt: status === 'TUTUP' ? timestamp : current.closedAt,
@@ -69,9 +78,9 @@ export class StoreStatusService {
     await cloudSetDoc('settings', STORE_STATUS_KEY, updatedConfig);
 
     await AuditEngine.log({
-      userId,
-      role: 'OWNER',
-      deviceId: 'system',
+      userId: actor.userId,
+      role: actor.role,
+      deviceId,
       action: status === 'BUKA' ? 'STORE_OPENED' : 'STORE_CLOSED',
       module: 'STORE_STATUS',
       referenceId: STORE_STATUS_KEY,
@@ -83,15 +92,38 @@ export class StoreStatusService {
   }
 
   static async setDiscrepancyThreshold(threshold: number, userId: string): Promise<void> {
+    const actor = await assertOwnerSession(
+      userId,
+      'Hanya OWNER terverifikasi yang dapat mengubah batas toleransi selisih shift.'
+    );
+    if (!Number.isFinite(threshold) || threshold < 0) {
+      throw new Error('Batas selisih harus berupa angka non-negatif.');
+    }
+
     const current = await this.getStoreStatus();
     const timestamp = new Date().toISOString();
+    const cleanThreshold = Math.round(threshold);
     const updated = {
       ...current,
-      discrepancyApprovalThreshold: Math.max(0, threshold),
+      discrepancyApprovalThreshold: cleanThreshold,
       updatedAt: timestamp,
-      updatedBy: userId
+      updatedBy: actor.userId
     };
     await cloudSetDoc('settings', STORE_STATUS_KEY, updated);
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId:
+        typeof localStorage !== 'undefined'
+          ? localStorage.getItem('harapan_jaya_device_id') || 'device-local'
+          : 'device-local',
+      action: 'UPDATE_DISCREPANCY_THRESHOLD',
+      module: 'STORE_STATUS',
+      referenceId: STORE_STATUS_KEY,
+      before: { threshold: current.discrepancyApprovalThreshold },
+      after: { threshold: cleanThreshold }
+    });
   }
 
   static async getDiscrepancyThreshold(): Promise<number> {
@@ -100,21 +132,46 @@ export class StoreStatusService {
   }
 
   /**
-   * Evaluates if an offline transaction was made while the store was closed,
-   * and creates a STORE_STATUS_CONFLICT if so.
+   * Evaluates if an offline transaction was genuinely created within a closed store window
+   * and records a STORE_STATUS_CONFLICT if not already flagged.
    */
   static async evaluateTransactionForConflict(tx: Transaction): Promise<BusinessConflict | null> {
     const storeConfig = await this.getStoreStatus();
 
-    // If store was closed at the time or currently closed when syncing
     const txTime = new Date(tx.clientTimestamp).getTime();
-    const isStoreCurrentlyClosed = storeConfig.status === 'TUTUP';
+    if (!Number.isFinite(txTime)) return null;
+
     const storeClosedTime = storeConfig.closedAt ? new Date(storeConfig.closedAt).getTime() : 0;
-    
-    // Conflict trigger: transaction created while store was recorded as closed
-    const wasCreatedDuringClosed = (storeClosedTime > 0 && txTime >= storeClosedTime && (!storeConfig.openedAt || txTime <= new Date(storeConfig.openedAt).getTime()));
-    
-    if (wasCreatedDuringClosed || isStoreCurrentlyClosed) {
+    const storeOpenedTime = storeConfig.openedAt ? new Date(storeConfig.openedAt).getTime() : 0;
+
+    // A transaction was created while the store was CLOSED only if:
+    // 1. Store has a recorded closedAt time, txTime >= closedAt, AND either store is still currently TUTUP (openedAt < closedAt)
+    //    or txTime <= openedAt (when closedAt <= openedAt, meaning closed before it re-opened).
+    const currentlyClosedWindow =
+      storeConfig.status === 'TUTUP' &&
+      storeClosedTime > 0 &&
+      txTime >= storeClosedTime;
+
+    const historicalClosedWindow =
+      storeClosedTime > 0 &&
+      storeOpenedTime >= storeClosedTime &&
+      txTime >= storeClosedTime &&
+      txTime <= storeOpenedTime;
+
+    const wasCreatedDuringClosed = currentlyClosedWindow || historicalClosedWindow;
+
+    if (wasCreatedDuringClosed) {
+      // Check if an active PENDING conflict already exists for this transaction
+      const existing = await db.conflicts
+        .where('entityId')
+        .equals(tx.transactionId)
+        .filter((c) => c.status === 'PENDING')
+        .first();
+
+      if (existing) {
+        return null;
+      }
+
       const conflictId = uuidv4();
       const conflict: BusinessConflict = {
         conflictId,
@@ -137,26 +194,21 @@ export class StoreStatusService {
         status: 'PENDING'
       };
 
-      // Check if conflict already exists for this transaction
-      const existing = await db.conflicts
-        .where('entityId')
-        .equals(tx.transactionId)
-        .first();
+      await db.transaction('rw', [db.conflicts, db.notifications, db.syncQueue], async () => {
+        await cloudSetDoc('conflicts', conflictId, conflict);
 
-      if (!existing) {
-        await db.conflicts.add(conflict);
-        
-        await db.notifications.add({
-          notificationId: uuidv4(),
+        const notificationId = uuidv4();
+        await cloudSetDoc('notifications', notificationId, {
+          notificationId,
           severity: 'URGENT',
           referenceId: conflictId,
           message: `Konflik Toko Tutup: Transaksi offline ${tx.receiptNumber} dibuat saat toko TUTUP.`,
           isRead: false,
           createdAt: new Date().toISOString()
         });
+      });
 
-        return conflict;
-      }
+      return conflict;
     }
 
     return null;

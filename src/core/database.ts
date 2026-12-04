@@ -28,7 +28,8 @@ import type {
   PrepOrder,
   ConsignmentItem,
   ConsignmentArrival,
-  ConsignmentSettlement
+  ConsignmentSettlement,
+  SupplierReturn
 } from './types';
 
 export class LocalDatabase extends Dexie {
@@ -62,6 +63,7 @@ export class LocalDatabase extends Dexie {
   consignmentItems!: Table<ConsignmentItem>;
   consignmentArrivals!: Table<ConsignmentArrival>;
   consignmentSettlements!: Table<ConsignmentSettlement>;
+  supplierReturns!: Table<SupplierReturn>;
 
   constructor() {
     super('HarapanJayaDB');
@@ -117,6 +119,10 @@ export class LocalDatabase extends Dexie {
       consignmentItems: 'id, supplierId, status',
       consignmentArrivals: 'id, itemId, timestamp',
       consignmentSettlements: 'id, itemId, timestamp'
+    });
+
+    this.version(14).stores({
+      supplierReturns: 'returnId, supplierId, purchaseId, timestamp'
     });
   }
 }

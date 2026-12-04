@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   DollarSign,
   X,
@@ -10,6 +10,7 @@ import {
   FileText
 } from 'lucide-react';
 import { format } from 'date-fns';
+import { getLocalDateString } from '@/core/utils/date-helper';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Receivable } from '@/core/types';
 import { FinanceService } from '@/core/services/finance-service';
@@ -50,7 +51,7 @@ export const RecordPaymentModal: React.FC<RecordPaymentModalProps> = ({
     [availableReceivables]
   );
 
-  const todayStr = useMemo(() => format(new Date(), 'yyyy-MM-dd'), []);
+  const todayStr = useMemo(() => getLocalDateString(), []);
 
   const [selectedReceivableId, setSelectedReceivableId] = useState<string>('');
   const [amount, setAmount] = useState<number>(0);
@@ -59,6 +60,7 @@ export const RecordPaymentModal: React.FC<RecordPaymentModalProps> = ({
   const [moneyStorageId, setMoneyStorageId] = useState<'WARUNG' | 'IKAN' | 'UANG_DIGITAL'>('WARUNG');
   const [notes, setNotes] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const isSubmittingRef = useRef<boolean>(false);
 
   const ledgerBalances = useLiveQuery(() => FinanceService.getLedgerBalances(), []);
   const currentStorageBalance = ledgerBalances ? ledgerBalances[moneyStorageId] : 0;
@@ -78,7 +80,7 @@ export const RecordPaymentModal: React.FC<RecordPaymentModalProps> = ({
       const target = initialReceivable || activeReceivables[0] || null;
       setSelectedReceivableId(target?.receivableId || '');
       setAmount(target ? target.remainingAmount : 0);
-      setPaymentDate(format(new Date(), 'yyyy-MM-dd'));
+      setPaymentDate(getLocalDateString());
       setPaymentMethodId('CASH');
       setMoneyStorageId('WARUNG');
       setNotes('');
@@ -88,7 +90,7 @@ export const RecordPaymentModal: React.FC<RecordPaymentModalProps> = ({
   const invoiceMinDateStr = useMemo(() => {
     if (!selectedReceivable?.createdAt) return '';
     try {
-      return format(new Date(selectedReceivable.createdAt), 'yyyy-MM-dd');
+      return getLocalDateString(selectedReceivable.createdAt);
     } catch {
       return '';
     }
@@ -171,7 +173,7 @@ export const RecordPaymentModal: React.FC<RecordPaymentModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentUser || !selectedReceivable) return;
+    if (!currentUser || !selectedReceivable || isSubmittingRef.current) return;
 
     if (!validation.isValid) {
       const firstError = validation.errors.amount || validation.errors.paymentDate || 'Data pembayaran belum valid';
@@ -179,6 +181,7 @@ export const RecordPaymentModal: React.FC<RecordPaymentModalProps> = ({
       return;
     }
 
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     try {
       const result = await FinanceService.addTransaction({
@@ -215,6 +218,7 @@ export const RecordPaymentModal: React.FC<RecordPaymentModalProps> = ({
     } catch (err: any) {
       addToast(err.message || 'Gagal mencatat pembayaran piutang', 'error');
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
   };

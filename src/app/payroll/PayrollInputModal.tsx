@@ -18,6 +18,7 @@ import { PayrollService } from '@/core/services/payroll-service';
 import { useToastStore } from '@/core/toast-store';
 import type { PayrollBonusItem, PayrollPaymentMethod, BonusCategory } from '@/core/types';
 import { useFirestoreCollection } from '@/core/firestore-realtime';
+import { getLocalDateString } from '@/core/utils/date-helper';
 
 interface PayrollInputModalProps {
   isOpen: boolean;
@@ -54,7 +55,7 @@ export function PayrollInputModal({
   const currentDate = new Date();
   const currentYear = currentDate.getFullYear();
   const currentMonth = currentDate.getMonth() + 1;
-  const todayIso = currentDate.toISOString().split('T')[0];
+  const todayIso = getLocalDateString(currentDate);
 
   // Form states
   const [selectedStaffId, setSelectedStaffId] = useState<string>('');
@@ -78,6 +79,10 @@ export function PayrollInputModal({
     notes: string;
   }>>([]);
 
+  // Staff Kasbon settlement state
+  const [settleStaffKasbon, setSettleStaffKasbon] = useState(false);
+  const [ownerPin, setOwnerPin] = useState('');
+
   // Historical / Backdated state
   const [isBackdated, setIsBackdated] = useState(false);
   const [affectCashBalance, setAffectCashBalance] = useState(true);
@@ -85,21 +90,26 @@ export function PayrollInputModal({
   const [isCalculatingBonus, setIsCalculatingBonus] = useState(false);
 
   // Queries: Realtime Cloud Firestore for Bonus Categories + Local Dexie Fallback
-  const { data: cloudCategories } = useFirestoreCollection<BonusCategory>('bonusCategories');
+  const { data: cloudCategories, loading: cloudCategoriesLoading } = useFirestoreCollection<BonusCategory>('bonusCategories');
   const localCategories = useLiveQuery(async () => {
     return await PayrollService.getActiveBonusCategories();
   }, []);
 
   const activeCategories = React.useMemo(() => {
-    if (cloudCategories && cloudCategories.length > 0) {
+    if (!cloudCategoriesLoading && cloudCategories) {
       return cloudCategories.filter(c => c.isActive);
     }
     return localCategories || [];
-  }, [cloudCategories, localCategories]);
+  }, [cloudCategories, cloudCategoriesLoading, localCategories]);
 
   const registeredUsers = useLiveQuery(async () => {
     return await PayrollService.getRegisteredStaff();
   }, []);
+
+  const activeKasbonSummary = useLiveQuery(async () => {
+    if (isManualEmployee || !selectedStaffId) return { totalRemaining: 0, receivableIds: [] as string[] };
+    return await PayrollService.getActiveStaffKasbonTotal(selectedStaffId);
+  }, [selectedStaffId, isManualEmployee]);
 
   // Automatic Performance Bonus Calculation from Real Sales & Shifts
   const handleAutoCalculateBonuses = async () => {
@@ -244,6 +254,8 @@ export function PayrollInputModal({
         notes,
         isBackdated,
         affectCashBalance: Boolean(affectCashBalance),
+        settleStaffKasbon: Boolean(!isManualEmployee && settleStaffKasbon && numDeductions > 0),
+        ownerPin: settleStaffKasbon ? ownerPin : undefined,
         currentUserId,
         deviceId
       });
@@ -274,8 +286,11 @@ export function PayrollInputModal({
     setBonuses([]);
     setDeductions('0');
     setNotes('');
-    // Keep month/year/date as is or reset to current? Usually keep is fine for bulk entry, 
-    // but maybe reset to current is safer.
+    setSettleStaffKasbon(false);
+    setOwnerPin('');
+    setIsBackdated(false);
+    setAffectCashBalance(true);
+    setPaymentDate(getLocalDateString());
   };
 
   return (
@@ -520,6 +535,45 @@ export function PayrollInputModal({
                   className="w-full pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-rose-600 tabular-nums"
                 />
               </div>
+              {!isManualEmployee && activeKasbonSummary && activeKasbonSummary.totalRemaining > 0 && (
+                <div className="mt-2 p-2.5 bg-rose-50 border border-rose-200 rounded-xl space-y-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-rose-800">
+                      Sisa Kasbon Aktif: Rp {activeKasbonSummary.totalRemaining.toLocaleString('id-ID')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeductions(String(activeKasbonSummary.totalRemaining));
+                        setSettleStaffKasbon(true);
+                      }}
+                      className="text-[10px] font-black text-rose-700 underline cursor-pointer"
+                    >
+                      Isi Penuh
+                    </button>
+                  </div>
+                  <label className="flex items-center gap-2 text-[11px] font-semibold text-rose-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={settleStaffKasbon}
+                      onChange={(e) => setSettleStaffKasbon(e.target.checked)}
+                      className="rounded-sm border-rose-300 text-rose-600"
+                    />
+                    Lunasi / Cicil otomatis kasbon karyawan via Potong Gaji
+                  </label>
+                  {settleStaffKasbon && (
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      placeholder="Masukkan PIN Owner untuk otorisasi potong kasbon"
+                      value={ownerPin}
+                      onChange={(e) => setOwnerPin(e.target.value)}
+                      className="w-full px-3 py-1.5 bg-white border border-rose-300 rounded-lg text-xs font-bold text-slate-900"
+                    />
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="space-y-1.5">
@@ -533,7 +587,7 @@ export function PayrollInputModal({
               >
                 <option value="CASH_WARUNG">Tunai (Kas Warung)</option>
                 <option value="CASH_IKAN">Tunai (Kas Ikan)</option>
-                <option value="TRANSFER">Transfer Bank</option>
+                <option value="TRANSFER">Transfer Bank (Kas Digital)</option>
                 <option value="DIGITAL">Saldo Uang Digital</option>
               </select>
             </div>

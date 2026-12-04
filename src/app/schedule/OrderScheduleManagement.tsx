@@ -125,11 +125,11 @@ export function OrderScheduleManagement() {
         if (dateFilter === 'TODAY' && order.scheduledDate !== todayStr) return false;
         if (dateFilter === 'TOMORROW' && order.scheduledDate !== tomorrowStr) return false;
         if (dateFilter === 'THIS_WEEK') {
-          // within 7 days
-          const now = new Date(todayStr);
-          const sched = new Date(order.scheduledDate);
+          // within 7 days using local midnight to avoid UTC parsing offset
+          const now = new Date(`${todayStr}T00:00:00`);
+          const sched = new Date(`${order.scheduledDate}T00:00:00`);
           const diffDays = (sched.getTime() - now.getTime()) / (1000 * 3600 * 24);
-          if (diffDays < 0 || diffDays > 7) return false;
+          if (!Number.isFinite(diffDays) || diffDays < 0 || diffDays > 7) return false;
         }
       }
 
@@ -229,24 +229,24 @@ export function OrderScheduleManagement() {
   // Status handlers
   const handleStatusChange = async (orderId: string, newStatus: PrepOrderStatus) => {
     try {
-      await PrepOrderService.updateStatus(orderId, newStatus, currentUser?.name);
+      await PrepOrderService.updateStatus(orderId, newStatus, currentUser?.name, currentUser?.userId);
       addToast(`Status pesanan berhasil diubah menjadi ${newStatus}`, 'success');
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      addToast('Gagal mengubah status pesanan', 'error');
+      addToast(err?.message || 'Gagal mengubah status pesanan', 'error');
     }
   };
 
   const handleConfirmDeleteOrder = async () => {
-    if (!orderToDelete) return;
+    if (!orderToDelete || !isOwner) return;
     setIsDeleting(true);
     try {
-      await PrepOrderService.deleteOrder(orderToDelete);
+      await PrepOrderService.deleteOrder(orderToDelete, currentUser?.userId);
       addToast('Jadwal pesanan berhasil dihapus', 'success');
       setOrderToDelete(null);
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      addToast('Gagal menghapus pesanan', 'error');
+      addToast(err?.message || 'Gagal menghapus pesanan', 'error');
     } finally {
       setIsDeleting(false);
     }
@@ -323,6 +323,7 @@ export function OrderScheduleManagement() {
 
         <div className="flex items-center gap-2.5 shrink-0">
           <button
+            type="button"
             onClick={() => handleOpenCreateModal('IKAN')}
             className="flex items-center gap-2 px-5 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl text-xs font-black shadow-lg shadow-blue-200 hover:shadow-xl transition-all"
           >
@@ -390,6 +391,7 @@ export function OrderScheduleManagement() {
         {/* Category Tabs */}
         <div className="flex items-center gap-2 overflow-x-auto pb-1 custom-scrollbar">
           <button
+            type="button"
             onClick={() => setSelectedCategory('ALL')}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold shrink-0 transition-all ${
               selectedCategory === 'ALL'
@@ -406,6 +408,7 @@ export function OrderScheduleManagement() {
           </button>
 
           <button
+            type="button"
             onClick={() => setSelectedCategory('IKAN')}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold shrink-0 transition-all ${
               selectedCategory === 'IKAN'
@@ -423,6 +426,7 @@ export function OrderScheduleManagement() {
           </button>
 
           <button
+            type="button"
             onClick={() => setSelectedCategory('BUAH')}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold shrink-0 transition-all ${
               selectedCategory === 'BUAH'
@@ -440,6 +444,7 @@ export function OrderScheduleManagement() {
           </button>
 
           <button
+            type="button"
             onClick={() => setSelectedCategory('SEMBAKO')}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold shrink-0 transition-all ${
               selectedCategory === 'SEMBAKO'
@@ -457,6 +462,7 @@ export function OrderScheduleManagement() {
           </button>
 
           <button
+            type="button"
             onClick={() => setSelectedCategory('CAMPURAN')}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold shrink-0 transition-all ${
               selectedCategory === 'CAMPURAN'
@@ -480,6 +486,7 @@ export function OrderScheduleManagement() {
             {/* Date Preset Buttons */}
             <div className="flex items-center bg-slate-100 p-1 rounded-xl">
               <button
+                type="button"
                 onClick={() => { setDateFilter('TODAY'); setCustomDate(''); }}
                 className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
                   dateFilter === 'TODAY' && !customDate ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -488,6 +495,7 @@ export function OrderScheduleManagement() {
                 Hari Ini
               </button>
               <button
+                type="button"
                 onClick={() => { setDateFilter('TOMORROW'); setCustomDate(''); }}
                 className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
                   dateFilter === 'TOMORROW' && !customDate ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -496,6 +504,7 @@ export function OrderScheduleManagement() {
                 Besok
               </button>
               <button
+                type="button"
                 onClick={() => { setDateFilter('THIS_WEEK'); setCustomDate(''); }}
                 className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
                   dateFilter === 'THIS_WEEK' && !customDate ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -504,6 +513,7 @@ export function OrderScheduleManagement() {
                 Minggu Ini
               </button>
               <button
+                type="button"
                 onClick={() => { setDateFilter('ALL'); setCustomDate(''); }}
                 className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
                   dateFilter === 'ALL' && !customDate ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -525,6 +535,7 @@ export function OrderScheduleManagement() {
               />
               {customDate && (
                 <button 
+                  type="button"
                   onClick={() => setCustomDate('')}
                   className="text-[10px] text-slate-400 hover:text-red-600 font-bold ml-1"
                 >
@@ -574,6 +585,7 @@ export function OrderScheduleManagement() {
             {/* View Mode Toggle */}
             <div className="flex items-center bg-slate-100 p-1 rounded-xl shrink-0">
               <button
+                type="button"
                 onClick={() => setViewMode('KANBAN')}
                 className={`p-1.5 rounded-lg transition-all ${
                   viewMode === 'KANBAN' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-400 hover:text-slate-700'
@@ -583,6 +595,7 @@ export function OrderScheduleManagement() {
                 <LayoutGrid size={15} />
               </button>
               <button
+                type="button"
                 onClick={() => setViewMode('TABLE')}
                 className={`p-1.5 rounded-lg transition-all ${
                   viewMode === 'TABLE' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-400 hover:text-slate-700'
@@ -683,6 +696,7 @@ export function OrderScheduleManagement() {
                       onDelete={(id) => setOrderToDelete(id)}
                       onStatusChange={handleStatusChange}
                       showCheckbox={isOwner}
+                      canDelete={isOwner}
                       isSelected={selectedOrderIds.has(order.orderId)}
                       onToggleSelect={toggleSelect}
                     />
@@ -811,6 +825,7 @@ export function OrderScheduleManagement() {
                             {/* 1-click status advance */}
                             {order.status === 'PENDING' && (
                               <button
+                                type="button"
                                 onClick={() => handleStatusChange(order.orderId, 'IN_PROGRESS')}
                                 className="px-2 py-0.5 bg-blue-600 text-white rounded text-[10px] font-bold hover:bg-blue-700"
                               >
@@ -819,6 +834,7 @@ export function OrderScheduleManagement() {
                             )}
                             {order.status === 'IN_PROGRESS' && (
                               <button
+                                type="button"
                                 onClick={() => handleStatusChange(order.orderId, 'READY')}
                                 className="px-2 py-0.5 bg-emerald-600 text-white rounded text-[10px] font-bold hover:bg-emerald-700"
                               >
@@ -827,6 +843,7 @@ export function OrderScheduleManagement() {
                             )}
                             {order.status === 'READY' && (
                               <button
+                                type="button"
                                 onClick={() => handleStatusChange(order.orderId, 'COMPLETED')}
                                 className="px-2 py-0.5 bg-slate-900 text-white rounded text-[10px] font-bold hover:bg-slate-800"
                               >
@@ -854,6 +871,7 @@ export function OrderScheduleManagement() {
                         <td className="py-3.5 px-4 text-right">
                           <div className="flex items-center justify-end gap-1">
                             <button
+                              type="button"
                               onClick={() => handleOpenPrintModal(order)}
                               className="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-all"
                               title="Cetak SPK"
@@ -861,19 +879,23 @@ export function OrderScheduleManagement() {
                               <Printer size={14} />
                             </button>
                             <button
+                              type="button"
                               onClick={() => handleOpenEditModal(order)}
                               className="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-all"
                               title="Edit"
                             >
                               <Edit size={14} />
                             </button>
-                            <button
-                              onClick={() => setOrderToDelete(order.orderId)}
-                              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
-                              title="Hapus"
-                            >
-                              <Trash2 size={14} />
-                            </button>
+                            {isOwner && (
+                              <button
+                                type="button"
+                                onClick={() => setOrderToDelete(order.orderId)}
+                                className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
+                                title="Hapus"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>

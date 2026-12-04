@@ -1,9 +1,9 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import type { Product } from '@/core/types';
 import { db } from '@/core/database';
-import { cloudSetDoc } from '@/core/firestore-realtime';
-import { StockService } from '@/core/services/stock-service';
-import { v4 as uuidv4 } from 'uuid';
+import { ProductService } from '@/core/services/product-service';
+import { useAuthStore } from '@/core/auth-store';
+import { useToastStore } from '@/core/toast-store';
 import { 
   Zap, 
   X, 
@@ -87,6 +87,10 @@ export function QuickSaleModal({
   onAddAndCheckout,
   catalogProducts = []
 }: QuickSaleModalProps) {
+  const { currentUser } = useAuthStore();
+  const { addToast } = useToastStore();
+  const isOwner = currentUser?.role === 'OWNER';
+
   const [activeTab, setActiveTab] = useState<'COMMON' | 'CUSTOM'>('COMMON');
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | 'KATALOG' | 'LARIS' | 'SEMBAKO' | 'MINUMAN' | 'DAPUR' | 'LAINNYA'>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -97,6 +101,7 @@ export function QuickSaleModal({
   const [customQty, setCustomQty] = useState<number>(1);
   const [customUnit, setCustomUnit] = useState<string>('PCS');
   const [saveToCatalog, setSaveToCatalog] = useState<boolean>(false);
+  const [customCatalogHpp, setCustomCatalogHpp] = useState<string>('');
   const [lastAddedLabel, setLastAddedLabel] = useState<string>('');
 
   // Hidden/Deleted Quick Sale Items
@@ -145,24 +150,16 @@ export function QuickSaleModal({
   } | null>(null);
   const [expressCashTendered, setExpressCashTendered] = useState<number>(0);
 
-  // Helper: Smart Matching between quick item template and real catalog products
+  // Helper: Exact Matching between quick item template and real catalog products (never loose keyword heuristic)
   const findMatchingProduct = (item: { id: string; name: string }): Product | undefined => {
-    // 1. Direct ID match
-    let matched = catalogProducts.find(p => p.productId === item.id);
+    let matched = catalogProducts.find(
+      p => p.productId === item.id || p.barcode === item.id || (p.sku && p.sku === item.id)
+    );
     if (matched) return matched;
 
-    // 2. Exact name match (case-insensitive)
     const lowerName = item.name.toLowerCase().trim();
     matched = catalogProducts.find(p => p.name.toLowerCase().trim() === lowerName);
     if (matched) return matched;
-
-    // 3. Keyword / Substring match (e.g. "beras", "minyak", "telur", "gula", "mie", "ikan")
-    const primaryKeywords = ['beras', 'minyak', 'telur', 'gula', 'mie', 'kopi', 'air', 'galon', 'garam', 'kerupuk', 'gas', 'ikan'];
-    const foundRoot = primaryKeywords.find(r => lowerName.includes(r));
-    if (foundRoot) {
-      matched = catalogProducts.find(p => p.name.toLowerCase().includes(foundRoot));
-      if (matched) return matched;
-    }
 
     return undefined;
   };
@@ -396,87 +393,65 @@ export function QuickSaleModal({
 
   // Handle adding custom price item
   const handleAddCustom = async (andCheckout: boolean = false) => {
-    if (customPrice <= 0 || customQty <= 0) return;
+    if (!Number.isFinite(customPrice) || customPrice <= 0 || !Number.isFinite(customQty) || customQty <= 0) return;
 
     const itemName = customName.trim() || 'Item Bebas';
     let productId: string | undefined = undefined;
 
-    // Optional: Save as new catalog product in db.products to track stock
+    // Owner-only: Save as new catalog product via ProductService with 0 opening stock (never auto-seeds 20 stock or 0.85 HPP)
     if (saveToCatalog) {
+      if (!isOwner) {
+        addToast('Hanya Owner yang dapat menyimpan item baru permanen ke katalog.', 'error');
+        return;
+      }
       try {
-        const newProdId = uuidv4();
-        const barcodeVal = `888${Date.now().toString().slice(-6)}`;
-        const now = new Date().toISOString();
-        const initialStock = 20;
-        const hppEst = Math.round(customPrice * 0.85);
-
-        const newProd: Product = {
-          productId: newProdId,
-          sku: `CUSTOM-${Date.now().toString().slice(-4)}`,
-          barcode: barcodeVal,
-          name: itemName,
-          categoryId: 'SEMBAKO',
-          productType: 'SEMBAKO',
-          baseUnit: customUnit,
-          saleUnits: [customUnit],
-          conversionRules: [],
-          normalPrice: customPrice,
-          hpp: hppEst,
-          minimumStock: 5,
-          targetStock: 25,
-          stock: 0,
-          status: 'ACTIVE',
-          createdAt: now,
-          updatedAt: now
-        };
-
-        await db.products.put(newProd);
-        await cloudSetDoc('productCosts', newProdId, {
-          productId: newProdId,
-          hpp: hppEst,
-          updatedAt: now
-        });
-
-        await StockService.recordMovement({
-          productId: newProdId,
-          movementType: 'OPENING_BALANCE',
-          qty: initialStock,
-          unit: customUnit,
-          baseQty: initialStock,
-          referenceId: `quicksale_${newProdId.slice(0, 8)}`,
-          segmentId: 'WARUNG',
-          reason: 'Stok Awal Produk Cepat (Quick Sale)',
-          costSnapshot: hppEst,
-          userId: 'SYSTEM',
-          deviceId: 'LOCAL',
-          timestamp: now
-        });
-
-        const refreshed = (await db.products.get(newProdId)) || { ...newProd, stock: initialStock };
-        await cloudSetDoc('products', newProdId, refreshed);
-
-        productId = newProdId;
-      } catch (err) {
-        console.warn('Could not auto-save product to catalog:', err);
+        const existingMatch = catalogProducts.find(
+          p => p.name.trim().toLowerCase() === itemName.toLowerCase()
+        );
+        if (existingMatch) {
+          productId = existingMatch.productId;
+        } else {
+          const parsedHpp = customCatalogHpp.trim() ? Math.max(0, Number(customCatalogHpp)) : 0;
+          if (!Number.isFinite(parsedHpp) || parsedHpp < 0) {
+            addToast('Nilai HPP modal tidak valid.', 'error');
+            return;
+          }
+          productId = await ProductService.saveProduct({
+            name: itemName,
+            categoryId: 'SEMBAKO',
+            productType: 'SEMBAKO',
+            baseUnit: customUnit,
+            saleUnits: [customUnit],
+            conversionRules: [],
+            normalPrice: Math.round(customPrice),
+            minimumStock: 5,
+            targetStock: 25,
+            stock: 0,
+            status: 'ACTIVE',
+          }, parsedHpp);
+        }
+      } catch (err: any) {
+        addToast('Gagal menyimpan ke katalog: ' + (err?.message || 'Terjadi kesalahan'), 'error');
+        return;
       }
     }
 
     const payload = {
       productId,
       name: itemName,
-      price: customPrice,
+      price: Math.round(customPrice),
       quantity: customQty,
       unit: customUnit,
       category: 'CUSTOM'
     };
 
     if (andCheckout && onAddAndCheckout) {
-      const totalAmount = customPrice * customQty;
-      setExpressItem({ 
-        ...payload, 
+      const totalAmount = Math.round(customPrice * customQty);
+      setExpressItem({
+        ...payload,
         total: totalAmount,
         isCatalogSynced: !!productId,
-        stock: productId ? 20 : undefined
+        stock: productId ? 0 : undefined
       });
       setExpressCashTendered(totalAmount);
     } else {
@@ -909,19 +884,38 @@ export function QuickSaleModal({
                   </select>
                 </div>
 
-                <div className="sm:col-span-2 pt-1 pb-1 flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    id="saveToCatalogCheck"
-                    checked={saveToCatalog}
-                    onChange={(e) => setSaveToCatalog(e.target.checked)}
-                    className="w-4 h-4 rounded text-amber-600 focus:ring-amber-500 border-slate-300 cursor-pointer"
-                  />
-                  <label htmlFor="saveToCatalogCheck" className="text-xs font-bold text-slate-700 cursor-pointer select-none flex items-center gap-1.5">
-                    <BookmarkPlus size={14} className="text-amber-600" />
-                    <span>Simpan item ini sebagai produk baru ke katalog</span>
-                  </label>
-                </div>
+                {isOwner && (
+                  <div className="sm:col-span-2 pt-1 pb-1 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        id="saveToCatalogCheck"
+                        checked={saveToCatalog}
+                        onChange={(e) => setSaveToCatalog(e.target.checked)}
+                        className="w-4 h-4 rounded text-amber-600 focus:ring-amber-500 border-slate-300 cursor-pointer"
+                      />
+                      <label htmlFor="saveToCatalogCheck" className="text-xs font-bold text-slate-700 cursor-pointer select-none flex items-center gap-1.5">
+                        <BookmarkPlus size={14} className="text-amber-600" />
+                        <span>Simpan item ini sebagai produk baru ke katalog (stok awal 0)</span>
+                      </label>
+                    </div>
+                    {saveToCatalog && (
+                      <div>
+                        <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 block mb-1">
+                          HPP / Harga Modal Awal (Rp, opsional)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          placeholder="0 (atau masukkan HPP modal sebenarnya)"
+                          value={customCatalogHpp}
+                          onChange={(e) => setCustomCatalogHpp(e.target.value)}
+                          className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-amber-500"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Total & Action Buttons */}

@@ -37,7 +37,9 @@ export default function ClockInModal({ isOpen, onClose, onSuccess }: ClockInModa
 
   // Live query active shifts to detect overlap
   const activeShifts = useLiveQuery(() => ShiftService.getActiveShifts(), []);
-  const currentDeviceShift = activeShifts?.find(s => s.deviceId === deviceId);
+  const currentDeviceShift = activeShifts?.find(
+    s => s.deviceId === deviceId || (s.deviceIds && s.deviceIds.includes(deviceId))
+  );
   const currentUserShift = activeShifts?.find(s => s.userId === currentUser?.userId);
   const hasOverlap = !!currentDeviceShift || !!currentUserShift;
   useEffect(() => {
@@ -52,17 +54,24 @@ export default function ClockInModal({ isOpen, onClose, onSuccess }: ClockInModa
 
   const handleClockIn = async () => {
     if (!currentUser) return;
+    const bills = Number(startingCashBills) || 0;
+    const coins = Number(startingCashCoins) || 0;
+    if (!Number.isFinite(bills) || bills < 0 || !Number.isFinite(coins) || coins < 0) {
+      setErrorMsg('Modal uang lembaran dan koin tidak boleh bernilai negatif.');
+      return;
+    }
+
     setErrorMsg('');
     setIsLoading(true);
 
     try {
-      const totalStartingCash = (Number(startingCashBills) || 0) + (Number(startingCashCoins) || 0);
+      const totalStartingCash = bills + coins;
       const shiftId = await ShiftService.openShift({
         userId: currentUser.userId,
         deviceId,
         startingCash: totalStartingCash,
-        startingCashBills: Number(startingCashBills) || 0,
-        startingCashCoins: Number(startingCashCoins) || 0,
+        startingCashBills: bills,
+        startingCashCoins: coins,
         notes: notes.trim()
       });
 
@@ -201,6 +210,7 @@ export default function ClockInModal({ isOpen, onClose, onSuccess }: ClockInModa
                 </span>
                 <input
                   type="number"
+                  min="0"
                   value={startingCashBills ?? ''}
                   onChange={(e) => setStartingCashBills(e.target.value)}
                   placeholder="0"
@@ -218,6 +228,7 @@ export default function ClockInModal({ isOpen, onClose, onSuccess }: ClockInModa
                 </span>
                 <input
                   type="number"
+                  min="0"
                   value={startingCashCoins ?? ''}
                   onChange={(e) => setStartingCashCoins(e.target.value)}
                   placeholder="0"

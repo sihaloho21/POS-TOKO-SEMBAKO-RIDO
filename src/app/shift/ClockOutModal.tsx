@@ -131,8 +131,8 @@ export default function ClockOutModal({ isOpen, shiftId, onClose, onSuccess }: C
   const handleConfirmClose = async () => {
     setErrorMsg('');
 
-    if (actualCashInput.trim() === '') {
-      setErrorMsg('Masukkan jumlah uang fisik aktual di laci.');
+    if (actualCashInput.trim() === '' || !Number.isFinite(actualCashNum) || actualCashNum < 0) {
+      setErrorMsg('Masukkan jumlah uang fisik aktual di laci yang valid (tidak negatif).');
       return;
     }
 
@@ -148,22 +148,16 @@ export default function ClockOutModal({ isOpen, shiftId, onClose, onSuccess }: C
 
     setIsSubmitting(true);
     try {
-      let approvedOwnerName: string | undefined = undefined;
-
       if (requiresOwnerApproval) {
-        const owner = await db.users.filter(u => u.role === 'OWNER' && u.pinHash === ownerPin.trim()).first();
-        if (!owner) {
-          throw new Error('PIN Owner salah! Otorisasi selisih ditolak.');
-        }
-        approvedOwnerName = owner.name;
+        await useAuthStore.getState().verifyRolePin(['OWNER'], ownerPin.trim(), 'shift_clockout');
       }
 
       const updatedShift = await ShiftService.clockOut({
         shiftId: targetShift.shiftId,
+        callerUserId: currentUser?.userId || targetShift.userId,
         actualCash: actualCashNum,
         discrepancyReason: discrepancyReason.trim(),
         ownerPinApproval: ownerPin.trim(),
-        approvedByOwner: approvedOwnerName,
         endNotes: endNotes.trim(),
         currentDeviceId: deviceId,
         cashDenominations: Object.keys(cashDenominations).length > 0 ? cashDenominations : undefined
@@ -398,6 +392,7 @@ export default function ClockOutModal({ isOpen, shiftId, onClose, onSuccess }: C
                       <span className="absolute left-3 top-1/2 -translate-y-1/2 font-bold text-slate-400 text-sm">Rp</span>
                       <input
                         type="number"
+                        min="0"
                         autoFocus
                         placeholder="0"
                         value={actualCashInput ?? ''}

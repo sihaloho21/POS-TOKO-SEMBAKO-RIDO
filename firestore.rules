@@ -1,42 +1,686 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Toko Sembako Riama - Multi-device Realtime Cloud Rules
-    // Global allow for store operations
+    // Global Default Deny
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
     }
 
-    match /users/{userId} { allow read, write: if true; }
-    match /products/{productId} { allow read, write: if true; }
-    match /productCosts/{productId} { allow read, write: if true; }
-    match /customers/{customerId} { allow read, write: if true; }
-    match /transactions/{transactionId} { allow read, write: if true; }
-    match /TRANSACTION/{id} { allow read, write: if true; }
-    match /TRANSACTIONS/{id} { allow read, write: if true; }
-    match /transaction/{id} { allow read, write: if true; }
-    match /financeEvents/{eventId} { allow read, write: if true; }
-    match /stockMovements/{movementId} { allow read, write: if true; }
-    match /auditLogs/{auditId} { allow read, write: if true; }
-    match /bundles/{id} { allow read, write: if true; }
-    match /suppliers/{id} { allow read, write: if true; }
-    match /receivables/{id} { allow read, write: if true; }
-    match /receivablePayments/{id} { allow read, write: if true; }
-    match /purchases/{id} { allow read, write: if true; }
-    match /payLaterBills/{id} { allow read, write: if true; }
-    match /payLaterInstallments/{id} { allow read, write: if true; }
-    match /conflicts/{id} { allow read, write: if true; }
-    match /notifications/{id} { allow read, write: if true; }
-    match /shifts/{id} { allow read, write: if true; }
-    match /stockOpnames/{id} { allow read, write: if true; }
-    match /digitalServices/{id} { allow read, write: if true; }
-    match /loyaltyEvents/{id} { allow read, write: if true; }
-    match /payrolls/{id} { allow read, write: if true; }
-    match /bonusCategories/{id} { allow read, write: if true; }
-    match /prepOrders/{id} { allow read, write: if true; }
-    match /consignmentItems/{id} { allow read, write: if true; }
-    match /consignmentArrivals/{id} { allow read, write: if true; }
-    match /consignmentSettlements/{id} { allow read, write: if true; }
-    match /settings/{id} { allow read, write: if true; }
+    // ==================== GLOBAL HELPERS ====================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // Reject anonymous accounts and require verified authentication
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedOwnerEmail() {
+      return isVerifiedEmail()
+        && request.auth.token.email.lower() in ['ridohaloho1@gmail.com', 'ridohaloho@gmail.com'];
+    }
+
+    function hasUserDoc() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isOwner() {
+      return isBootstrappedOwnerEmail()
+        || (hasUserDoc()
+            && getUserData().role == 'OWNER'
+            && getUserData().status == 'ACTIVE');
+    }
+
+    function isKasir() {
+      return hasUserDoc()
+        && getUserData().role in ['KASIR', 'MANAGER', 'WAREHOUSE']
+        && getUserData().status == 'ACTIVE';
+    }
+
+    function isStaff() {
+      return isOwner() || isKasir();
+    }
+
+    // ==================== ENTITY VALIDATION HELPERS ====================
+    function isValidUser(data) {
+      return data is map
+        && data.keys().hasAll(['userId', 'name', 'role', 'status'])
+        && isValidId(data.userId)
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 256
+        && data.role in ['OWNER', 'KASIR', 'MANAGER', 'WAREHOUSE']
+        && data.status in ['ACTIVE', 'INACTIVE']
+        && (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 256))
+        && (!('pinHash' in data) || data.pinHash == null || (data.pinHash is string && data.pinHash.size() <= 256));
+    }
+
+    function isValidProduct(data) {
+      return data is map
+        && data.keys().hasAll(['productId', 'name', 'productType', 'normalPrice', 'status'])
+        && isValidId(data.productId)
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 256
+        && data.productType in ['SEMBAKO', 'FISH', 'FRUIT', 'SIDE_PRODUCT', 'DIGITAL', 'BUNDLE', 'PACKAGE']
+        && data.normalPrice is number && data.normalPrice >= 0
+        && data.status in ['ACTIVE', 'INACTIVE']
+        && (!('stock' in data) || data.stock == null || data.stock is number)
+        && (!('hpp' in data) || data.hpp == null || (data.hpp is number && data.hpp >= 0))
+        && (!('baseUnit' in data) || data.baseUnit == null || (data.baseUnit is string && data.baseUnit.size() <= 32))
+        && (!('barcode' in data) || data.barcode == null || (data.barcode is string && data.barcode.size() <= 128))
+        && (!('sku' in data) || data.sku == null || (data.sku is string && data.sku.size() <= 128))
+        && (!('saleUnits' in data) || data.saleUnits == null || (data.saleUnits is list && data.saleUnits.size() <= 50))
+        && (!('conversionRules' in data) || data.conversionRules == null || (data.conversionRules is list && data.conversionRules.size() <= 50))
+        && (!('qtyPriceTiers' in data) || data.qtyPriceTiers == null || (data.qtyPriceTiers is list && data.qtyPriceTiers.size() <= 50));
+    }
+
+    function isValidProductCost(data) {
+      return data is map
+        && data.keys().hasAll(['productId', 'hpp'])
+        && isValidId(data.productId)
+        && data.hpp is number && data.hpp >= 0;
+    }
+
+    function isValidBundle(data) {
+      return data is map
+        && data.keys().hasAll(['bundleId', 'name', 'price', 'status'])
+        && isValidId(data.bundleId)
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 256
+        && data.price is number && data.price >= 0
+        && data.status in ['ACTIVE', 'INACTIVE']
+        && (!('components' in data) || (data.components is list && data.components.size() <= 100));
+    }
+
+    function isValidCustomer(data) {
+      return data is map
+        && data.keys().hasAll(['customerId', 'name', 'isReseller', 'status'])
+        && isValidId(data.customerId)
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 256
+        && data.isReseller is bool
+        && data.status in ['ACTIVE', 'INACTIVE']
+        && (!('loyaltyPoints' in data) || data.loyaltyPoints == null || (data.loyaltyPoints is number && data.loyaltyPoints >= 0))
+        && (!('creditLimit' in data) || data.creditLimit == null || (data.creditLimit is number && data.creditLimit >= 0));
+    }
+
+    function isValidSupplier(data) {
+      return data is map
+        && data.keys().hasAll(['supplierId', 'name', 'status'])
+        && isValidId(data.supplierId)
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 256
+        && data.status in ['ACTIVE', 'INACTIVE'];
+    }
+
+    function isValidTransaction(data) {
+      return data is map
+        && data.keys().hasAll(['transactionId', 'receiptNumber', 'type', 'status', 'total', 'cashierId', 'shiftId', 'clientTimestamp'])
+        && isValidId(data.transactionId)
+        && data.receiptNumber is string && data.receiptNumber.size() > 0 && data.receiptNumber.size() <= 64
+        && data.type in ['SALE', 'GAJIAN', 'RETURN', 'VOID', 'DIGITAL_SERVICE']
+        && data.status in ['COMPLETED', 'PENDING', 'VOIDED', 'CANCELLED', 'HOLD', 'approval_pending']
+        && data.total is number && data.total >= 0
+        && (!('subtotal' in data) || data.subtotal == null || (data.subtotal is number && data.subtotal >= 0))
+        && (!('discount' in data) || data.discount == null || (data.discount is number && data.discount >= 0))
+        && data.cashierId is string && data.cashierId.size() > 0 && data.cashierId.size() <= 128
+        && data.shiftId is string && data.shiftId.size() > 0 && data.shiftId.size() <= 128
+        && data.clientTimestamp is string && data.clientTimestamp.size() <= 64
+        && (!('items' in data) || (data.items is list && data.items.size() <= 500));
+    }
+
+    function isValidReceivable(data) {
+      return data is map
+        && data.keys().hasAll(['receivableId', 'transactionId', 'customerId', 'totalAmount', 'status'])
+        && isValidId(data.receivableId)
+        && data.transactionId is string && data.transactionId.size() > 0 && data.transactionId.size() <= 128
+        && data.customerId is string && data.customerId.size() > 0 && data.customerId.size() <= 128
+        && data.totalAmount is number && data.totalAmount > 0
+        && (!('paidAmount' in data) || (data.paidAmount is number && data.paidAmount >= 0))
+        && (!('remainingAmount' in data) || (data.remainingAmount is number && data.remainingAmount >= 0))
+        && data.status in ['OPEN', 'PARTIAL', 'PAID', 'OVERDUE', 'VOIDED'];
+    }
+
+    function isValidReceivablePayment(data) {
+      return data is map
+        && data.keys().hasAll(['paymentId', 'receivableId', 'amount', 'paymentMethodId', 'moneyStorageId', 'userId', 'timestamp'])
+        && isValidId(data.paymentId)
+        && data.receivableId is string && data.receivableId.size() > 0 && data.receivableId.size() <= 128
+        && data.amount is number && data.amount > 0
+        && data.paymentMethodId is string && data.paymentMethodId.size() <= 64
+        && data.moneyStorageId in ['WARUNG', 'IKAN', 'UANG_DIGITAL', 'BUAH']
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128
+        && data.timestamp is string && data.timestamp.size() <= 64;
+    }
+
+    function isValidPurchase(data) {
+      return data is map
+        && data.keys().hasAll(['purchaseId', 'supplierId', 'total', 'status'])
+        && isValidId(data.purchaseId)
+        && data.supplierId is string && data.supplierId.size() > 0 && data.supplierId.size() <= 128
+        && data.total is number && data.total >= 0
+        && data.status in ['DRAFT', 'CONFIRMED', 'PAID', 'CANCELLED', 'PAYABLE']
+        && (!('items' in data) || (data.items is list && data.items.size() <= 500));
+    }
+
+    function isValidSupplierReturn(data) {
+      return data is map
+        && data.keys().hasAll(['returnId', 'supplierId', 'totalRefundAmount', 'timestamp'])
+        && isValidId(data.returnId)
+        && (!('purchaseId' in data) || data.purchaseId == null || (data.purchaseId is string && data.purchaseId.size() <= 128))
+        && data.supplierId is string && data.supplierId.size() > 0 && data.supplierId.size() <= 128
+        && data.totalRefundAmount is number && data.totalRefundAmount >= 0
+        && data.timestamp is string && data.timestamp.size() <= 64;
+    }
+
+    function isValidPayLaterBill(data) {
+      return data is map
+        && data.keys().hasAll(['billId', 'purchaseId', 'supplierId', 'totalAmount', 'status'])
+        && isValidId(data.billId)
+        && data.purchaseId is string && data.purchaseId.size() > 0 && data.purchaseId.size() <= 128
+        && data.supplierId is string && data.supplierId.size() > 0 && data.supplierId.size() <= 128
+        && data.totalAmount is number && data.totalAmount >= 0
+        && data.status in ['ACTIVE', 'PAID', 'CANCELLED'];
+    }
+
+    function isValidPayLaterInstallment(data) {
+      return data is map
+        && data.keys().hasAll(['installmentId', 'billId', 'amount', 'dueDate', 'status'])
+        && isValidId(data.installmentId)
+        && data.billId is string && data.billId.size() > 0 && data.billId.size() <= 128
+        && data.amount is number && data.amount >= 0
+        && data.dueDate is string && data.dueDate.size() <= 64
+        && data.status in ['PENDING', 'PAID'];
+    }
+
+    function isValidFinanceEvent(data) {
+      return data is map
+        && data.keys().hasAll(['financeEventId', 'amount', 'storageId', 'direction', 'timestamp'])
+        && isValidId(data.financeEventId)
+        && data.amount is number && data.amount > 0
+        && data.storageId in ['WARUNG', 'IKAN', 'UANG_DIGITAL', 'BUAH']
+        && data.direction in ['IN', 'OUT']
+        && data.timestamp is string && data.timestamp.size() <= 64
+        && (!('userId' in data) || (data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128))
+        && (!('serverTimestamp' in data) || data.serverTimestamp == null || data.serverTimestamp == request.time);
+    }
+
+    function isValidStockMovement(data) {
+      return data is map
+        && data.keys().hasAll(['stockMovementId', 'productId', 'movementType', 'baseQty'])
+        && isValidId(data.stockMovementId)
+        && data.productId is string && data.productId.size() > 0 && data.productId.size() <= 128
+        && data.movementType is string && data.movementType.size() > 0 && data.movementType.size() <= 64
+        && data.baseQty is number
+        && (!('serverTimestamp' in data) || data.serverTimestamp == null || data.serverTimestamp == request.time);
+    }
+
+    function isValidAuditLog(data) {
+      return data is map
+        && data.keys().hasAll(['auditId', 'userId', 'action', 'module', 'timestamp'])
+        && isValidId(data.auditId)
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128
+        && data.action is string && data.action.size() > 0 && data.action.size() <= 128
+        && data.module is string && data.module.size() > 0 && data.module.size() <= 128
+        && data.timestamp is string && data.timestamp.size() <= 64;
+    }
+
+    function isValidConflict(data) {
+      return data is map
+        && data.keys().hasAll(['conflictId', 'type', 'status', 'timestamp'])
+        && isValidId(data.conflictId)
+        && data.type is string && data.type.size() <= 64
+        && data.status in ['PENDING', 'RESOLVED', 'REJECTED']
+        && data.timestamp is string && data.timestamp.size() <= 64;
+    }
+
+    function isValidNotification(data) {
+      return data is map
+        && data.keys().hasAll(['notificationId', 'severity', 'message', 'isRead', 'createdAt'])
+        && isValidId(data.notificationId)
+        && data.severity in ['URGENT', 'WARNING', 'INFO']
+        && data.message is string && data.message.size() <= 1024
+        && data.isRead is bool
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidShift(data) {
+      return data is map
+        && data.keys().hasAll(['shiftId', 'userId', 'status', 'startingCash', 'startTime'])
+        && isValidId(data.shiftId)
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128
+        && data.status in ['OPEN', 'CLOSED']
+        && data.startingCash is number && data.startingCash >= 0
+        && data.startTime is string && data.startTime.size() <= 64;
+    }
+
+    function isValidStockOpname(data) {
+      return data is map
+        && data.keys().hasAll(['opnameId', 'status', 'createdAt'])
+        && isValidId(data.opnameId)
+        && data.status in ['DRAFT', 'FINALIZING', 'COMPLETED']
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidDigitalService(data) {
+      return data is map
+        && data.keys().hasAll(['serviceId', 'serviceType', 'principal', 'fee', 'total', 'status'])
+        && isValidId(data.serviceId)
+        && data.serviceType in ['PULSA', 'PAKET_DATA', 'TOKEN_LISTRIK', 'TOPUP', 'TRANSFER', 'TARIK_TUNAI']
+        && data.principal is number && data.principal > 0
+        && data.fee is number && data.fee >= 0
+        && data.total is number && data.total >= 0
+        && data.status in ['PENDING', 'SUCCESS', 'FAILED'];
+    }
+
+    function isValidLoyaltyEvent(data) {
+      return data is map
+        && data.keys().hasAll(['loyaltyEventId', 'customerId', 'type', 'points', 'timestamp'])
+        && isValidId(data.loyaltyEventId)
+        && data.customerId is string && data.customerId.size() > 0 && data.customerId.size() <= 128
+        && data.type in ['EARN', 'REDEEM', 'REVERSAL']
+        && data.points is number
+        && data.timestamp is string && data.timestamp.size() <= 64
+        && (!('referenceType' in data) || data.referenceType in ['TRANSACTION', 'REDEEM', 'ADJUSTMENT']);
+    }
+
+    function isValidPayroll(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'employeeName', 'periodMonth', 'periodYear', 'totalAmount', 'paymentMethod'])
+        && isValidId(data.id)
+        && data.employeeName is string && data.employeeName.size() > 0 && data.employeeName.size() <= 256
+        && data.periodMonth is number && data.periodMonth >= 1 && data.periodMonth <= 12
+        && data.periodYear is number && data.periodYear >= 2020 && data.periodYear <= 2100
+        && data.totalAmount is number && data.totalAmount >= 0
+        && data.paymentMethod in ['CASH_WARUNG', 'CASH_IKAN', 'TRANSFER', 'DIGITAL'];
+    }
+
+    function isValidBonusCategory(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'name', 'isActive'])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 128
+        && data.isActive is bool;
+    }
+
+    function isValidPrepOrder(data) {
+      return data is map
+        && data.keys().hasAll(['orderId', 'orderNumber', 'customerName', 'scheduledDate', 'status'])
+        && isValidId(data.orderId)
+        && data.orderNumber is string && data.orderNumber.size() > 0 && data.orderNumber.size() <= 64
+        && data.customerName is string && data.customerName.size() > 0 && data.customerName.size() <= 256
+        && data.scheduledDate is string && data.scheduledDate.size() <= 32
+        && data.status in ['PENDING', 'IN_PROGRESS', 'READY', 'COMPLETED', 'CANCELLED'];
+    }
+
+    function isValidConsignmentItem(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'name', 'supplierId', 'costPrice', 'salePrice', 'currentStock', 'totalSold', 'status'])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 256
+        && data.supplierId is string && data.supplierId.size() > 0 && data.supplierId.size() <= 128
+        && data.costPrice is number && data.costPrice >= 0
+        && data.salePrice is number && data.salePrice >= 0
+        && data.currentStock is number && data.currentStock >= 0
+        && data.totalSold is number && data.totalSold >= 0
+        && data.status in ['ACTIVE', 'INACTIVE'];
+    }
+
+    function isValidConsignmentArrival(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'itemId', 'qty', 'timestamp'])
+        && isValidId(data.id)
+        && data.itemId is string && data.itemId.size() > 0 && data.itemId.size() <= 128
+        && data.qty is number && data.qty > 0
+        && data.timestamp is string && data.timestamp.size() <= 64;
+    }
+
+    function isValidConsignmentSettlement(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'itemId', 'soldQty', 'totalPayment', 'timestamp'])
+        && isValidId(data.id)
+        && data.itemId is string && data.itemId.size() > 0 && data.itemId.size() <= 128
+        && data.soldQty is number && data.soldQty >= 0
+        && data.totalPayment is number && data.totalPayment >= 0
+        && data.timestamp is string && data.timestamp.size() <= 64;
+    }
+
+    function isValidPaymentMethod(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'name', 'type', 'status'])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 128
+        && data.type in ['CASH', 'QRIS', 'CARD', 'TRANSFER']
+        && data.status in ['ACTIVE', 'INACTIVE']
+        && (!('mdrPercent' in data) || (data.mdrPercent is number && data.mdrPercent >= 0 && data.mdrPercent <= 100));
+    }
+
+    // ==================== COLLECTION RULES ====================
+
+    // 1. USERS
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner() || (isSignedIn() && request.auth.uid == userId));
+      allow list: if isOwner();
+      allow create: if isValidId(userId)
+        && isValidUser(incoming())
+        && (isOwner()
+            || (isBootstrappedOwnerEmail() && userId == request.auth.uid && incoming().role == 'OWNER'));
+      allow update: if isValidId(userId)
+        && isValidUser(incoming())
+        && (!('userId' in existing()) || incoming().userId == existing().userId)
+        && (isOwner()
+            || (isSignedIn()
+                && request.auth.uid == userId
+                && incoming().role == existing().role
+                && incoming().status == existing().status));
+      allow delete: if isValidId(userId) && isOwner() && userId != request.auth.uid;
+    }
+
+    // 2. PRODUCTS
+    match /products/{productId} {
+      allow get: if isValidId(productId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(productId) && isOwner() && isValidProduct(incoming());
+      allow update: if isValidId(productId)
+        && isValidProduct(incoming())
+        && (isOwner()
+            || (isKasir()
+                && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt', 'syncStatus', 'serverTimestamp'])));
+      allow delete: if isValidId(productId) && isOwner();
+    }
+
+    // 3. PRODUCT COSTS (OWNER ONLY - HPP Leak Guard)
+    match /productCosts/{productId} {
+      allow get: if isValidId(productId) && isOwner();
+      allow list: if isOwner();
+      allow create, update: if isValidId(productId) && isOwner() && isValidProductCost(incoming());
+      allow delete: if isValidId(productId) && isOwner();
+    }
+
+    // 4. BUNDLES
+    match /bundles/{bundleId} {
+      allow get: if isValidId(bundleId) && isStaff();
+      allow list: if isStaff();
+      allow create, update: if isValidId(bundleId) && isOwner() && isValidBundle(incoming());
+      allow delete: if isValidId(bundleId) && isOwner();
+    }
+
+    // 5. CUSTOMERS
+    match /customers/{customerId} {
+      allow get: if isValidId(customerId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(customerId) && isStaff() && isValidCustomer(incoming());
+      allow update: if isValidId(customerId)
+        && isValidCustomer(incoming())
+        && (isOwner()
+            || (isKasir()
+                && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'address', 'notes', 'loyaltyPoints', 'updatedAt', 'syncStatus', 'serverTimestamp'])));
+      allow delete: if isValidId(customerId) && isOwner();
+    }
+
+    // 6. SUPPLIERS
+    match /suppliers/{supplierId} {
+      allow get: if isValidId(supplierId) && isStaff();
+      allow list: if isStaff();
+      allow create, update: if isValidId(supplierId) && isOwner() && isValidSupplier(incoming());
+      allow delete: if isValidId(supplierId) && isOwner();
+    }
+
+    // 7. TRANSACTIONS (Append-Only & Ghost-Sale Guard)
+    match /transactions/{txId} {
+      allow get: if isValidId(txId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(txId)
+        && isStaff()
+        && isValidTransaction(incoming())
+        && exists(/databases/$(database)/documents/shifts/$(incoming().shiftId));
+      allow update: if isValidId(txId)
+        && isStaff()
+        && isValidTransaction(incoming())
+        && incoming().transactionId == existing().transactionId
+        && incoming().total == existing().total
+        && incoming().subtotal == existing().subtotal
+        && incoming().discount == existing().discount
+        && incoming().clientTimestamp == existing().clientTimestamp
+        && incoming().cashierId == existing().cashierId
+        && incoming().items == existing().items
+        && (
+          (existing().status == 'HOLD' && incoming().status in ['COMPLETED', 'CANCELLED'])
+          || (existing().status == 'COMPLETED' && incoming().status == 'approval_pending'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvalStatus', 'voidReason', 'voidRequestedBy', 'voidRequestedAt', 'voidActionType', 'updatedAt', 'syncStatus', 'serverTimestamp']))
+          || (isOwner() && existing().status in ['COMPLETED', 'approval_pending'] && incoming().status in ['VOIDED', 'CANCELLED', 'COMPLETED'])
+          || (isOwner() && existing().status == 'VOIDED' && incoming().status == 'VOIDED')
+        );
+      allow delete: if isValidId(txId) && isOwner();
+    }
+
+    // 8. RECEIVABLES & PAYMENTS (Owner-Only Delete)
+    match /receivables/{receivableId} {
+      allow get: if isValidId(receivableId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(receivableId) && isStaff() && isValidReceivable(incoming());
+      allow update: if isValidId(receivableId)
+        && isValidReceivable(incoming())
+        && incoming().receivableId == existing().receivableId
+        && incoming().totalAmount == existing().totalAmount
+        && (isOwner()
+            || (isKasir()
+                && incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount', 'remainingAmount', 'status', 'updatedAt', 'syncStatus', 'serverTimestamp'])));
+      allow delete: if isValidId(receivableId) && isOwner();
+    }
+
+    match /receivablePayments/{paymentId} {
+      allow get: if isValidId(paymentId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(paymentId) && isStaff() && isValidReceivablePayment(incoming());
+      allow update: if false;
+      allow delete: if isValidId(paymentId) && isOwner();
+    }
+
+    // 9. PURCHASES, SUPPLIER RETURNS & PAYLATER (Owner Only)
+    match /purchases/{purchaseId} {
+      allow get: if isValidId(purchaseId) && isOwner();
+      allow list: if isOwner();
+      allow create, update: if isValidId(purchaseId) && isOwner() && isValidPurchase(incoming());
+      allow delete: if isValidId(purchaseId) && isOwner();
+    }
+
+    match /supplierReturns/{returnId} {
+      allow get: if isValidId(returnId) && isOwner();
+      allow list: if isOwner();
+      allow create: if isValidId(returnId) && isOwner() && isValidSupplierReturn(incoming());
+      allow update: if false;
+      allow delete: if isValidId(returnId) && isOwner();
+    }
+
+    match /payLaterBills/{billId} {
+      allow get: if isValidId(billId) && isOwner();
+      allow list: if isOwner();
+      allow create, update: if isValidId(billId) && isOwner() && isValidPayLaterBill(incoming());
+      allow delete: if isValidId(billId) && isOwner();
+    }
+
+    match /payLaterInstallments/{installmentId} {
+      allow get: if isValidId(installmentId) && isOwner();
+      allow list: if isOwner();
+      allow create, update: if isValidId(installmentId) && isOwner() && isValidPayLaterInstallment(incoming());
+      allow delete: if isValidId(installmentId) && isOwner();
+    }
+
+    // 10. APPEND-ONLY LEDGERS (Finance, Stock Movements, Audit Logs; Owner-Only Reset Delete)
+    match /financeEvents/{eventId} {
+      allow get: if isValidId(eventId) && isOwner();
+      allow list: if isOwner();
+      allow create: if isValidId(eventId) && isStaff() && isValidFinanceEvent(incoming());
+      allow update: if false;
+      allow delete: if isValidId(eventId) && isOwner();
+    }
+
+    match /stockMovements/{movementId} {
+      allow get: if isValidId(movementId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(movementId)
+        && isStaff()
+        && isValidStockMovement(incoming())
+        && (exists(/databases/$(database)/documents/products/$(incoming().productId))
+            || exists(/databases/$(database)/documents/bundles/$(incoming().productId)));
+      allow update: if false;
+      allow delete: if isValidId(movementId) && isOwner();
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isOwner();
+      allow list: if isOwner();
+      allow create: if isValidId(logId) && isStaff() && isValidAuditLog(incoming());
+      allow update: if false;
+      allow delete: if isValidId(logId) && isOwner();
+    }
+
+    // 11. CONFLICTS & NOTIFICATIONS
+    match /conflicts/{conflictId} {
+      allow get: if isValidId(conflictId) && isOwner();
+      allow list: if isOwner();
+      allow create: if isValidId(conflictId) && isStaff() && isValidConflict(incoming());
+      allow update: if isValidId(conflictId) && isOwner() && isValidConflict(incoming());
+      allow delete: if isValidId(conflictId) && isOwner();
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(notificationId) && isStaff() && isValidNotification(incoming());
+      allow update: if isValidId(notificationId)
+        && isStaff()
+        && isValidNotification(incoming())
+        && (isOwner() || incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt', 'syncStatus', 'serverTimestamp']));
+      allow delete: if isValidId(notificationId) && isOwner();
+    }
+
+    // 12. SHIFTS & STOCK OPNAMES
+    match /shifts/{shiftId} {
+      allow get: if isValidId(shiftId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(shiftId) && isStaff() && isValidShift(incoming());
+      allow update: if isValidId(shiftId)
+        && isValidShift(incoming())
+        && incoming().shiftId == existing().shiftId
+        && incoming().startingCash == existing().startingCash
+        && (isOwner()
+            || (isKasir()
+                && existing().status == 'OPEN'
+                && incoming().status == 'CLOSED'
+                && existing().userId == incoming().userId));
+      allow delete: if isValidId(shiftId) && isOwner();
+    }
+
+    match /stockOpnames/{opnameId} {
+      allow get: if isValidId(opnameId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(opnameId) && isStaff() && isValidStockOpname(incoming());
+      allow update: if isValidId(opnameId) && isOwner() && isValidStockOpname(incoming());
+      allow delete: if isValidId(opnameId) && isOwner();
+    }
+
+    // 13. DIGITAL SERVICES & LOYALTY EVENTS
+    match /digitalServices/{serviceId} {
+      allow get: if isValidId(serviceId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(serviceId) && isStaff() && isValidDigitalService(incoming());
+      allow update: if isValidId(serviceId) && isOwner() && isValidDigitalService(incoming());
+      allow delete: if isValidId(serviceId) && isOwner();
+    }
+
+    match /loyaltyEvents/{loyaltyEventId} {
+      allow get: if isValidId(loyaltyEventId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(loyaltyEventId)
+        && isStaff()
+        && isValidLoyaltyEvent(incoming())
+        && (isOwner() || (incoming().points >= -10000 && incoming().points <= 10000 && (!('referenceType' in incoming()) || incoming().referenceType != 'ADJUSTMENT')));
+      allow update: if false;
+      allow delete: if isValidId(loyaltyEventId) && isOwner();
+    }
+
+    // 14. PAYROLLS & BONUS CATEGORIES (Owner Only)
+    match /payrolls/{payrollId} {
+      allow get: if isValidId(payrollId) && isOwner();
+      allow list: if isOwner();
+      allow create, update: if isValidId(payrollId) && isOwner() && isValidPayroll(incoming());
+      allow delete: if isValidId(payrollId) && isOwner();
+    }
+
+    match /bonusCategories/{categoryId} {
+      allow get: if isValidId(categoryId) && isOwner();
+      allow list: if isOwner();
+      allow create, update: if isValidId(categoryId) && isOwner() && isValidBonusCategory(incoming());
+      allow delete: if isValidId(categoryId) && isOwner();
+    }
+
+    // 15. PREP ORDERS
+    match /prepOrders/{orderId} {
+      allow get: if isValidId(orderId) && isStaff();
+      allow list: if isStaff();
+      allow create, update: if isValidId(orderId) && isStaff() && isValidPrepOrder(incoming());
+      allow delete: if isValidId(orderId) && isOwner();
+    }
+
+    // 16. CONSIGNMENT
+    match /consignmentItems/{itemId} {
+      allow get: if isValidId(itemId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isValidId(itemId) && isOwner() && isValidConsignmentItem(incoming());
+      allow update: if isValidId(itemId)
+        && isValidConsignmentItem(incoming())
+        && (isOwner()
+            || (isKasir()
+                && incoming().diff(existing()).affectedKeys().hasOnly(['currentStock', 'totalSold', 'updatedAt', 'syncStatus', 'serverTimestamp'])));
+      allow delete: if isValidId(itemId) && isOwner();
+    }
+
+    match /consignmentArrivals/{arrivalId} {
+      allow get: if isValidId(arrivalId) && isOwner();
+      allow list: if isOwner();
+      allow create: if isValidId(arrivalId) && isOwner() && isValidConsignmentArrival(incoming());
+      allow update: if false;
+      allow delete: if isValidId(arrivalId) && isOwner();
+    }
+
+    match /consignmentSettlements/{settlementId} {
+      allow get: if isValidId(settlementId) && isOwner();
+      allow list: if isOwner();
+      allow create: if isValidId(settlementId) && isOwner() && isValidConsignmentSettlement(incoming());
+      allow update: if false;
+      allow delete: if isValidId(settlementId) && isOwner();
+    }
+
+    // 17. PAYMENT METHODS & SETTINGS
+    match /paymentMethods/{methodId} {
+      allow get: if isValidId(methodId) && isStaff();
+      allow list: if isStaff();
+      allow create, update: if isValidId(methodId) && isOwner() && isValidPaymentMethod(incoming());
+      allow delete: if isValidId(methodId) && isOwner();
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isStaff();
+      allow list: if isStaff();
+      allow create, update: if isValidId(settingId) && isOwner() && incoming() is map;
+      allow delete: if isValidId(settingId) && isOwner();
+    }
   }
 }

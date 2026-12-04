@@ -56,15 +56,29 @@ export default function ShiftReport({ shiftId }: ShiftReportProps) {
 
   const totalRevenue = shift.totalSales !== undefined 
     ? shift.totalSales 
-    : transactions.reduce((acc, tx) => acc + (tx.total || 0), 0);
+    : transactions.reduce((acc, tx) => (tx.type === 'RETURN' ? acc - (tx.total || 0) : acc + (tx.total || 0)), 0);
 
   const totalItems = transactions.reduce((acc, tx) => 
     acc + tx.items.reduce((sum, item) => sum + item.quantity, 0)
   , 0);
   
   const paymentBreakdown = shift.paymentBreakdown || transactions.reduce((acc, tx) => {
+    if (tx.type === 'RETURN') return acc;
+    const total = Number(tx.total || 0);
     const m = (tx.paymentMethodId || 'CASH').toUpperCase();
-    acc[m] = (acc[m] || 0) + (tx.total || 0);
+    const debt = Number(tx.remainingDebtAmount || 0);
+    if (tx.type === 'GAJIAN' && debt <= 0 && (tx.paidAmount === undefined || tx.paidAmount === 0)) {
+      acc['HUTANG'] = (acc['HUTANG'] || 0) + total;
+      return acc;
+    }
+    if (debt > 0 || tx.type === 'GAJIAN') {
+      const paidNow = Math.max(0, Number(tx.paidAmount ?? (total - debt)));
+      const debtPart = Math.max(0, debt || (total - paidNow));
+      if (debtPart > 0) acc['HUTANG'] = (acc['HUTANG'] || 0) + debtPart;
+      if (paidNow > 0) acc[m] = (acc[m] || 0) + paidNow;
+      return acc;
+    }
+    acc[m] = (acc[m] || 0) + total;
     return acc;
   }, {} as Record<string, number>);
 
@@ -78,9 +92,18 @@ export default function ShiftReport({ shiftId }: ShiftReportProps) {
     return acc;
   }, { WARUNG: 0, IKAN: 0, BUAH: 0, UANG_DIGITAL: 0 } as Record<string, number>);
 
+  const cashReturnsFallback = transactions.reduce((acc, tx) => {
+    const s = tx.moneyStorageId || 'WARUNG';
+    const isDrawer = s === 'WARUNG' || s === 'IKAN' || s === 'BUAH';
+    if (tx.type === 'RETURN' && (tx.paymentMethodId || 'CASH').toUpperCase() === 'CASH' && isDrawer) {
+      return acc + (tx.total || 0);
+    }
+    return acc;
+  }, 0);
+
   const cashIn = shift.cashIn ?? (shift.startingCash + (paymentBreakdown['CASH'] || 0));
   const cashOut = shift.cashOut ?? 0;
-  const expectedCash = shift.expectedCash ?? (shift.startingCash + (paymentBreakdown['CASH'] || 0) - cashOut);
+  const expectedCash = shift.expectedCash ?? (shift.startingCash + (paymentBreakdown['CASH'] || 0) - cashReturnsFallback - cashOut);
   const actualCash = shift.actualCash;
   const discrepancy = shift.discrepancy ?? (actualCash !== undefined ? actualCash - expectedCash : undefined);
 

@@ -32,8 +32,9 @@ export default function SecurityRuleAdvisorModal({
 
   if (!isOpen) return null;
 
-  const suggestion: SecurityRuleSuggestion = suggestProductDeleteSecurityRule();
   const diagnostic = errorContext ? diagnoseFirestorePermissionError(errorContext) : null;
+  const suggestion: SecurityRuleSuggestion =
+    diagnostic?.suggestedFix || suggestProductDeleteSecurityRule();
 
   const handleCopySnippet = () => {
     navigator.clipboard.writeText(suggestion.ruleStatement);

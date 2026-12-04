@@ -4,6 +4,8 @@ import { cloudSetDoc, cloudUpdateDoc, cloudDeleteDoc } from '../firestore-realti
 import type { Product } from '../types';
 import { AuditEngine } from '../audit-engine';
 import { StockService } from './stock-service';
+import { assertOwnerSession, assertSessionRole } from '../utils/security-guard';
+import { getLocalDateString } from '../utils/date-helper';
 import Papa from 'papaparse';
 
 export class ProductService {
@@ -65,22 +67,33 @@ export class ProductService {
           let failed = 0;
           for (const row of results.data as any[]) {
             try {
-              // Basic validation and formatting
+              const name = String(row.name || '').trim();
+              const normalPrice = Number(row.normalPrice);
+              const stock = Number(row.stock || 0);
+              const hpp = Number(row.hpp || 0);
+              const minimumStock = Number(row.minimumStock || 0);
+              const targetStock = Number(row.targetStock || 0);
+
+              if (!name) throw new Error('Nama produk wajib diisi');
+              if (!Number.isFinite(normalPrice) || normalPrice <= 0) throw new Error('Harga jual harus > 0');
+              if (!Number.isFinite(stock) || stock < 0) throw new Error('Stok tidak boleh negatif');
+              if (!Number.isFinite(hpp) || hpp < 0) throw new Error('HPP tidak valid');
+              if (stock > 0 && hpp <= 0) throw new Error('Stok awal > 0 wajib memiliki HPP > 0');
+
               const productData: Partial<Product> = {
                 ...row,
-                normalPrice: Number(row.normalPrice || 0),
-                stock: Number(row.stock || 0),
-                minimumStock: Number(row.minimumStock || 0),
-                targetStock: Number(row.targetStock || 0),
+                name,
+                barcode: row.barcode ? String(row.barcode).trim() : '',
+                sku: row.sku ? String(row.sku).trim() : '',
+                normalPrice,
+                stock,
+                minimumStock: Number.isFinite(minimumStock) && minimumStock >= 0 ? minimumStock : 0,
+                targetStock: Number.isFinite(targetStock) && targetStock >= 0 ? targetStock : 0,
                 priceAlertThreshold: row.priceAlertThreshold ? Number(row.priceAlertThreshold) : undefined,
                 status: row.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
                 tags: this.normalizeTags(row.tags)
               };
 
-              const hpp = Number(row.hpp || 0);
-              
-              if (!productData.name) throw new Error('Missing name');
-              
               await this.saveProduct(productData, hpp);
               success++;
             } catch (error) {
@@ -97,6 +110,62 @@ export class ProductService {
     });
   }
 
+  /**
+   * Validates that product barcode, SKU, and conversion unit barcodes do not duplicate or collide with existing products.
+   */
+  static async assertUniqueIdentifiers(params: {
+    productId: string;
+    barcode?: string;
+    sku?: string;
+    conversionRules?: Array<{ toUnit: string; barcode?: string }>;
+  }): Promise<void> {
+    const existingProducts = await db.products.toArray();
+    const normMainBarcode = (params.barcode || '').trim().toUpperCase();
+    const normSku = (params.sku || '').trim().toUpperCase();
+
+    const ownConversionBarcodes = new Set<string>();
+    for (const rule of params.conversionRules || []) {
+      const rb = (rule.barcode || '').trim().toUpperCase();
+      if (!rb) continue;
+      if (normMainBarcode && rb === normMainBarcode) {
+        throw new Error(`Barcode satuan "${rule.barcode}" sama dengan barcode utama produk ini.`);
+      }
+      if (ownConversionBarcodes.has(rb)) {
+        throw new Error(`Barcode satuan "${rule.barcode}" duplikat di dalam aturan konversi produk ini.`);
+      }
+      ownConversionBarcodes.add(rb);
+    }
+
+    for (const existing of existingProducts) {
+      if (existing.productId === params.productId) continue;
+
+      const existingBarcode = (existing.barcode || '').trim().toUpperCase();
+      const existingSku = (existing.sku || '').trim().toUpperCase();
+
+      if (normMainBarcode && existingBarcode && existingBarcode === normMainBarcode) {
+        throw new Error(`Barcode "${params.barcode}" sudah digunakan oleh produk "${existing.name}".`);
+      }
+      if (normSku && existingSku && existingSku === normSku) {
+        throw new Error(`SKU "${params.sku}" sudah digunakan oleh produk "${existing.name}".`);
+      }
+
+      for (const otherRule of existing.conversionRules || []) {
+        const otherRb = (otherRule.barcode || '').trim().toUpperCase();
+        if (!otherRb) continue;
+        if (normMainBarcode && otherRb === normMainBarcode) {
+          throw new Error(`Barcode "${params.barcode}" sudah digunakan oleh satuan "${otherRule.toUnit}" pada produk "${existing.name}".`);
+        }
+        if (ownConversionBarcodes.has(otherRb)) {
+          throw new Error(`Barcode satuan "${otherRule.barcode}" sudah digunakan oleh produk "${existing.name}".`);
+        }
+      }
+
+      if (existingBarcode && ownConversionBarcodes.has(existingBarcode)) {
+        throw new Error(`Barcode satuan "${existing.barcode}" bentrok dengan barcode utama produk "${existing.name}".`);
+      }
+    }
+  }
+
   static async saveProduct(formData: Partial<Product>, hpp?: number): Promise<string> {
     const isNew = !formData.productId;
     const productId = formData.productId || uuidv4();
@@ -105,19 +174,42 @@ export class ProductService {
     const oldProduct = isNew ? undefined : await db.products.get(productId);
     const oldCost = isNew ? undefined : await db.productCosts.get(productId);
 
-    // 1. Logic for SKU generation
-    let sku = formData.sku;
+    const existingProducts = await db.products.toArray();
+    const existingSkus = new Set(existingProducts.filter(p => p.productId !== productId).map(p => (p.sku || '').trim().toUpperCase()).filter(Boolean));
+    const existingBarcodes = new Set(existingProducts.filter(p => p.productId !== productId).map(p => (p.barcode || '').trim().toUpperCase()).filter(Boolean));
+
+    // 1. Collision-safe SKU generation
+    let sku = (formData.sku || '').trim();
     if (!sku) {
       const prefix = formData.productType?.substring(0, 3).toUpperCase() || 'PRO';
-      const random = Math.floor(1000 + Math.random() * 9000);
-      sku = `${prefix}-${random}`;
+      for (let attempt = 0; attempt < 25; attempt++) {
+        const candidate = `${prefix}-${Math.floor(1000 + Math.random() * 9000)}`;
+        if (!existingSkus.has(candidate.toUpperCase()) && !existingBarcodes.has(candidate.toUpperCase())) {
+          sku = candidate;
+          break;
+        }
+      }
+      if (!sku) {
+        sku = `${prefix}-${Date.now().toString().slice(-6)}`;
+      }
     }
 
-    // 2. Barcode handling
-    const barcode = formData.barcode || sku;
+    // 2. Barcode handling & validation
+    const barcode = (formData.barcode || '').trim() || sku;
     const normalizedBaseUnit = (formData.baseUnit || 'PCS').trim().toUpperCase() || 'PCS';
+    const trimmedName = (formData.name || '').trim();
+    if (!trimmedName) {
+      throw new Error('Nama produk wajib diisi.');
+    }
+    const parsedNormalPrice = Number(formData.normalPrice ?? 0);
+    if (!Number.isFinite(parsedNormalPrice) || parsedNormalPrice < 0) {
+      throw new Error('Harga jual produk tidak valid.');
+    }
 
     const initialFormStock = Number(formData.stock || 0);
+    if (isNew && (!Number.isFinite(initialFormStock) || initialFormStock < 0)) {
+      throw new Error('Stok awal produk tidak boleh negatif.');
+    }
     const preservedExistingStock = isNew ? 0 : (oldProduct?.stock ?? initialFormStock);
 
     // Resolve canonical HPP so normal product edits (price/tags/conversions) never overwrite WAC with 0 or stale formData.hpp
@@ -188,22 +280,29 @@ export class ProductService {
       return a.qty - b.qty;
     });
 
+    await this.assertUniqueIdentifiers({
+      productId,
+      barcode,
+      sku,
+      conversionRules: normalizedConversionRules
+    });
+
     const finalProduct: Product = {
       ...(formData as Product),
       productId,
       sku,
       barcode,
-      name: formData.name || 'Produk Tanpa Nama',
+      name: trimmedName,
       categoryId: formData.categoryId || 'UNCATEGORIZED',
       productType: formData.productType || 'SEMBAKO',
       baseUnit: normalizedBaseUnit,
       status: formData.status || 'ACTIVE',
-      normalPrice: Number(formData.normalPrice || 0),
+      normalPrice: parsedNormalPrice,
       hpp: resolvedHpp,
       priceAlertThreshold: formData.priceAlertThreshold ? Number(formData.priceAlertThreshold) : undefined,
       stock: preservedExistingStock,
-      minimumStock: Number(formData.minimumStock || 0),
-      targetStock: Number(formData.targetStock || 0),
+      minimumStock: Math.max(0, Number(formData.minimumStock || 0)),
+      targetStock: Math.max(0, Number(formData.targetStock || 0)),
       saleUnits: normalizedSaleUnits,
       conversionRules: normalizedConversionRules,
       qtyPriceTiers: normalizedQtyPriceTiers,
@@ -291,18 +390,84 @@ export class ProductService {
     return productId;
   }
 
-  static async deleteProduct(productId: string): Promise<void> {
+  private static async hasHistoricalReferences(productId: string): Promise<boolean> {
     const product = await db.products.get(productId);
-    if (!product) return;
-    
+    if (!product) return false;
+
+    const derivedStock = await StockService.getDerivedStock(productId);
+    if (Math.abs(derivedStock) > 0.0001 || Math.abs(product.stock || 0) > 0.0001) {
+      return true;
+    }
+
+    const movementCount = await db.stockMovements.where('productId').equals(productId).count();
+    if (movementCount > 0) return true;
+
+    const txCount = await db.transactions
+      .filter(tx => Boolean(tx.items?.some(i => i.productId === productId)))
+      .count();
+    if (txCount > 0) return true;
+
+    const purchaseCount = await db.purchases
+      .filter(pu => Boolean(pu.items?.some(i => i.productId === productId)))
+      .count();
+    if (purchaseCount > 0) return true;
+
+    const bundleRefCount = await db.bundles
+      .filter(b => b.bundleId === productId || Boolean(b.components?.some(c => c.componentProductId === productId || c.productId === productId)))
+      .count();
+    if (bundleRefCount > 0) return true;
+
+    return false;
+  }
+
+  static async deleteProduct(
+    productId: string,
+    explicitUserId?: string
+  ): Promise<{ mode: 'DELETED' | 'DEACTIVATED' }> {
+    const actor = await assertOwnerSession(
+      explicitUserId,
+      'Akses ditolak: Hanya OWNER yang diperbolehkan menghapus atau menonaktifkan produk.'
+    );
+
+    const product = await db.products.get(productId);
+    if (!product) return { mode: 'DELETED' };
+
+    const preserveHistory = await this.hasHistoricalReferences(productId);
+    const timestamp = new Date().toISOString();
+
+    if (preserveHistory) {
+      // Soft-deactivate to keep stock movements, COGS/WAC history, transactions, and purchases intact
+      await db.products.update(productId, {
+        status: 'INACTIVE',
+        updatedAt: timestamp
+      });
+      await cloudUpdateDoc('products', productId, {
+        status: 'INACTIVE',
+        updatedAt: timestamp
+      });
+
+      await AuditEngine.log({
+        userId: actor.userId,
+        role: actor.role,
+        deviceId: 'LOCAL',
+        action: 'DEACTIVATE_PRODUCT',
+        module: 'INVENTORY',
+        referenceId: productId,
+        before: product,
+        after: { ...product, status: 'INACTIVE', updatedAt: timestamp },
+        reason: 'Produk memiliki saldo stok atau riwayat mutasi/transaksi sehingga dinonaktifkan (soft-delete) tanpa menghapus buku stok.'
+      });
+
+      return { mode: 'DEACTIVATED' };
+    }
+
     // Track deleted product ID so baseline seeding will never resurrect this product
     try {
       const deletedSetting = await db.settings.get('deleted_product_ids');
       let ids: string[] = [];
       if (deletedSetting && Array.isArray(deletedSetting.ids)) {
-        ids = deletedSetting.ids;
+        ids = [...deletedSetting.ids];
       }
-      
       if (!ids.includes(productId)) {
         ids.push(productId);
         await db.settings.put({ id: 'deleted_product_ids', ids });
@@ -311,20 +476,13 @@ export class ProductService {
       console.warn('Failed to record deleted_product_ids:', e);
     }
 
-    // Hard delete from core tables
+    // Hard delete unreferenced zero-history product (never deletes stockMovements)
     await db.products.delete(productId);
     await db.productCosts.delete(productId);
-    
-    // Also clean up stock movements to prevent orphaned ledger entries
-    try {
-      await db.stockMovements.where('productId').equals(productId).delete();
-    } catch (e) {
-      console.warn('Failed to clean up stock movements for deleted product:', e);
-    }
 
     await AuditEngine.log({
-      userId: 'SYSTEM',
-      role: 'SYSTEM',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: 'LOCAL',
       action: 'DELETE_PRODUCT',
       module: 'INVENTORY',
@@ -332,65 +490,79 @@ export class ProductService {
       before: product
     });
 
-    // Direct deletion from Cloud Firestore
     await cloudDeleteDoc('products', productId);
     await cloudDeleteDoc('productCosts', productId);
+
+    return { mode: 'DELETED' };
   }
 
   static async bulkDeleteProducts(
     productIds: string[], 
-    userId: string = 'SYSTEM', 
-    role: string = 'OWNER'
-  ): Promise<{ successCount: number; deletedIds: string[] }> {
-    if (!productIds || productIds.length === 0) {
-      return { successCount: 0, deletedIds: [] };
-    }
-
-    // 1. Fetch current products for audit trail
-    const productsToDelete = await db.products.where('productId').anyOf(productIds).toArray();
-    const foundIds = productsToDelete.map(p => p.productId);
-
-    if (foundIds.length === 0) {
-      return { successCount: 0, deletedIds: [] };
-    }
-
-    // 2. Track deleted product IDs in settings blacklist so initial seeders never resurrect them
-    try {
-      const deletedSetting = await db.settings.get('deleted_product_ids');
-      let ids: string[] = [];
-      if (deletedSetting && Array.isArray(deletedSetting.ids)) {
-        ids = [...deletedSetting.ids];
-      }
-      for (const id of foundIds) {
-        if (!ids.includes(id)) {
-          ids.push(id);
-        }
-      }
-      await db.settings.put({ id: 'deleted_product_ids', ids });
-    } catch (e) {
-      console.warn('Failed to record deleted_product_ids in bulkDeleteProducts:', e);
-    }
-
-    // 3. Delete from Dexie tables (products, productCosts, stockMovements)
-    for (const id of foundIds) {
-      await db.products.delete(id);
-      await db.productCosts.delete(id);
-      try {
-        await db.stockMovements.where('productId').equals(id).delete();
-      } catch (e) {
-        console.warn('Failed to clean up stock movements for deleted product:', id, e);
-      }
-    }
-
-    // 4. Record comprehensive audit log
-    await AuditEngine.log({
+    userId?: string, 
+    _role?: string
+  ): Promise<{ successCount: number; deletedIds: string[]; deactivatedIds: string[] }> {
+    const actor = await assertOwnerSession(
       userId,
-      role,
+      'Akses ditolak: Hanya OWNER yang diperbolehkan menghapus produk secara massal.'
+    );
+
+    if (!productIds || productIds.length === 0) {
+      return { successCount: 0, deletedIds: [], deactivatedIds: [] };
+    }
+
+    const productsToProcess = await db.products.where('productId').anyOf(productIds).toArray();
+    if (productsToProcess.length === 0) {
+      return { successCount: 0, deletedIds: [], deactivatedIds: [] };
+    }
+
+    const deletedIds: string[] = [];
+    const deactivatedIds: string[] = [];
+    const timestamp = new Date().toISOString();
+
+    for (const p of productsToProcess) {
+      const preserveHistory = await this.hasHistoricalReferences(p.productId);
+      if (preserveHistory) {
+        deactivatedIds.push(p.productId);
+      } else {
+        deletedIds.push(p.productId);
+      }
+    }
+
+    if (deletedIds.length > 0) {
+      try {
+        const deletedSetting = await db.settings.get('deleted_product_ids');
+        let ids: string[] = Array.isArray(deletedSetting?.ids) ? [...deletedSetting.ids] : [];
+        for (const id of deletedIds) {
+          if (!ids.includes(id)) ids.push(id);
+        }
+        await db.settings.put({ id: 'deleted_product_ids', ids });
+      } catch (e) {
+        console.warn('Failed to record deleted_product_ids in bulkDeleteProducts:', e);
+      }
+
+      for (const id of deletedIds) {
+        await db.products.delete(id);
+        await db.productCosts.delete(id);
+        await cloudDeleteDoc('products', id);
+        await cloudDeleteDoc('productCosts', id);
+      }
+    }
+
+    for (const id of deactivatedIds) {
+      await db.products.update(id, { status: 'INACTIVE', updatedAt: timestamp });
+      await cloudUpdateDoc('products', id, { status: 'INACTIVE', updatedAt: timestamp });
+    }
+
+    const totalProcessed = deletedIds.length + deactivatedIds.length;
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
       deviceId: 'LOCAL',
       action: 'BULK_DELETE_PRODUCTS',
       module: 'INVENTORY',
-      referenceId: `BULK_${foundIds.length}`,
-      before: productsToDelete.map(p => ({
+      referenceId: `BULK_${totalProcessed}`,
+      before: productsToProcess.map(p => ({
         productId: p.productId,
         name: p.name,
         sku: p.sku,
@@ -398,20 +570,15 @@ export class ProductService {
         stock: p.stock,
         productType: p.productType
       })),
-      after: null,
-      reason: `Bulk deletion of ${foundIds.length} inventory products (selected >= 2 items).`
+      after: { deletedIds, deactivatedIds },
+      reason: `Penghapusan massal: ${deletedIds.length} dihapus permanen, ${deactivatedIds.length} dinonaktifkan (memiliki stok/riwayat transaksi).`
     });
 
-    // 5. Cloud Firestore live sync deletion
-    for (const id of foundIds) {
-      await cloudDeleteDoc('products', id);
-      await cloudDeleteDoc('productCosts', id);
-    }
-
-    return { successCount: foundIds.length, deletedIds: foundIds };
+    return { successCount: totalProcessed, deletedIds, deactivatedIds };
   }
 
-  static async toggleStatus(productId: string): Promise<void> {
+  static async toggleStatus(productId: string, explicitUserId?: string): Promise<void> {
+    const actor = await assertSessionRole(['OWNER', 'MANAGER'], explicitUserId);
     const product = await db.products.get(productId);
     if (!product) return;
 
@@ -426,8 +593,8 @@ export class ProductService {
     const updatedProduct = { ...product, status: newStatus, updatedAt: timestamp };
 
     await AuditEngine.log({
-      userId: 'SYSTEM',
-      role: 'SYSTEM',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: 'LOCAL',
       action: 'TOGGLE_PRODUCT_STATUS',
       module: 'INVENTORY',
@@ -440,7 +607,17 @@ export class ProductService {
     await cloudUpdateDoc('products', productId, { status: newStatus, updatedAt: timestamp });
   }
 
-  static async bulkAdjustPrice(productIds: string[], percentage: number, type: 'INCREASE' | 'DECREASE'): Promise<void> {
+  static async bulkAdjustPrice(
+    productIds: string[],
+    percentage: number,
+    type: 'INCREASE' | 'DECREASE',
+    explicitUserId?: string
+  ): Promise<void> {
+    const actor = await assertSessionRole(['OWNER', 'MANAGER'], explicitUserId);
+    if (!Number.isFinite(percentage) || percentage <= 0 || (type === 'DECREASE' && percentage >= 100)) {
+      throw new Error('Persentase penyesuaian harga tidak valid.');
+    }
+
     const timestamp = new Date().toISOString();
     const factor = type === 'INCREASE' ? (1 + percentage / 100) : (1 - percentage / 100);
 
@@ -448,21 +625,19 @@ export class ProductService {
       const product = await db.products.get(id);
       if (!product) continue;
 
-      const newPrice = Math.round(product.normalPrice * factor);
+      const newPrice = Math.max(1, Math.round(product.normalPrice * factor));
       await db.products.update(id, {
         normalPrice: newPrice,
         updatedAt: timestamp
       });
-
-      const updatedProduct = { ...product, normalPrice: newPrice, updatedAt: timestamp };
 
       // Direct Cloud Firestore write (handles local mirror + sync queue)
       await cloudUpdateDoc('products', id, { normalPrice: newPrice, updatedAt: timestamp });
     }
 
     await AuditEngine.log({
-      userId: 'SYSTEM',
-      role: 'SYSTEM',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: 'LOCAL',
       action: 'BULK_PRICE_ADJUSTMENT',
       module: 'INVENTORY',
@@ -478,7 +653,8 @@ export class ProductService {
     userId?: string;
     role?: string;
   }): Promise<{ updatedCount: number }> {
-    const { productIds, tagsToAdd = [], tagsToRemove = [], userId = 'SYSTEM', role = 'OWNER' } = params;
+    const actor = await assertSessionRole(['OWNER', 'MANAGER'], params.userId);
+    const { productIds, tagsToAdd = [], tagsToRemove = [] } = params;
     if (!productIds || productIds.length === 0) return { updatedCount: 0 };
 
     const normalizedAdd = this.normalizeTags(tagsToAdd);
@@ -513,8 +689,8 @@ export class ProductService {
 
     if (updatedCount > 0) {
       await AuditEngine.log({
-        userId,
-        role,
+        userId: actor.userId,
+        role: actor.role,
         deviceId: 'LOCAL',
         action: 'BULK_TAG_UPDATE',
         module: 'INVENTORY',
@@ -528,9 +704,10 @@ export class ProductService {
 
   static async checkLowStock(): Promise<void> {
     const products = await db.products.filter(p => p.status === 'ACTIVE' && p.stock <= p.minimumStock).toArray();
+    const todayLocal = getLocalDateString();
     
     for (const p of products) {
-      const notificationId = `LOW_STOCK_${p.productId}_${new Date().toISOString().split('T')[0]}`;
+      const notificationId = `LOW_STOCK_${p.productId}_${todayLocal}`;
       const existing = await db.notifications.get(notificationId);
       
       if (!existing) {

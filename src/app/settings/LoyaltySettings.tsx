@@ -49,6 +49,7 @@ const RATE_PRESETS = [25, 50, 100, 200, 500];
 export default function LoyaltySettings() {
   const { currentUser } = useAuthStore();
   const { addToast } = useToastStore();
+  const isOwner = currentUser?.role === 'OWNER';
 
   const savedSettings = useLiveQuery(() => db.settings.get(LOYALTY_SETTINGS_ID));
 
@@ -93,10 +94,12 @@ export default function LoyaltySettings() {
   }, [savedSettings]);
 
   const handleFieldChange = <K extends keyof LoyaltySettingsConfig>(key: K, value: LoyaltySettingsConfig[K]) => {
+    if (!isOwner) return;
     setFormData(prev => ({ ...prev, [key]: value }));
   };
 
   const handleUpdateTier = (tierId: string, updates: Partial<MemberTierConfig>) => {
+    if (!isOwner) return;
     setFormData(prev => ({
       ...prev,
       tiers: prev.tiers.map(t => (t.id === tierId ? { ...t, ...updates } : t))
@@ -104,6 +107,7 @@ export default function LoyaltySettings() {
   };
 
   const handleAddTier = () => {
+    if (!isOwner) return;
     const highestThreshold = formData.tiers.reduce((max, t) => Math.max(max, t.minThreshold), 0);
     const newTier: MemberTierConfig = {
       id: `tier-${uuidv4().slice(0, 8)}`,
@@ -124,6 +128,7 @@ export default function LoyaltySettings() {
   };
 
   const handleDuplicateTier = (tierId: string) => {
+    if (!isOwner) return;
     const sourceTier = formData.tiers.find(t => t.id === tierId);
     if (!sourceTier) return;
 
@@ -144,6 +149,7 @@ export default function LoyaltySettings() {
   };
 
   const handleDeleteTier = (tierId: string) => {
+    if (!isOwner) return;
     if (formData.tiers.length <= 1) {
       addToast('Minimal harus ada 1 tingkatan member tier!', 'error');
       return;
@@ -167,6 +173,7 @@ export default function LoyaltySettings() {
   };
 
   const handleSortTiers = () => {
+    if (!isOwner) return;
     setFormData(prev => ({
       ...prev,
       tiers: [...prev.tiers].sort((a, b) => a.minThreshold - b.minThreshold)
@@ -175,6 +182,7 @@ export default function LoyaltySettings() {
   };
 
   const handleResetTiersToDefault = () => {
+    if (!isOwner) return;
     setConfirmModal({
       isOpen: true,
       title: 'Muat Ulang Tier Standar?',
@@ -192,6 +200,7 @@ export default function LoyaltySettings() {
   };
 
   const handleAddPerk = (tierId: string) => {
+    if (!isOwner) return;
     const perkText = (newPerkInputs[tierId] || '').trim();
     if (!perkText) return;
 
@@ -212,6 +221,7 @@ export default function LoyaltySettings() {
   };
 
   const handleRemovePerk = (tierId: string, index: number) => {
+    if (!isOwner) return;
     setFormData(prev => ({
       ...prev,
       tiers: prev.tiers.map(t => {
@@ -227,16 +237,28 @@ export default function LoyaltySettings() {
 
   const handleSave = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (!isOwner || !currentUser?.userId) {
+      addToast('Akses ditolak: Hanya OWNER yang dapat mengubah pengaturan loyalitas.', 'error');
+      return;
+    }
     setIsSaving(true);
     try {
-      if (formData.pointsPerAmount <= 0) {
-        throw new Error('Spending-to-Point ratio (nominal belanja per 1 poin) harus lebih besar dari 0!');
+      if (!Number.isFinite(formData.pointsPerAmount) || formData.pointsPerAmount < 100) {
+        throw new Error('Spending-to-Point ratio minimal Rp 100 per 1 poin!');
       }
-      if (formData.pointRedemptionValue <= 0) {
+      if (!Number.isFinite(formData.pointRedemptionValue) || formData.pointRedemptionValue <= 0) {
         throw new Error('Point-to-IDR exchange rate (nilai tukar rupiah per 1 poin) harus lebih besar dari 0!');
       }
+      if (!Number.isFinite(formData.minRedemptionPoints) || formData.minRedemptionPoints < 0) {
+        throw new Error('Minimal poin untuk penukaran tidak boleh bernilai negatif!');
+      }
+      for (const tier of formData.tiers) {
+        if (!tier.name?.trim()) {
+          throw new Error('Semua nama tier member wajib diisi.');
+        }
+      }
 
-      await LoyaltySettingsService.updateSettings(formData, currentUser?.userId || 'OWNER');
+      await LoyaltySettingsService.updateSettings(formData, currentUser.userId);
       setShowSuccessNotice(true);
       addToast('Pengaturan Loyalty & Membership berhasil disimpan!', 'success');
       setTimeout(() => setShowSuccessNotice(false), 4000);
@@ -248,6 +270,10 @@ export default function LoyaltySettings() {
   };
 
   const handleReset = async () => {
+    if (!isOwner || !currentUser?.userId) {
+      addToast('Akses ditolak: Hanya OWNER yang dapat mereset pengaturan loyalitas.', 'error');
+      return;
+    }
     setConfirmModal({
       isOpen: true,
       title: 'Kembalikan Semua Pengaturan?',
@@ -257,7 +283,7 @@ export default function LoyaltySettings() {
         setIsSaving(true);
         setConfirmModal(prev => ({ ...prev, isOpen: false }));
         try {
-          const resetDoc = await LoyaltySettingsService.resetToDefaults(currentUser?.userId || 'OWNER');
+          const resetDoc = await LoyaltySettingsService.resetToDefaults(currentUser.userId);
           setFormData(resetDoc);
           addToast('Pengaturan loyalty & membership berhasil dikembalikan ke nilai awal.', 'info');
         } catch (err: any) {
@@ -304,8 +330,8 @@ export default function LoyaltySettings() {
           <button
             type="button"
             onClick={handleReset}
-            disabled={isSaving}
-            className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs uppercase tracking-wider rounded-xl border border-slate-700 flex items-center gap-2 transition-all cursor-pointer"
+            disabled={isSaving || !isOwner}
+            className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs uppercase tracking-wider rounded-xl border border-slate-700 flex items-center gap-2 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <RotateCcw size={15} />
             Reset Default
@@ -314,8 +340,8 @@ export default function LoyaltySettings() {
           <button
             type="button"
             onClick={() => handleSave()}
-            disabled={isSaving}
-            className="px-6 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-blue-900/40 flex items-center gap-2 transition-all cursor-pointer disabled:bg-slate-700"
+            disabled={isSaving || !isOwner}
+            className="px-6 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-blue-900/40 flex items-center gap-2 transition-all cursor-pointer disabled:bg-slate-700 disabled:opacity-50"
           >
             <Save size={16} />
             {isSaving ? 'Menyimpan...' : 'Simpan Perubahan'}
@@ -1052,8 +1078,8 @@ export default function LoyaltySettings() {
         <button
           type="button"
           onClick={() => handleSave()}
-          disabled={isSaving}
-          className="w-full sm:w-auto px-6 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-blue-900/40 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:bg-slate-700"
+          disabled={isSaving || !isOwner}
+          className="w-full sm:w-auto px-6 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-blue-900/40 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:bg-slate-700 disabled:opacity-50"
         >
           <Save size={16} />
           {isSaving ? 'Menyimpan...' : 'Simpan Semua Pengaturan'}

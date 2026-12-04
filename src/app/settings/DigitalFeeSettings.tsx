@@ -143,6 +143,7 @@ export default function DigitalFeeSettings() {
 
   // Helper to update current service configuration
   const updateCurrentConfig = (updates: Partial<DigitalServiceConfigItem>) => {
+    if (!isOwner) return;
     setFormData(prev => ({
       ...prev,
       configs: {
@@ -157,6 +158,7 @@ export default function DigitalFeeSettings() {
 
   // Add new tier row
   const handleAddTier = () => {
+    if (!isOwner) return;
     const existingTiers = currentConfig.tiers || [];
     let nextMin = 0;
     if (existingTiers.length > 0) {
@@ -180,6 +182,7 @@ export default function DigitalFeeSettings() {
 
   // Update specific tier row
   const handleUpdateTier = (tierId: string, updates: Partial<DigitalFeeTier>) => {
+    if (!isOwner) return;
     const updatedTiers = (currentConfig.tiers || []).map(t => {
       if (t.id === tierId) {
         const merged = { ...t, ...updates };
@@ -199,6 +202,7 @@ export default function DigitalFeeSettings() {
 
   // Delete specific tier row
   const handleDeleteTier = (tierId: string) => {
+    if (!isOwner) return;
     const filtered = (currentConfig.tiers || []).filter(t => t.id !== tierId);
     updateCurrentConfig({ tiers: filtered });
   };
@@ -230,6 +234,7 @@ export default function DigitalFeeSettings() {
 
   // Reset to recommended defaults
   const handleConfirmResetDefaults = () => {
+    if (!isOwner) return;
     setFormData(prev => ({
       ...prev,
       configs: {
@@ -243,14 +248,14 @@ export default function DigitalFeeSettings() {
 
   // Save Settings to Dexie & Firestore
   const handleSaveAll = async () => {
-    if (!isOwner) {
+    if (!isOwner || !currentUser?.userId) {
       addToast('Akses ditolak: Hanya OWNER yang dapat mengubah konfigurasi biaya admin.', 'error');
       return;
     }
 
     setIsSaving(true);
     try {
-      await DigitalFeeService.saveSettings(formData, currentUser?.userId || 'OWNER');
+      await DigitalFeeService.saveSettings(formData, currentUser.userId);
       setShowSavedSuccess(true);
       addToast('Pengaturan tarif biaya admin berhasil disimpan dan disinkronkan ke Cloud!', 'success');
       setTimeout(() => setShowSavedSuccess(false), 4000);
@@ -295,6 +300,7 @@ export default function DigitalFeeSettings() {
           </div>
 
           <button
+            type="button"
             onClick={handleSaveAll}
             disabled={isSaving || !isOwner}
             className="flex items-center gap-2 px-6 py-3 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-emerald-900/40 transition-all hover:scale-[1.02] active:scale-[0.98] shrink-0"
@@ -341,8 +347,12 @@ export default function DigitalFeeSettings() {
 
         <button
           type="button"
-          onClick={() => setFormData(p => ({ ...p, allowCashierManualOverride: !p.allowCashierManualOverride }))}
-          className={`px-4 py-2 rounded-xl text-xs font-bold border transition-all ${
+          disabled={!isOwner}
+          onClick={() => {
+            if (!isOwner) return;
+            setFormData(p => ({ ...p, allowCashierManualOverride: !p.allowCashierManualOverride }));
+          }}
+          className={`px-4 py-2 rounded-xl text-xs font-bold border transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
             formData.allowCashierManualOverride
               ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
               : 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
@@ -363,6 +373,7 @@ export default function DigitalFeeSettings() {
             return (
               <button
                 key={tab.type}
+                type="button"
                 onClick={() => setActiveService(tab.type)}
                 className={`flex flex-col items-start p-3 rounded-xl border text-left transition-all ${
                   isSelected
@@ -420,8 +431,9 @@ export default function DigitalFeeSettings() {
           <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-xl">
             <button
               type="button"
+              disabled={!isOwner}
               onClick={() => updateCurrentConfig({ pricingModel: 'TIERED' })}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all disabled:opacity-60 ${
                 currentConfig.pricingModel === 'TIERED'
                   ? 'bg-white text-indigo-700 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
@@ -432,8 +444,9 @@ export default function DigitalFeeSettings() {
             </button>
             <button
               type="button"
+              disabled={!isOwner}
               onClick={() => updateCurrentConfig({ pricingModel: 'FLAT' })}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all disabled:opacity-60 ${
                 currentConfig.pricingModel === 'FLAT'
                   ? 'bg-white text-indigo-700 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
@@ -469,9 +482,10 @@ export default function DigitalFeeSettings() {
                   type="number"
                   min="0"
                   step="500"
+                  disabled={!isOwner}
                   value={currentConfig.flatFee || 0}
                   onChange={(e) => updateCurrentConfig({ flatFee: Math.max(0, Number(e.target.value) || 0) })}
-                  className="w-full pl-11 pr-4 py-2.5 rounded-xl border border-slate-300 font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full pl-11 pr-4 py-2.5 rounded-xl border border-slate-300 font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:bg-slate-100"
                 />
               </div>
             </div>
@@ -482,8 +496,9 @@ export default function DigitalFeeSettings() {
                 <button
                   key={amt}
                   type="button"
+                  disabled={!isOwner}
                   onClick={() => updateCurrentConfig({ flatFee: amt })}
-                  className="px-2.5 py-1 text-xs font-bold rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors"
+                  className="px-2.5 py-1 text-xs font-bold rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors disabled:opacity-50"
                 >
                   Rp {amt.toLocaleString('id-ID')}
                 </button>
@@ -508,8 +523,9 @@ export default function DigitalFeeSettings() {
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
+                  disabled={!isOwner}
                   onClick={handleApplyPreset0_50k_100k}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-bold hover:bg-indigo-100 transition-colors"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-bold hover:bg-indigo-100 transition-colors disabled:opacity-50"
                   title="Terapkan preset 0-50k, 50k-100k, 100k+"
                 >
                   <Sparkles size={13} className="text-indigo-600" />
@@ -517,8 +533,9 @@ export default function DigitalFeeSettings() {
                 </button>
                 <button
                   type="button"
+                  disabled={!isOwner}
                   onClick={() => setShowResetConfirm(true)}
-                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold transition-colors"
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold transition-colors disabled:opacity-50"
                   title="Kembalikan ke default"
                 >
                   <RotateCcw size={13} />
@@ -565,9 +582,10 @@ export default function DigitalFeeSettings() {
                                 type="number"
                                 min="0"
                                 step="1000"
+                                disabled={!isOwner}
                                 value={tier.minAmount}
                                 onChange={(e) => handleUpdateTier(tier.id, { minAmount: Math.max(0, Number(e.target.value) || 0) })}
-                                className="w-full pl-8 pr-2 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                className="w-full pl-8 pr-2 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:bg-slate-100"
                               />
                             </div>
                           </td>
@@ -581,12 +599,12 @@ export default function DigitalFeeSettings() {
                                   type="number"
                                   min="0"
                                   step="1000"
-                                  disabled={isUnlimited}
+                                  disabled={!isOwner || isUnlimited}
                                   value={isUnlimited ? '' : tier.maxAmount}
                                   placeholder={isUnlimited ? 'Tanpa Batas (∞)' : 'Maksimal'}
                                   onChange={(e) => handleUpdateTier(tier.id, { maxAmount: Math.max(0, Number(e.target.value) || 0) })}
                                   className={`w-full pl-8 pr-2 py-1.5 rounded-lg border text-xs font-bold ${
-                                    isUnlimited 
+                                    isUnlimited || !isOwner
                                       ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
                                       : 'border-slate-200 text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-500'
                                   }`}
@@ -596,6 +614,7 @@ export default function DigitalFeeSettings() {
                               <label className="flex items-center gap-1.5 text-[11px] text-slate-500 cursor-pointer select-none">
                                 <input
                                   type="checkbox"
+                                  disabled={!isOwner}
                                   checked={isUnlimited}
                                   onChange={(e) => {
                                     if (e.target.checked) {
@@ -619,9 +638,10 @@ export default function DigitalFeeSettings() {
                                 type="number"
                                 min="0"
                                 step="500"
+                                disabled={!isOwner}
                                 value={tier.feeAmount}
                                 onChange={(e) => handleUpdateTier(tier.id, { feeAmount: Math.max(0, Number(e.target.value) || 0) })}
-                                className="w-full pl-8 pr-2 py-1.5 rounded-lg border border-slate-200 text-xs font-black text-emerald-700 bg-emerald-50/30 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                                className="w-full pl-8 pr-2 py-1.5 rounded-lg border border-slate-200 text-xs font-black text-emerald-700 bg-emerald-50/30 focus:outline-none focus:ring-1 focus:ring-emerald-500 disabled:bg-slate-100"
                               />
                             </div>
                           </td>
@@ -630,10 +650,11 @@ export default function DigitalFeeSettings() {
                           <td className="py-3 px-4">
                             <input
                               type="text"
+                              disabled={!isOwner}
                               value={tier.label || ''}
                               placeholder="e.g. 0 - 50k"
                               onChange={(e) => handleUpdateTier(tier.id, { label: e.target.value })}
-                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-700 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-700 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:bg-slate-100"
                             />
                           </td>
 
@@ -641,8 +662,9 @@ export default function DigitalFeeSettings() {
                           <td className="py-3 px-4 text-center">
                             <button
                               type="button"
+                              disabled={!isOwner}
                               onClick={() => handleDeleteTier(tier.id)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors disabled:opacity-40"
                               title="Hapus rentang ini"
                             >
                               <Trash2 size={15} />
@@ -660,8 +682,9 @@ export default function DigitalFeeSettings() {
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 pt-2">
               <button
                 type="button"
+                disabled={!isOwner}
                 onClick={handleAddTier}
-                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-black uppercase tracking-wider transition-colors border border-indigo-200"
+                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-black uppercase tracking-wider transition-colors border border-indigo-200 disabled:opacity-50"
               >
                 <Plus size={15} />
                 Tambah Rentang Nominal Baru
@@ -677,9 +700,10 @@ export default function DigitalFeeSettings() {
                     type="number"
                     min="0"
                     step="500"
+                    disabled={!isOwner}
                     value={currentConfig.fallbackFee || 0}
                     onChange={(e) => updateCurrentConfig({ fallbackFee: Math.max(0, Number(e.target.value) || 0) })}
-                    className="w-full pl-8 pr-2 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    className="w-full pl-8 pr-2 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:bg-slate-100"
                   />
                 </div>
               </div>

@@ -23,6 +23,7 @@ export function TopSellingItemsChart({ transactions }: TopSellingItemsChartProps
 
     transactions.forEach(tx => {
       if (tx.status !== 'COMPLETED') return;
+      const sign = tx.type === 'RETURN' ? -1 : 1;
       tx.items.forEach(item => {
         if (!itemSales[item.productId]) {
           itemSales[item.productId] = { 
@@ -31,12 +32,13 @@ export function TopSellingItemsChart({ transactions }: TopSellingItemsChartProps
             revenue: 0 
           };
         }
-        itemSales[item.productId].count += item.quantity;
-        itemSales[item.productId].revenue += item.subtotal;
+        itemSales[item.productId].count += item.quantity * sign;
+        itemSales[item.productId].revenue += item.subtotal * sign;
       });
     });
 
     return Object.values(itemSales)
+      .filter(item => item.count > 0)
       .sort((a, b) => b.count - a.count)
       .slice(0, 5)
       .map(item => ({

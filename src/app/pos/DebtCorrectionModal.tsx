@@ -165,9 +165,10 @@ export function DebtCorrectionModal({
         setPinError('PIN Owner diperlukan untuk otorisasi koreksi transaksi ke piutang.');
         return;
       }
-      const ownerUser = await db.users.filter(u => u.role === 'OWNER' && u.pinHash === ownerPinInput.trim()).first();
-      if (!ownerUser) {
-        setPinError('PIN Owner salah! Otorisasi koreksi piutang ditolak.');
+      try {
+        await useAuthStore.getState().verifyRolePin(['OWNER'], ownerPinInput.trim(), 'debt_correction');
+      } catch (err: any) {
+        setPinError(err?.message || 'PIN Owner salah! Otorisasi koreksi piutang ditolak.');
         return;
       }
     }

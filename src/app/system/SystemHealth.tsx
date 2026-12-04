@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '@/core/database';
 import { IntegrityService, type IntegrityReport } from '@/core/services/integrity-service';
@@ -28,8 +28,11 @@ import {
   CloudUpload
 } from 'lucide-react';
 import { useOnlineStatus } from '@/hooks/useOnlineStatus';
+import { useFirestoreConnection } from '@/hooks/useFirestoreConnection';
 import { PerformanceTracker, usePerformanceTracker, type PerformanceSummary } from '@/core/services/performance-tracker';
 import { SyncEngine } from '@/core/sync-engine';
+import { AuditEngine } from '@/core/audit-engine';
+import { useAuthStore } from '@/core/auth-store';
 import { useToastStore } from '@/core/toast-store';
 import { format } from 'date-fns';
 import FirebaseAuthGuideModal from '../settings/FirebaseAuthGuideModal';
@@ -64,6 +67,8 @@ function HealthItem({ icon, label, status, detail, color, action }: any) {
 
 export default function SystemHealth() {
   const isOnline = useOnlineStatus();
+  const firestoreConn = useFirestoreConnection();
+  const { currentUser } = useAuthStore();
   const { addToast } = useToastStore();
   const perf = usePerformanceTracker();
 
@@ -77,7 +82,38 @@ export default function SystemHealth() {
   const [isAuthGuideOpen, setIsAuthGuideOpen] = useState(false);
   const [isSecurityAdvisorOpen, setIsSecurityAdvisorOpen] = useState(false);
   const [selectedErrorContext, setSelectedErrorContext] = useState<string | null>(null);
-  
+  const [confirmDeleteQueueId, setConfirmDeleteQueueId] = useState<number | null>(null);
+  const [idbHealth, setIdbHealth] = useState<{ status: 'OK' | 'ERROR'; detail: string }>({
+    status: 'OK',
+    detail: 'Memeriksa IndexedDB...'
+  });
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        if (!db.isOpen()) {
+          await db.open();
+        }
+        const [pCount, aCount] = await Promise.all([db.products.count(), db.auditLogs.count()]);
+        if (active) {
+          setIdbHealth({
+            status: 'OK',
+            detail: `${pCount} entitas produk • ${aCount} log`
+          });
+        }
+      } catch (err: any) {
+        if (active) {
+          setIdbHealth({
+            status: 'ERROR',
+            detail: err?.message || 'IndexedDB gagal dibuka atau rusak.'
+          });
+        }
+      }
+    })();
+    return () => { active = false; };
+  }, []);
+
   const pendingSync = useLiveQuery(() => db.syncQueue.where('status').anyOf(['PENDING', 'FAILED', 'SYNCING']).count());
   const conflictCount = useLiveQuery(() => db.conflicts.where('status').equals('PENDING').count());
   const auditCount = useLiveQuery(() => db.auditLogs.count());
@@ -138,9 +174,31 @@ export default function SystemHealth() {
   };
 
   const handleDeleteQueueItem = async (queueId: number) => {
+    if (currentUser?.role !== 'OWNER') {
+      addToast('Hanya OWNER yang berhak menghapus item antrian sinkronisasi.', 'error');
+      return;
+    }
+    if (confirmDeleteQueueId !== queueId) {
+      setConfirmDeleteQueueId(queueId);
+      addToast('Klik tombol Hapus sekali lagi untuk mengonfirmasi penghapusan permanen item antrian ini.', 'warning');
+      return;
+    }
+
     try {
+      const target = await db.syncQueue.get(queueId);
       await SyncEngine.deleteQueueItem(queueId);
-      addToast(`Item antrian #${queueId} telah dihapus dari antrian.`, 'info');
+      await AuditEngine.log({
+        userId: currentUser.userId,
+        role: currentUser.role,
+        deviceId: localStorage.getItem('harapan_jaya_device_id') || 'device-local',
+        action: 'DELETE_SYNC_QUEUE_ITEM',
+        module: 'SYSTEM',
+        referenceId: String(queueId),
+        before: target || { queueId },
+        reason: 'Penghapusan manual item antrian sync oleh Owner',
+      });
+      setConfirmDeleteQueueId(null);
+      addToast(`Item antrian #${queueId} telah dihapus & dicatat di Audit Log.`, 'info');
     } catch (err: any) {
       addToast('Gagal menghapus item antrian: ' + (err?.message || ''), 'error');
     }
@@ -163,7 +221,7 @@ export default function SystemHealth() {
     setIsRunningBenchmark(true);
     try {
       const res = await PerformanceTracker.runBenchmark();
-      const cloudMsg = res.cloudPingMs !== null ? ` • Cloud Sync Ping: ${res.cloudPingMs}ms` : ' (Mode Offline)';
+      const cloudMsg = res.cloudPingMs !== null ? ` • Cloud Sync Ping: ${res.cloudPingMs}ms` : ' (Mode Offline/Belum Auth)';
       addToast(`Benchmark Selesai! DB Tulis: ${res.dbWriteMs}ms • DB Baca: ${res.dbReadMs}ms${cloudMsg}`, 'success');
     } catch (err: any) {
       addToast('Gagal menjalankan uji benchmark latensi.', 'error');
@@ -177,19 +235,24 @@ export default function SystemHealth() {
     addToast('Log performa berhasil direset.', 'info');
   };
 
-  const txSpeedBadge =
-    perf.avgTransactionDurationMs < 120
-      ? { text: '⚡ Sub-120ms (Optimal)', bg: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
-      : perf.avgTransactionDurationMs < 300
-      ? { text: 'Normal (120-300ms)', bg: 'bg-blue-50 text-blue-700 border-blue-200' }
-      : { text: 'Lambat (>300ms Bottleneck)', bg: 'bg-rose-50 text-rose-700 border-rose-200' };
+  const hasTxSamples = perf.transactionCount > 0;
+  const hasSyncSamples = perf.syncCount > 0;
 
-  const syncSpeedBadge =
-    perf.avgSyncLatencyMs < 350
-      ? { text: '⚡ Cepat (<350ms)', bg: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
-      : perf.avgSyncLatencyMs < 1200
-      ? { text: 'Wajar (350-1200ms)', bg: 'bg-blue-50 text-blue-700 border-blue-200' }
-      : { text: 'Tinggi (>1.2s Network Bottleneck)', bg: 'bg-rose-50 text-rose-700 border-rose-200' };
+  const txSpeedBadge = !hasTxSamples
+    ? { text: 'Belum Ada Sampel', bg: 'bg-slate-100 text-slate-600 border-slate-200' }
+    : perf.avgTransactionDurationMs < 120
+    ? { text: '⚡ Sub-120ms (Optimal)', bg: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
+    : perf.avgTransactionDurationMs < 300
+    ? { text: 'Normal (120-300ms)', bg: 'bg-blue-50 text-blue-700 border-blue-200' }
+    : { text: 'Lambat (>300ms Bottleneck)', bg: 'bg-rose-50 text-rose-700 border-rose-200' };
+
+  const syncSpeedBadge = !hasSyncSamples
+    ? { text: 'Belum Ada Sampel', bg: 'bg-slate-100 text-slate-600 border-slate-200' }
+    : perf.avgSyncLatencyMs < 350
+    ? { text: '⚡ Cepat (<350ms)', bg: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
+    : perf.avgSyncLatencyMs < 1200
+    ? { text: 'Wajar (350-1200ms)', bg: 'bg-blue-50 text-blue-700 border-blue-200' }
+    : { text: 'Tinggi (>1.2s Network Bottleneck)', bg: 'bg-rose-50 text-rose-700 border-rose-200' };
 
   return (
     <div className="space-y-8 max-w-5xl pb-16">
@@ -243,22 +306,45 @@ export default function SystemHealth() {
         <HealthItem 
           icon={<Cloud size={20} />}
           label="Firebase Firestore"
-          status={isOnline ? 'OK' : 'ERROR'}
-          detail={isOnline ? `Sinkronisasi aktif (Latensi: ${perf.avgSyncLatencyMs}ms)` : 'Antrian offline aktif'}
+          status={firestoreConn.isOnline ? 'OK' : firestoreConn.state === 'RECONNECTING' ? 'WARNING' : 'ERROR'}
+          detail={
+            firestoreConn.isOnline
+              ? `Terhubung ke Cloud${firestoreConn.latencyMs !== null ? ` (Ping ${firestoreConn.latencyMs}ms)` : ''}`
+              : firestoreConn.errorMessage || 'Menunggu koneksi Cloud Firestore...'
+          }
           color="text-amber-600"
+          action={
+            !firestoreConn.isOnline ? (
+              <button
+                onClick={() => firestoreConn.retryConnection()}
+                disabled={firestoreConn.isRetrying}
+                className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 rounded-xl text-[10px] font-black uppercase tracking-wider cursor-pointer"
+              >
+                {firestoreConn.isRetrying ? '...' : 'Retry'}
+              </button>
+            ) : undefined
+          }
         />
         <HealthItem 
           icon={<Database size={20} />}
           label="Local IndexedDB"
-          status="OK"
-          detail={`${productCount || 0} entitas produk • ${auditCount || 0} log`}
+          status={idbHealth.status}
+          detail={
+            idbHealth.status === 'OK'
+              ? `${productCount ?? 0} entitas produk • ${auditCount ?? 0} log`
+              : idbHealth.detail
+          }
           color="text-emerald-600"
         />
         <HealthItem 
           icon={<RefreshCw size={20} />}
           label="Sync Queue Status"
-          status={pendingSync === 0 ? 'OK' : 'WARNING'}
-          detail={`${pendingSync || 0} antrian tertunda (${perf.syncSuccessRate}% success rate)`}
+          status={(pendingSync || 0) === 0 ? 'OK' : 'WARNING'}
+          detail={
+            perf.syncSuccessRate === null
+              ? `${pendingSync || 0} antrian tertunda (belum ada sampel sync sesi ini)`
+              : `${pendingSync || 0} antrian tertunda (${perf.syncSuccessRate}% success rate)`
+          }
           color="text-indigo-600"
           action={
             <button
@@ -275,15 +361,19 @@ export default function SystemHealth() {
         <HealthItem 
           icon={<AlertTriangle size={20} />}
           label="Data Conflicts"
-          status={conflictCount === 0 ? 'OK' : 'ERROR'}
+          status={(conflictCount || 0) === 0 ? 'OK' : 'ERROR'}
           detail={`${conflictCount || 0} konflik butuh review Owner`}
           color="text-rose-600"
         />
         <HealthItem 
           icon={<Gauge size={20} />}
           label="Engine Throughput"
-          status={perf.avgTransactionDurationMs < 300 ? 'OK' : 'WARNING'}
-          detail={`Rata-rata proses: ${perf.avgTransactionDurationMs}ms`}
+          status={!hasTxSamples ? 'OK' : perf.avgTransactionDurationMs < 300 ? 'OK' : 'WARNING'}
+          detail={
+            hasTxSamples
+              ? `Rata-rata proses: ${perf.avgTransactionDurationMs}ms (${perf.transactionCount} sampel)`
+              : 'Belum ada sampel transaksi di sesi ini'
+          }
           color="text-teal-600"
         />
       </div>
@@ -351,16 +441,19 @@ export default function SystemHealth() {
             </div>
             <div>
               <p className="text-3xl font-black text-slate-900 tabular-nums">
-                {perf.avgTransactionDurationMs} <span className="text-sm font-bold text-slate-400">ms</span>
+                {hasTxSamples ? perf.avgTransactionDurationMs : '—'}{' '}
+                <span className="text-sm font-bold text-slate-400">{hasTxSamples ? 'ms' : ''}</span>
               </p>
               <p className="text-[11px] font-semibold text-slate-500 mt-1">
-                Sampel: {perf.transactionCount} transaksi • Min: {perf.minTransactionDurationMs}ms • Max: {perf.maxTransactionDurationMs}ms
+                {hasTxSamples
+                  ? `Sampel: ${perf.transactionCount} transaksi • Min: ${perf.minTransactionDurationMs}ms • Max: ${perf.maxTransactionDurationMs}ms`
+                  : 'Belum ada transaksi di sesi ini'}
               </p>
             </div>
             <div className="pt-2 border-t border-slate-200/60 flex items-center justify-between text-[10px] font-medium text-slate-400">
               <span>Target Ambang: &lt; 120 ms</span>
-              <span className={perf.avgTransactionDurationMs < 120 ? 'text-emerald-600 font-bold' : 'text-amber-600 font-bold'}>
-                {perf.avgTransactionDurationMs < 120 ? '✓ Sangat Cepat' : '! Perlu Pantau'}
+              <span className={!hasTxSamples ? 'text-slate-400 font-bold' : perf.avgTransactionDurationMs < 120 ? 'text-emerald-600 font-bold' : 'text-amber-600 font-bold'}>
+                {!hasTxSamples ? 'Menunggu data' : perf.avgTransactionDurationMs < 120 ? '✓ Sangat Cepat' : '! Perlu Pantau'}
               </span>
             </div>
           </div>
@@ -378,14 +471,17 @@ export default function SystemHealth() {
             </div>
             <div>
               <p className="text-3xl font-black text-slate-900 tabular-nums">
-                {perf.avgSyncLatencyMs} <span className="text-sm font-bold text-slate-400">ms</span>
+                {hasSyncSamples ? perf.avgSyncLatencyMs : '—'}{' '}
+                <span className="text-sm font-bold text-slate-400">{hasSyncSamples ? 'ms' : ''}</span>
               </p>
               <p className="text-[11px] font-semibold text-slate-500 mt-1">
-                Roundtrip Firestore • Antrian rata-rata: {perf.avgQueueWaitLatencyMs}ms
+                {hasSyncSamples
+                  ? `Roundtrip Firestore • Antrian rata-rata: ${perf.avgQueueWaitLatencyMs}ms`
+                  : 'Belum ada upload cloud pada sesi ini'}
               </p>
             </div>
             <div className="pt-2 border-t border-slate-200/60 flex items-center justify-between text-[10px] font-medium text-slate-400">
-              <span>Tingkat Sukses: {perf.syncSuccessRate}%</span>
+              <span>Tingkat Sukses: {perf.syncSuccessRate !== null ? `${perf.syncSuccessRate}%` : 'Belum ada data'}</span>
               <span>Total Upload: {perf.syncCount} item</span>
             </div>
           </div>
@@ -651,13 +747,20 @@ export default function SystemHealth() {
                                       {isRetrying ? '...' : 'Upload'}
                                     </button>
                                   )}
-                                  <button
-                                    onClick={() => handleDeleteQueueItem(item.queueId!)}
-                                    className="p-1 hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded-md transition-colors cursor-pointer"
-                                    title="Hapus dari antrian lokal"
-                                  >
-                                    <Trash2 size={13} />
-                                  </button>
+                                  {currentUser?.role === 'OWNER' && (
+                                    <button
+                                      onClick={() => handleDeleteQueueItem(item.queueId!)}
+                                      className={`px-2 py-1 rounded-md transition-colors cursor-pointer flex items-center gap-1 text-[10px] font-black uppercase ${
+                                        confirmDeleteQueueId === item.queueId
+                                          ? 'bg-rose-600 text-white'
+                                          : 'hover:bg-rose-50 text-slate-400 hover:text-rose-600'
+                                      }`}
+                                      title={confirmDeleteQueueId === item.queueId ? 'Klik lagi untuk konfirmasi hapus' : 'Hapus dari antrian lokal (Owner)'}
+                                    >
+                                      <Trash2 size={13} />
+                                      {confirmDeleteQueueId === item.queueId && <span>Yakin?</span>}
+                                    </button>
+                                  )}
                                 </div>
                               </td>
                             </tr>

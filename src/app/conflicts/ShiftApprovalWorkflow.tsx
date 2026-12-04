@@ -57,6 +57,12 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
     DiscrepancyNotificationService.getPermissionStatus()
   );
 
+  const users = useLiveQuery(() => db.users.toArray(), [], []);
+  const userMap = React.useMemo(
+    () => Object.fromEntries((users || []).map(u => [u.userId, u.name])),
+    [users]
+  );
+
   // Fetch all closed shifts with discrepancy !== 0
   const discrepancyShifts = useLiveQuery(async () => {
     try {
@@ -145,8 +151,9 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
     // Search filter
     if (!search.trim()) return true;
     const q = search.toLowerCase();
+    const cashierName = (userMap[shift.userId] || '').toLowerCase();
     const idMatch = shift.shiftId.toLowerCase().includes(q);
-    const userMatch = shift.userId.toLowerCase().includes(q);
+    const userMatch = shift.userId.toLowerCase().includes(q) || cashierName.includes(q);
     const deviceMatch = shift.deviceId.toLowerCase().includes(q);
     const reasonMatch = (shift.discrepancyReason || '').toLowerCase().includes(q);
     const notesMatch = (shift.investigationNotes || '').toLowerCase().includes(q);
@@ -392,7 +399,7 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
                       </span>
                       <div className="flex items-center gap-1 text-xs font-bold text-slate-800 truncate">
                         <User size={13} className="text-slate-400 shrink-0" />
-                        <span className="truncate">{shift.userId}</span>
+                        <span className="truncate">{userMap[shift.userId] || shift.userId}</span>
                       </div>
                     </div>
 
@@ -460,13 +467,16 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
                     </div>
                   )}
 
-                  {/* Approval Record if already approved */}
-                  {status === 'APPROVED' && shift.discrepancyApprovedBy && (
+                  {/* Approval / Resolution Record if already resolved */}
+                  {['APPROVED', 'CHARGED_TO_CASHIER', 'STORE_EXPENSE'].includes(status) && (shift.discrepancyApprovedBy || shift.discrepancyResolvedBy) && (
                     <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-xs flex items-center gap-2">
                       <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
                       <span>
-                        Telah disetujui oleh <strong>{shift.discrepancyApprovedBy}</strong> pada{' '}
-                        {shift.discrepancyApprovedAt ? format(new Date(shift.discrepancyApprovedAt), 'dd/MM/yyyy HH:mm') : '-'}
+                        Diselesaikan oleh <strong>{shift.discrepancyResolvedBy || shift.discrepancyApprovedBy}</strong> pada{' '}
+                        {(shift.discrepancyResolvedAt || shift.discrepancyApprovedAt)
+                          ? format(new Date((shift.discrepancyResolvedAt || shift.discrepancyApprovedAt)!), 'dd/MM/yyyy HH:mm')
+                          : '-'}
+                        {shift.discrepancyResolutionNotes ? ` — ${shift.discrepancyResolutionNotes}` : ''}
                       </span>
                     </div>
                   )}
@@ -474,10 +484,14 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
 
                 {/* Owner Actions Column */}
                 <div className="lg:w-56 flex flex-col justify-center gap-2.5 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-100 pt-4 lg:pt-0 lg:pl-6">
-                  {status === 'APPROVED' ? (
+                  {['APPROVED', 'CHARGED_TO_CASHIER', 'STORE_EXPENSE'].includes(status) ? (
                     <div className="w-full py-3 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl text-center font-black text-[11px] uppercase tracking-wider flex items-center justify-center gap-1.5">
                       <CheckCircle2 size={14} />
                       <span>Rekonsiliasi Selesai</span>
+                    </div>
+                  ) : !isOwner ? (
+                    <div className="w-full py-3 px-3 bg-slate-50 text-slate-500 border border-slate-200 rounded-xl text-center font-bold text-[11px]">
+                      Menunggu Keputusan Owner
                     </div>
                   ) : (
                     <>
@@ -522,7 +536,7 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
                     Setujui Selisih Kasir
                   </h4>
                   <p className="text-xs text-slate-400 font-bold uppercase tracking-wider">
-                    Shift {approvingShift.shiftId.slice(-6).toUpperCase()} • Kasir: {approvingShift.userId}
+                    Shift {approvingShift.shiftId.slice(-6).toUpperCase()} • Kasir: {userMap[approvingShift.userId] || approvingShift.userId}
                   </p>
                 </div>
               </div>
@@ -596,7 +610,7 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
                     Minta Investigasi Manual
                   </h4>
                   <p className="text-xs text-slate-400 font-bold uppercase tracking-wider">
-                    Shift {investigatingShift.shiftId.slice(-6).toUpperCase()} • Kasir: {investigatingShift.userId}
+                    Shift {investigatingShift.shiftId.slice(-6).toUpperCase()} • Kasir: {userMap[investigatingShift.userId] || investigatingShift.userId}
                   </p>
                 </div>
               </div>

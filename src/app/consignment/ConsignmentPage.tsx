@@ -121,11 +121,21 @@ export default function ConsignmentPage() {
 
   const selectedItem = items?.find(i => i.id === selectedItemId);
 
-  // Perhitungan Settlement Preview
+  // Perhitungan Settlement Preview (POS unsettled sales + rack physical delta)
   const currentStock = selectedItem?.currentStock || 0;
-  const soldQtyPreview = Math.max(0, currentStock - remainingStockInput);
-  const totalPaymentPreview = selectedItem ? soldQtyPreview * selectedItem.costPrice : 0;
-  const totalProfitPreview = selectedItem ? soldQtyPreview * (selectedItem.salePrice - selectedItem.costPrice) : 0;
+  const alreadySettledForSelected = useMemo(() => {
+    if (!selectedItem || !settlements) return 0;
+    return settlements
+      .filter(s => s.itemId === selectedItem.id)
+      .reduce((acc, s) => acc + (s.soldQty || 0), 0);
+  }, [selectedItem, settlements]);
+  const unsettledPosSoldPreview = selectedItem
+    ? Math.max(0, (selectedItem.totalSold || 0) - alreadySettledForSelected)
+    : 0;
+  const rackDeltaPreview = Math.max(0, currentStock - remainingStockInput);
+  const soldQtyPreview = Number((unsettledPosSoldPreview + rackDeltaPreview).toFixed(4));
+  const totalPaymentPreview = selectedItem ? Math.round(soldQtyPreview * selectedItem.costPrice) : 0;
+  const totalProfitPreview = selectedItem ? Math.round(soldQtyPreview * (selectedItem.salePrice - selectedItem.costPrice)) : 0;
   const nextCycleStockPreview = (keepRemaining ? remainingStockInput : 0) + newStockInput;
 
   // Stats
@@ -238,9 +248,9 @@ export default function ConsignmentPage() {
     if (!currentUser || !deletingItem) return;
     setIsSubmitting(true);
     try {
-      await ConsignmentService.deleteItem(deletingItem.id, currentUser.userId, deviceId, currentUser.role);
+      const res = await ConsignmentService.deleteItem(deletingItem.id, currentUser.userId, deviceId, currentUser.role);
       setDeletingItem(null);
-      addToast(`Barang titipan "${deletingItem.name}" berhasil dihapus`, 'success');
+      addToast(res.message, res.deactivated ? 'warning' : 'success');
     } catch (err) {
       addToast(err instanceof Error ? err.message : 'Gagal menghapus barang', 'error');
     } finally {
@@ -416,11 +426,15 @@ Status: *LUNAS*
 Terima kasih atas kerja samanya.`;
   };
 
-  const handleCopyRecap = (text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedRecap(true);
-    setTimeout(() => setCopiedRecap(false), 2000);
-    addToast('Nota rekap berhasil disalin ke clipboard', 'success');
+  const handleCopyRecap = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedRecap(true);
+      setTimeout(() => setCopiedRecap(false), 2000);
+      addToast('Nota rekap berhasil disalin ke clipboard', 'success');
+    } catch {
+      addToast('Gagal menyalin otomatis. Silakan salin manual dari kotak teks.', 'error');
+    }
   };
 
   return (
@@ -668,12 +682,13 @@ Terima kasih atas kerja samanya.`;
                         <div className="flex items-center justify-end gap-1.5">
                           {/* Tambah Stok Datang */}
                           <button
+                            disabled={item.status === 'INACTIVE'}
                             onClick={() => {
                               setSelectedItemId(item.id);
                               setIsArrivalModalOpen(true);
                             }}
-                            className="p-2 text-blue-600 hover:bg-blue-50 rounded-xl transition-all border border-blue-100"
-                            title="Tambah Stok Masuk (Kedatangan Baru)"
+                            className="p-2 text-blue-600 hover:bg-blue-50 rounded-xl transition-all border border-blue-100 disabled:opacity-40 disabled:cursor-not-allowed"
+                            title={item.status === 'INACTIVE' ? 'Barang nonaktif' : 'Tambah Stok Masuk (Kedatangan Baru)'}
                           >
                             <Truck size={17} />
                           </button>
@@ -1301,9 +1316,16 @@ Terima kasih atas kerja samanya.`;
               {/* Calculation Preview Summary */}
               <div className="bg-slate-900 text-white rounded-2xl p-4 space-y-2.5 shadow-xl">
                 <div className="flex justify-between items-center text-xs">
-                  <span className="text-slate-400 font-bold uppercase tracking-wider">Jumlah Terjual</span>
+                  <div>
+                    <span className="text-slate-400 font-bold uppercase tracking-wider block">Jumlah Terjual</span>
+                    {unsettledPosSoldPreview > 0 && (
+                      <span className="text-[10px] text-emerald-300 font-semibold">
+                        (POS belum setor: {unsettledPosSoldPreview} pcs + selisih rak: {rackDeltaPreview} pcs)
+                      </span>
+                    )}
+                  </div>
                   <span className="font-black text-lg text-emerald-400">
-                    {soldQtyPreview} <span className="text-xs font-normal text-slate-400">pcs ({selectedItem.currentStock} - {remainingStockInput})</span>
+                    {soldQtyPreview} <span className="text-xs font-normal text-slate-400">pcs</span>
                   </span>
                 </div>
 

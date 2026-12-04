@@ -4,24 +4,31 @@ import { db as localDb } from '../database';
 import { SyncEngine } from '../sync-engine';
 import { AuditEngine } from '../audit-engine';
 import { CloudAuthService } from './cloud-auth-service';
+import { resolveAuthenticatedActor } from '../utils/security-guard';
 
 export interface CloudPullStats {
   totalDocs: number;
   collectionBreakdown: Record<string, number>;
+  failedCollections: string[];
   timestamp: string;
 }
 
 export class CloudSyncService {
   private static isPulling = false;
 
-  // Collections to synchronize from Firestore into IndexedDB
-  private static readonly SYNC_COLLECTIONS: { collectionName: string; localTable: string; idField: string }[] = [
+  private static readonly SYNC_COLLECTIONS: {
+    collectionName: string;
+    localTable: string;
+    idField: string;
+    ownerOnly?: boolean;
+  }[] = [
     { collectionName: 'products', localTable: 'products', idField: 'productId' },
-    { collectionName: 'productCosts', localTable: 'productCosts', idField: 'productId' },
+    { collectionName: 'productCosts', localTable: 'productCosts', idField: 'productId', ownerOnly: true },
     { collectionName: 'bundles', localTable: 'bundles', idField: 'bundleId' },
     { collectionName: 'customers', localTable: 'customers', idField: 'customerId' },
     { collectionName: 'suppliers', localTable: 'suppliers', idField: 'supplierId' },
     { collectionName: 'purchases', localTable: 'purchases', idField: 'purchaseId' },
+    { collectionName: 'supplierReturns', localTable: 'supplierReturns', idField: 'returnId' },
     { collectionName: 'payLaterBills', localTable: 'payLaterBills', idField: 'billId' },
     { collectionName: 'payLaterInstallments', localTable: 'payLaterInstallments', idField: 'installmentId' },
     { collectionName: 'transactions', localTable: 'transactions', idField: 'transactionId' },
@@ -30,60 +37,69 @@ export class CloudSyncService {
     { collectionName: 'stockMovements', localTable: 'stockMovements', idField: 'stockMovementId' },
     { collectionName: 'financeEvents', localTable: 'financeEvents', idField: 'financeEventId' },
     { collectionName: 'shifts', localTable: 'shifts', idField: 'shiftId' },
+    { collectionName: 'prepOrders', localTable: 'prepOrders', idField: 'orderId' },
     { collectionName: 'stockOpnames', localTable: 'stockOpnames', idField: 'opnameId' },
     { collectionName: 'digitalServices', localTable: 'digitalServices', idField: 'serviceId' },
     { collectionName: 'loyaltyEvents', localTable: 'loyaltyEvents', idField: 'loyaltyEventId' },
-    { collectionName: 'settings', localTable: 'settings', idField: 'id' }
+    { collectionName: 'paymentMethods', localTable: 'paymentMethods', idField: 'id' },
+    { collectionName: 'payrolls', localTable: 'payrolls', idField: 'id' },
+    { collectionName: 'bonusCategories', localTable: 'bonusCategories', idField: 'id' },
+    { collectionName: 'consignmentItems', localTable: 'consignmentItems', idField: 'id' },
+    { collectionName: 'consignmentArrivals', localTable: 'consignmentArrivals', idField: 'id' },
+    { collectionName: 'consignmentSettlements', localTable: 'consignmentSettlements', idField: 'id' },
+    { collectionName: 'settings', localTable: 'settings', idField: 'id' },
   ];
 
-  /**
-   * Pulls all collections from Firestore down into local IndexedDB using idempotent bulkPut,
-   * while protecting any unsynced local pending edits or deletions in syncQueue.
-   */
   static async pullAllFromCloud(userId?: string, deviceId?: string): Promise<CloudPullStats> {
     if (this.isPulling) {
       throw new Error('Proses penarikan data dari Cloud sedang berjalan. Harap tunggu...');
     }
 
     if (!navigator.onLine) {
-      throw new Error('Koneksi internet tidak terdeteksi. Harap hubungkan perangkat ke internet untuk menarik data dari Cloud.');
+      throw new Error(
+        'Koneksi internet tidak terdeteksi. Harap hubungkan perangkat ke internet untuk menarik data dari Cloud.'
+      );
     }
 
-    // Ensure device has active authenticated cloud session
-    let currentUser = auth.currentUser;
-    if (!currentUser) {
-      currentUser = await CloudAuthService.ensureAuthenticated('OWNER', userId);
+    const currentUser = auth.currentUser || (await CloudAuthService.ensureAuthenticated());
+    if (!currentUser || currentUser.isAnonymous) {
+      throw new Error(
+        'Perangkat belum terhubung ke Google Cloud. Silakan klik tombol "Hubungkan Akun Google" terlebih dahulu.'
+      );
     }
 
-    if (!currentUser) {
-      throw new Error('Perangkat belum terhubung ke Google Cloud. Silakan klik tombol "Hubungkan Akun Google" terlebih dahulu.');
-    }
+    const actor = await resolveAuthenticatedActor(userId);
+    const isOwner = actor.role === 'OWNER';
 
     this.isPulling = true;
     const breakdown: Record<string, number> = {};
+    const failedCollections: string[] = [];
     let grandTotal = 0;
 
     try {
-      for (const { collectionName, localTable, idField } of this.SYNC_COLLECTIONS) {
+      for (const { collectionName, localTable, idField, ownerOnly } of this.SYNC_COLLECTIONS) {
+        if (ownerOnly && !isOwner) continue;
+
         try {
           const queueItems = await localDb.syncQueue.where('entityType').equals(collectionName).toArray();
-          const activePending = queueItems.filter(q => q.status !== 'SYNCED');
+          const activePending = queueItems.filter((q) => q.status !== 'SYNCED');
           const pendingDeleteIds = new Set(
-            activePending.filter(q => q.action === 'DELETE').map(q => String(q.entityId))
+            activePending.filter((q) => q.action === 'DELETE').map((q) => String(q.entityId))
           );
           const pendingUpsertIds = new Set(
-            activePending.filter(q => q.action !== 'DELETE' && q.entityId).map(q => String(q.entityId))
+            activePending
+              .filter((q) => q.action !== 'DELETE' && q.entityId)
+              .map((q) => String(q.entityId))
           );
 
           const colRef = collection(firestoreDb, collectionName);
           const snapshot = await getDocs(colRef);
-          
+
           if (!snapshot.empty) {
             const items: any[] = [];
-            snapshot.forEach(docSnap => {
+            snapshot.forEach((docSnap) => {
               const data = docSnap.data();
-              // Clean cloud metadata
-              const { syncStatus, serverTimestamp, ...cleanData } = data;
+              const { syncStatus: _s, serverTimestamp: _t, ...cleanData } = data;
               const recordId = String(cleanData[idField] || cleanData.id || docSnap.id);
 
               if (pendingDeleteIds.has(recordId) || pendingDeleteIds.has(docSnap.id)) return;
@@ -92,11 +108,10 @@ export class CloudSyncService {
               items.push({
                 ...cleanData,
                 id: docSnap.id,
-                [idField]: recordId
+                [idField]: recordId,
               });
             });
 
-            // Upsert directly into local table
             const table = (localDb as any)[localTable];
             if (table && items.length > 0) {
               await table.bulkPut(items);
@@ -110,47 +125,43 @@ export class CloudSyncService {
           }
         } catch (colErr: any) {
           console.warn(`Peringatan: Gagal menarik koleksi ${collectionName}:`, colErr?.message || colErr);
-          // Only throw if critical collections fail completely
+          failedCollections.push(collectionName);
           if (['products', 'transactions', 'purchases'].includes(collectionName)) {
             handleFirestoreError(colErr, OperationType.LIST, collectionName);
           }
         }
       }
 
-      // Log audit
-      if (userId) {
-        await AuditEngine.log({
-          userId,
-          role: 'OWNER',
-          deviceId: deviceId || 'DEVICE',
-          action: 'CLOUD_DATA_PULL_SYNC',
-          module: 'SYSTEM',
-          after: {
-            totalDocs: grandTotal,
-            breakdown,
-            pulledAt: new Date().toISOString()
-          }
-        }).catch(() => {});
-      }
+      await AuditEngine.log({
+        userId: actor.userId,
+        role: actor.role,
+        deviceId: deviceId || 'DEVICE',
+        action: 'CLOUD_DATA_PULL_SYNC',
+        module: 'SYSTEM',
+        after: {
+          totalDocs: grandTotal,
+          breakdown,
+          failedCollections,
+          pulledAt: new Date().toISOString(),
+        },
+      });
 
       return {
         totalDocs: grandTotal,
         collectionBreakdown: breakdown,
-        timestamp: new Date().toISOString()
+        failedCollections,
+        timestamp: new Date().toISOString(),
       };
     } finally {
       this.isPulling = false;
     }
   }
 
-  /**
-   * Immediately flushes and pushes all pending sync queue items to Firestore.
-   */
   static async pushAllPendingQueue(): Promise<{ processedCount: number; remainingCount: number }> {
     const res = await SyncEngine.forcePushAll();
     return {
       processedCount: res.success,
-      remainingCount: res.remaining
+      remainingCount: res.remaining,
     };
   }
 }

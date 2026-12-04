@@ -33,7 +33,13 @@ export function SalesTrendChart({ transactions }: SalesTrendChartProps) {
         return txDate >= dayStart && txDate <= dayEnd && tx.status === 'COMPLETED';
       });
 
-      const totalVolume = dayTransactions.reduce((sum, tx) => sum + tx.total, 0);
+      const totalVolume = Math.max(
+        0,
+        dayTransactions.reduce(
+          (sum, tx) => sum + (tx.type === 'RETURN' ? -(tx.total || 0) : (tx.total || 0)),
+          0
+        )
+      );
 
       return {
         name: format(date, 'dd MMM'),

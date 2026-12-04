@@ -41,14 +41,17 @@ export default function StoreStatusModal({ isOpen, onClose }: StoreStatusModalPr
     if (storeConfig) {
       setSelectedStatus(storeConfig.status);
       setClosedReason(storeConfig.closedReason || '');
-      setThresholdInput((storeConfig.discrepancyApprovalThreshold || 25000).toString());
+      setThresholdInput((storeConfig.discrepancyApprovalThreshold ?? 25000).toString());
     }
   }, [storeConfig]);
 
   if (!isOpen) return null;
 
   const handleSave = async () => {
-    if (!currentUser) return;
+    if (!currentUser || !isOwner) {
+      setErrorMsg('Hanya OWNER yang dapat mengubah status operasional toko.');
+      return;
+    }
     setErrorMsg('');
     setIsSaving(true);
 
@@ -57,7 +60,10 @@ export default function StoreStatusModal({ isOpen, onClose }: StoreStatusModalPr
         throw new Error('Harap masukkan alasan penutupan toko.');
       }
 
-      const newThreshold = Number(thresholdInput) || 25000;
+      const newThreshold = thresholdInput.trim() === '' ? 25000 : Number(thresholdInput);
+      if (!Number.isFinite(newThreshold) || newThreshold < 0) {
+        throw new Error('Toleransi selisih kasir harus berupa angka minimal Rp 0.');
+      }
       await StoreStatusService.setDiscrepancyThreshold(newThreshold, currentUser.userId);
       await StoreStatusService.setStoreStatus(
         selectedStatus,
@@ -105,6 +111,7 @@ export default function StoreStatusModal({ isOpen, onClose }: StoreStatusModalPr
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
             className="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-xl transition-all"
           >
@@ -114,6 +121,13 @@ export default function StoreStatusModal({ isOpen, onClose }: StoreStatusModalPr
 
         {/* Body */}
         <div className="py-6 space-y-6">
+          {!isOwner && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl flex items-center gap-2 text-amber-800 text-xs font-bold">
+              <AlertTriangle size={16} className="shrink-0" />
+              <span>Hanya OWNER yang dapat mengubah status operasional toko.</span>
+            </div>
+          )}
+
           {/* Status Selector */}
           <div>
             <label className="text-[11px] font-black uppercase tracking-wider text-slate-600 block mb-2">
@@ -122,8 +136,9 @@ export default function StoreStatusModal({ isOpen, onClose }: StoreStatusModalPr
             <div className="grid grid-cols-2 gap-3">
               <button
                 type="button"
+                disabled={!isOwner}
                 onClick={() => setSelectedStatus('BUKA')}
-                className={`p-4 rounded-2xl border-2 flex flex-col items-center gap-2 transition-all font-black text-xs uppercase tracking-wider ${
+                className={`p-4 rounded-2xl border-2 flex flex-col items-center gap-2 transition-all font-black text-xs uppercase tracking-wider disabled:opacity-60 ${
                   selectedStatus === 'BUKA'
                     ? 'border-emerald-500 bg-emerald-50 text-emerald-800 shadow-sm'
                     : 'border-slate-200 bg-slate-50 text-slate-400 hover:bg-slate-100'
@@ -136,8 +151,9 @@ export default function StoreStatusModal({ isOpen, onClose }: StoreStatusModalPr
 
               <button
                 type="button"
+                disabled={!isOwner}
                 onClick={() => setSelectedStatus('TUTUP')}
-                className={`p-4 rounded-2xl border-2 flex flex-col items-center gap-2 transition-all font-black text-xs uppercase tracking-wider ${
+                className={`p-4 rounded-2xl border-2 flex flex-col items-center gap-2 transition-all font-black text-xs uppercase tracking-wider disabled:opacity-60 ${
                   selectedStatus === 'TUTUP'
                     ? 'border-rose-500 bg-rose-50 text-rose-800 shadow-sm'
                     : 'border-slate-200 bg-slate-50 text-slate-400 hover:bg-slate-100'
@@ -171,10 +187,11 @@ export default function StoreStatusModal({ isOpen, onClose }: StoreStatusModalPr
               </label>
               <input
                 type="text"
+                disabled={!isOwner}
                 placeholder="Contoh: Tutup harian pukul 21:00, Istirahat makan siang, Audit stok"
                 value={closedReason ?? ''}
                 onChange={(e) => setClosedReason(e.target.value)}
-                className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-xs text-slate-900 outline-none focus:ring-2 focus:ring-rose-500"
+                className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-xs text-slate-900 outline-none focus:ring-2 focus:ring-rose-500 disabled:opacity-60"
               />
             </div>
           )}
@@ -225,8 +242,8 @@ export default function StoreStatusModal({ isOpen, onClose }: StoreStatusModalPr
           <button
             type="button"
             onClick={handleSave}
-            disabled={isSaving}
-            className="flex-2 py-3 bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-blue-200 transition-all flex items-center justify-center gap-2"
+            disabled={isSaving || !isOwner}
+            className="flex-2 py-3 bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-blue-200 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
           >
             <ShieldCheck size={16} />
             {isSaving ? 'Menyimpan...' : 'Simpan Status Toko'}

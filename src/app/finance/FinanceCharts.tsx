@@ -27,14 +27,14 @@ import {
   startOfWeek, 
   endOfWeek, 
   eachDayOfInterval, 
-  format, 
-  isWithinInterval, 
-  parseISO 
+  format
 } from 'date-fns';
+import { getLocalDateString } from '@/core/utils/date-helper';
 
 const CATEGORY_COLORS: Record<string, string> = {
   SEMBAKO: '#2563eb',       // Blue 600
   FISH: '#059669',          // Emerald 600
+  FRUIT: '#0d9488',         // Teal 600
   DIGITAL: '#7c3aed',       // Violet 600
   SIDE_PRODUCT: '#d97706',  // Amber 600
   BUNDLE: '#e11d48',        // Rose 600
@@ -45,6 +45,7 @@ const CATEGORY_COLORS: Record<string, string> = {
 const CATEGORY_NAMES: Record<string, string> = {
   SEMBAKO: 'Sembako & Beras',
   FISH: 'Ikan Hidup Konsumsi',
+  FRUIT: 'Buah Segar',
   DIGITAL: 'Layanan Digital & Pulsa',
   SIDE_PRODUCT: 'Produk Sampingan',
   BUNDLE: 'Paket Bundle',
@@ -75,12 +76,8 @@ const FULL_DAY_NAMES_ID: Record<string, string> = {
 export default function FinanceCharts() {
   const [metricView, setMetricView] = useState<'revenue' | 'volume'>('revenue');
 
-  // Query completed transactions and products
-  const transactions = useLiveQuery(() => 
-    db.transactions
-      .filter(tx => tx.status === 'COMPLETED')
-      .toArray()
-  );
+  // Query all transactions to handle COMPLETED sales and RETURN deductions accurately
+  const transactions = useLiveQuery(() => db.transactions.toArray());
 
   const products = useLiveQuery(() => db.products.toArray());
   const bundles = useLiveQuery(() => db.bundles.toArray());
@@ -123,10 +120,10 @@ export default function FinanceCharts() {
   } = useMemo(() => {
     const daysInWeek = eachDayOfInterval({ start: weekStart, end: weekEnd });
     
-    // Initialize day buckets
+    // Initialize day buckets (using local WIB date keys)
     const dayMap = new Map<string, { dateStr: string; label: string; fullLabel: string; revenue: number; orders: number }>();
     for (const d of daysInWeek) {
-      const dateKey = format(d, 'yyyy-MM-dd');
+      const dateKey = getLocalDateString(d);
       const dayShort = format(d, 'EEE');
       dayMap.set(dateKey, {
         dateStr: dateKey,
@@ -141,6 +138,7 @@ export default function FinanceCharts() {
     const categoryTotals: Record<string, number> = {
       SEMBAKO: 0,
       FISH: 0,
+      FRUIT: 0,
       DIGITAL: 0,
       SIDE_PRODUCT: 0,
       BUNDLE: 0,
@@ -151,22 +149,20 @@ export default function FinanceCharts() {
     let totalOrd = 0;
 
     if (transactions && transactions.length > 0) {
+      const txById = new Map(transactions.map(t => [t.transactionId, t]));
       for (const tx of transactions) {
-        const txDate = tx.clientTimestamp ? parseISO(tx.clientTimestamp) : null;
-        if (!txDate) continue;
+        if (tx.status !== 'COMPLETED' || !tx.clientTimestamp) continue;
+        const dateKey = getLocalDateString(tx.clientTimestamp);
+        const dayEntry = dayMap.get(dateKey);
+        if (!dayEntry) continue;
 
-        if (isWithinInterval(txDate, { start: weekStart, end: weekEnd })) {
-          const dateKey = format(txDate, 'yyyy-MM-dd');
-          const dayEntry = dayMap.get(dateKey);
-          if (dayEntry) {
-            dayEntry.revenue += Number(tx.total || 0);
-            dayEntry.orders += 1;
-          }
-
-          totalRev += Number(tx.total || 0);
+        if (tx.type === 'SALE' || tx.type === 'GAJIAN') {
+          const amt = Number(tx.total || 0);
+          dayEntry.revenue += amt;
+          dayEntry.orders += 1;
+          totalRev += amt;
           totalOrd += 1;
 
-          // Categorize items
           if (tx.items && tx.items.length > 0) {
             for (const item of tx.items) {
               const prod = productMap.get(item.productId);
@@ -175,8 +171,14 @@ export default function FinanceCharts() {
               categoryTotals[pType] = (categoryTotals[pType] || 0) + itemTotal;
             }
           } else {
-            // Default allocation if no line items
-            categoryTotals.SEMBAKO += Number(tx.total || 0);
+            categoryTotals.SEMBAKO += amt;
+          }
+        } else if (tx.type === 'RETURN') {
+          const origTx = tx.originalTransactionId ? txById.get(tx.originalTransactionId) : undefined;
+          if (!origTx || origTx.status === 'COMPLETED') {
+            const retAmt = Number(tx.total || 0);
+            dayEntry.revenue -= retAmt;
+            totalRev -= retAmt;
           }
         }
       }

@@ -26,6 +26,7 @@ import { useDeviceId } from '@/core/device-store';
 import { useToastStore } from '@/core/toast-store';
 import { cloudSetDoc } from '@/core/firestore-realtime';
 import { DataResetService } from '@/core/services/data-reset-service';
+import { assertSessionRole } from '@/core/utils/security-guard';
 import type { DigitalServiceType } from '@/core/types';
 import { 
   DigitalFeeService, 
@@ -122,11 +123,17 @@ export default function DigitalServices() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedType || !currentUser) return;
+    if (!selectedType) return;
+
+    const cleanRef = formData.ref.trim();
+    if (!cleanRef) {
+      addToast('Nomor tujuan / referensi wajib diisi.', 'error');
+      return;
+    }
 
     const principal = Number(formData.principal);
-    const fee = Number(formData.fee);
-    if (principal <= 0 || fee < 0) {
+    const fee = isFeeLocked ? Number(calculatedFeeInfo?.fee ?? 0) : Number(formData.fee);
+    if (!Number.isFinite(principal) || principal <= 0 || !Number.isFinite(fee) || fee < 0) {
       addToast('Masukkan nominal pokok dan biaya admin yang valid.', 'error');
       return;
     }
@@ -138,11 +145,17 @@ export default function DigitalServices() {
     const total = principal + fee;
 
     try {
+      const actor = await assertSessionRole(
+        ['OWNER', 'MANAGER', 'KASIR'],
+        currentUser?.userId,
+        'Akses ditolak: Silakan login sebagai staf aktif untuk mencatat layanan digital.'
+      );
+
       const serviceData = {
         serviceId,
         transactionId,
         serviceType: selectedType,
-        customerReference: formData.ref,
+        customerReference: cleanRef,
         principal,
         fee,
         total,
@@ -150,9 +163,6 @@ export default function DigitalServices() {
         createdAt: timestamp,
         timestamp
       };
-
-      // 1. Save Service Record (cloudSetDoc updates local Dexie + queues Firestore sync)
-      await cloudSetDoc('digitalServices', serviceId, serviceData);
 
       // 2. Finance Events: Strictly separating WARUNG (Physical) and UANG_DIGITAL (Digital) vaults as per PRD
       const financeEvents: any[] = [];
@@ -168,8 +178,8 @@ export default function DigitalServices() {
           direction: 'OUT',
           referenceId: serviceId,
           referenceType: 'INTERNAL_TRANSFER',
-          description: `Penyerahan Tunai: Tarik Tunai ${formData.ref}`,
-          userId: currentUser.userId,
+          description: `Penyerahan Tunai: Tarik Tunai ${cleanRef}`,
+          userId: actor.userId,
           deviceId,
           timestamp
         });
@@ -182,8 +192,8 @@ export default function DigitalServices() {
           direction: 'IN',
           referenceId: serviceId,
           referenceType: 'INTERNAL_TRANSFER',
-          description: `Saldo Digital Masuk: Tarik Tunai ${formData.ref}`,
-          userId: currentUser.userId,
+          description: `Saldo Digital Masuk: Tarik Tunai ${cleanRef}`,
+          userId: actor.userId,
           deviceId,
           timestamp
         });
@@ -197,8 +207,8 @@ export default function DigitalServices() {
             direction: 'IN',
             referenceId: serviceId,
             referenceType: 'SERVICE_REVENUE',
-            description: `Fee Admin Tarik Tunai: ${formData.ref}`,
-            userId: currentUser.userId,
+            description: `Fee Admin Tarik Tunai: ${cleanRef}`,
+            userId: actor.userId,
             deviceId,
             timestamp
           });
@@ -213,8 +223,8 @@ export default function DigitalServices() {
           direction: 'IN',
           referenceId: serviceId,
           referenceType: 'INTERNAL_TRANSFER',
-          description: `Tunai Pokok: ${serviceLabel} ${formData.ref}`,
-          userId: currentUser.userId,
+          description: `Tunai Pokok: ${serviceLabel} ${cleanRef}`,
+          userId: actor.userId,
           deviceId,
           timestamp
         });
@@ -228,8 +238,8 @@ export default function DigitalServices() {
             direction: 'IN',
             referenceId: serviceId,
             referenceType: 'SERVICE_REVENUE',
-            description: `Fee Admin: ${serviceLabel} ${formData.ref}`,
-            userId: currentUser.userId,
+            description: `Fee Admin: ${serviceLabel} ${cleanRef}`,
+            userId: actor.userId,
             deviceId,
             timestamp
           });
@@ -243,21 +253,25 @@ export default function DigitalServices() {
           direction: 'OUT',
           referenceId: serviceId,
           referenceType: 'INTERNAL_TRANSFER',
-          description: `Saldo Digital Keluar: ${serviceLabel} ${formData.ref}`,
-          userId: currentUser.userId,
+          description: `Saldo Digital Keluar: ${serviceLabel} ${cleanRef}`,
+          userId: actor.userId,
           deviceId,
           timestamp
         });
       }
 
-      for (const fe of financeEvents) {
-        await cloudSetDoc('financeEvents', fe.financeEventId, fe);
-      }
+      // 1 & 2 Atomic Persistence (Service Record + Finance Events + Sync Queue)
+      await db.transaction('rw', [db.digitalServices, db.financeEvents, db.syncQueue], async () => {
+        await cloudSetDoc('digitalServices', serviceId, serviceData);
+        for (const fe of financeEvents) {
+          await cloudSetDoc('financeEvents', fe.financeEventId, fe);
+        }
+      });
 
       // 3. Audit
       await AuditEngine.log({
-        userId: currentUser.userId,
-        role: currentUser.role,
+        userId: actor.userId,
+        role: actor.role,
         deviceId,
         action: 'CREATE_DIGITAL_SERVICE',
         module: 'DIGITAL',
@@ -268,9 +282,9 @@ export default function DigitalServices() {
       setFormData({ ref: '', principal: '', fee: '2000' });
       setSelectedType(null);
       addToast(`Layanan Digital (${serviceLabel}) berhasil dicatat ke buku kas!`, 'success');
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      addToast('Gagal memproses layanan digital.', 'error');
+      addToast(err?.message || 'Gagal memproses layanan digital.', 'error');
     } finally {
       setIsProcessing(false);
     }
@@ -313,6 +327,7 @@ export default function DigitalServices() {
         {SERVICES.map((s) => (
           <button
             key={s.type}
+            type="button"
             onClick={() => setSelectedType(s.type)}
             className={`flex flex-col items-center justify-center p-6 rounded-3xl border-2 transition-all ${
               selectedType === s.type ? 'border-blue-500 bg-blue-50 shadow-lg' : 'border-slate-100 bg-white hover:border-blue-200'
@@ -463,6 +478,7 @@ export default function DigitalServices() {
               </div>
 
               <button
+                type="submit"
                 disabled={isProcessing}
                 className="w-full py-4 bg-blue-600 text-white font-black uppercase tracking-widest rounded-2xl hover:bg-blue-500 shadow-lg shadow-blue-200 transition-all disabled:bg-slate-200 disabled:text-slate-400"
               >
@@ -558,6 +574,7 @@ export default function DigitalServices() {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm animate-fadeIn">
           <div className="bg-slate-50 rounded-3xl shadow-2xl border border-slate-200 w-full max-w-5xl max-h-[90vh] overflow-y-auto p-6 relative">
             <button
+              type="button"
               onClick={() => setShowSettingsModal(false)}
               className="absolute top-6 right-6 p-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 transition-colors z-20"
               title="Tutup Modal Pengaturan"

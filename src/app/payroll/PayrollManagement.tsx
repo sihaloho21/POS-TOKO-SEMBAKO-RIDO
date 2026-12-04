@@ -55,13 +55,13 @@ export default function PayrollManagement({ onNavigate }: { onNavigate?: (tab: s
   }, []);
 
   const allRecords = React.useMemo(() => {
-    const list = (cloudPayrolls && cloudPayrolls.length > 0) ? cloudPayrolls : (localPayrolls || []);
+    const list = (!cloudLoading && cloudPayrolls) ? cloudPayrolls : (localPayrolls || []);
     return [...list].sort((a, b) => {
       const dateA = a.paymentDate || a.createdAt || '';
       const dateB = b.paymentDate || b.createdAt || '';
       return dateB.localeCompare(dateA);
     });
-  }, [cloudPayrolls, localPayrolls]);
+  }, [cloudPayrolls, cloudLoading, localPayrolls]);
 
   // Auto-seeding bonus categories on mount disabled so only Admin/Owner data enters DB
 
@@ -124,10 +124,10 @@ export default function PayrollManagement({ onNavigate }: { onNavigate?: (tab: s
   const regularCount = filteredRecords.filter(r => !r.isBackdated).length;
 
   const handleConfirmDelete = async () => {
-    if (!recordToDelete) return;
+    if (!recordToDelete || !currentUser) return;
     setIsDeleting(true);
     try {
-      await PayrollService.deletePayroll(recordToDelete.id, currentUser.role);
+      await PayrollService.deletePayroll(recordToDelete.id, currentUser.userId);
       addToast(`Catatan penggajian ${recordToDelete.employeeName} berhasil dihapus`, 'success');
       setRecordToDelete(null);
     } catch (err: any) {

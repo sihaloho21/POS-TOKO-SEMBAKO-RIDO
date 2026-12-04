@@ -2,7 +2,8 @@ import React from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { StaffDebtService, type StaffDebtItem } from '@/core/services/staff-debt-service';
 import { db } from '@/core/database';
-import { format, isPast, parseISO, differenceInDays } from 'date-fns';
+import { format, parseISO, differenceInDays, startOfDay } from 'date-fns';
+import { isPastLocalDate } from '@/core/utils/date-helper';
 import {
   AlertTriangle,
   Wallet,
@@ -22,22 +23,27 @@ interface OverdueKasbonAlertProps {
 export function OverdueKasbonAlert({ onNavigateToKasbon }: OverdueKasbonAlertProps) {
   const staffDebts = useLiveQuery(() => StaffDebtService.getStaffDebts(), []);
 
-  // Filter overdue and active debts
-  const overdueDebts = React.useMemo(() => {
+  const activeDebts = React.useMemo(() => {
     if (!staffDebts) return [];
-    return staffDebts.filter(d => d.remainingAmount > 0 && isPast(parseISO(d.dueDate)));
+    return staffDebts.filter(
+      d => d.status !== 'PAID' && d.status !== 'VOIDED' && d.remainingAmount > 0
+    );
   }, [staffDebts]);
+
+  // Filter overdue and non-overdue active debts using local calendar day
+  const overdueDebts = React.useMemo(() => {
+    return activeDebts.filter(d => d.dueDate && isPastLocalDate(d.dueDate));
+  }, [activeDebts]);
 
   const activeNonOverdueDebts = React.useMemo(() => {
-    if (!staffDebts) return [];
-    return staffDebts.filter(d => d.remainingAmount > 0 && !isPast(parseISO(d.dueDate)));
-  }, [staffDebts]);
+    return activeDebts.filter(d => !d.dueDate || !isPastLocalDate(d.dueDate));
+  }, [activeDebts]);
 
   const totalOverdueAmount = overdueDebts.reduce((sum, d) => sum + d.remainingAmount, 0);
-  const totalActiveAmount = (staffDebts || []).reduce((sum, d) => sum + d.remainingAmount, 0);
+  const totalActiveAmount = activeDebts.reduce((sum, d) => sum + d.remainingAmount, 0);
 
   // If there are no active debts at all, don't show the banner
-  if (!staffDebts || (overdueDebts.length === 0 && activeNonOverdueDebts.length === 0)) {
+  if (!staffDebts || activeDebts.length === 0) {
     return null;
   }
 
@@ -88,7 +94,7 @@ export function OverdueKasbonAlert({ onNavigateToKasbon }: OverdueKasbonAlertPro
           {/* List of Overdue Cashiers */}
           <div className="mt-4 pt-3 border-t border-rose-200/80 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
             {overdueDebts.slice(0, 3).map((item) => {
-              const daysLate = differenceInDays(new Date(), parseISO(item.dueDate));
+              const daysLate = Math.max(1, differenceInDays(startOfDay(new Date()), startOfDay(parseISO(item.dueDate))));
               return (
                 <div
                   key={item.receivable.receivableId}

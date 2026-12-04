@@ -85,9 +85,10 @@ export default function ShiftSummaryWidget({ onOpenShiftTab }: { onOpenShiftTab?
 
     for (const tx of txs) {
       const amt = Number(tx.total || 0);
+      const method = (tx.paymentMethodId || 'CASH').toUpperCase();
       if (tx.type === 'RETURN') {
         total -= amt;
-        if (tx.paymentMethodId === 'CASH') {
+        if (method === 'CASH') {
           cashReturns += amt;
           cash -= amt;
         } else {
@@ -97,13 +98,32 @@ export default function ShiftSummaryWidget({ onOpenShiftTab }: { onOpenShiftTab?
       }
 
       total += amt;
-      if (tx.paymentMethodId === 'CASH') {
+      const debt = Number(tx.remainingDebtAmount || 0);
+      if (tx.type === 'GAJIAN' && debt <= 0 && (tx.paidAmount === undefined || tx.paidAmount === 0)) {
+        gajian += amt;
+        nonCash += amt;
+        continue;
+      }
+
+      if (debt > 0 || tx.type === 'GAJIAN') {
+        const paidNow = Math.max(0, Number(tx.paidAmount ?? (amt - debt)));
+        const debtPart = Math.max(0, debt || (amt - paidNow));
+        gajian += debtPart;
+        nonCash += debtPart;
+        if (paidNow > 0) {
+          if (method === 'CASH') {
+            cash += paidNow;
+          } else {
+            nonCash += paidNow;
+          }
+        }
+        continue;
+      }
+
+      if (method === 'CASH') {
         cash += amt;
       } else {
         nonCash += amt;
-      }
-      if (tx.type === 'GAJIAN') {
-        gajian += amt;
       }
     }
 
@@ -113,6 +133,7 @@ export default function ShiftSummaryWidget({ onOpenShiftTab }: { onOpenShiftTab?
     const storageBreakdown: Record<string, number> = {
       WARUNG: 0,
       IKAN: 0,
+      BUAH: 0,
       UANG_DIGITAL: 0
     };
 
@@ -140,15 +161,22 @@ export default function ShiftSummaryWidget({ onOpenShiftTab }: { onOpenShiftTab?
 
   const handleQuickOpenShift = async () => {
     if (!currentUser) return;
+    const bills = Number(startingCashBillsInput) || 0;
+    const coins = Number(startingCashCoinsInput) || 0;
+    if (!Number.isFinite(bills) || bills < 0 || !Number.isFinite(coins) || coins < 0) {
+      addToast('Modal uang lembaran dan koin tidak boleh negatif.', 'error');
+      return;
+    }
+
     setIsSubmitting(true);
     try {
-      const totalStartingCash = (Number(startingCashBillsInput) || 0) + (Number(startingCashCoinsInput) || 0);
+      const totalStartingCash = bills + coins;
       await ShiftService.openShift({
         userId: currentUser.userId,
         deviceId,
         startingCash: totalStartingCash,
-        startingCashBills: Number(startingCashBillsInput) || 0,
-        startingCashCoins: Number(startingCashCoinsInput) || 0
+        startingCashBills: bills,
+        startingCashCoins: coins
       });
       setIsOpeningShift(false);
     } catch (err: any) {
@@ -184,6 +212,7 @@ export default function ShiftSummaryWidget({ onOpenShiftTab }: { onOpenShiftTab?
                 <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[8px] text-slate-400 font-bold">L:</span>
                 <input
                   type="number"
+                  min="0"
                   value={startingCashBillsInput ?? ''}
                   onChange={(e) => setStartingCashBillsInput(e.target.value)}
                   placeholder="Lembar"
@@ -194,6 +223,7 @@ export default function ShiftSummaryWidget({ onOpenShiftTab }: { onOpenShiftTab?
                 <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[8px] text-slate-400 font-bold">K:</span>
                 <input
                   type="number"
+                  min="0"
                   value={startingCashCoinsInput ?? ''}
                   onChange={(e) => setStartingCashCoinsInput(e.target.value)}
                   placeholder="Koin"
@@ -379,7 +409,7 @@ export default function ShiftSummaryWidget({ onOpenShiftTab }: { onOpenShiftTab?
                 Omzet per Storage Keuangan
               </span>
             </div>
-            <div className="grid grid-cols-3 gap-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
               <div className="flex flex-col">
                 <span className="text-[8px] text-slate-500 font-bold uppercase">Warung</span>
                 <span className="font-black text-slate-200 tabular-nums">
@@ -390,6 +420,12 @@ export default function ShiftSummaryWidget({ onOpenShiftTab }: { onOpenShiftTab?
                 <span className="text-[8px] text-slate-500 font-bold uppercase">Ikan</span>
                 <span className="font-black text-blue-400 tabular-nums">
                   Rp {(shiftMetrics?.storageBreakdown?.['IKAN'] || 0).toLocaleString()}
+                </span>
+              </div>
+              <div className="flex flex-col sm:border-l border-slate-800 sm:pl-4">
+                <span className="text-[8px] text-slate-500 font-bold uppercase">Buah</span>
+                <span className="font-black text-amber-400 tabular-nums">
+                  Rp {(shiftMetrics?.storageBreakdown?.['BUAH'] || 0).toLocaleString()}
                 </span>
               </div>
               <div className="flex flex-col border-l border-slate-800 pl-4">

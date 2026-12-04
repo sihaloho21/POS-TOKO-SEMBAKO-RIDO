@@ -23,9 +23,12 @@ import {
   YAxis,
   Tooltip
 } from 'recharts';
-import { subDays, startOfDay, format, eachDayOfInterval, differenceInDays } from 'date-fns';
+import { subDays, format, eachDayOfInterval, endOfDay, startOfDay } from 'date-fns';
+import { getLocalDateString, isPastLocalDate } from '@/core/utils/date-helper';
+import { getMovementDelta } from '@/core/services/stock-service';
 
 function SparklineCard({ label, value, subtext, icon, color, data, type = 'area' }: any) {
+  const safeId = `color-${String(label || 'chart').replace(/[^a-zA-Z0-9_-]/g, '-')}`;
   return (
     <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm hover:shadow-md transition-all flex flex-col h-full">
       <div className="flex justify-between items-start mb-4">
@@ -44,7 +47,7 @@ function SparklineCard({ label, value, subtext, icon, color, data, type = 'area'
           {type === 'area' ? (
             <AreaChart data={data}>
               <defs>
-                <linearGradient id={`color-${label}`} x1="0" y1="0" x2="0" y2="1">
+                <linearGradient id={safeId} x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor={color.includes('blue') ? '#3b82f6' : '#10b981'} stopOpacity={0.3}/>
                   <stop offset="95%" stopColor={color.includes('blue') ? '#3b82f6' : '#10b981'} stopOpacity={0}/>
                 </linearGradient>
@@ -55,7 +58,7 @@ function SparklineCard({ label, value, subtext, icon, color, data, type = 'area'
                 stroke={color.includes('blue') ? '#3b82f6' : '#10b981'} 
                 strokeWidth={2} 
                 fillOpacity={1} 
-                fill={`url(#color-${label})`} 
+                fill={`url(#${safeId})`} 
               />
             </AreaChart>
           ) : (
@@ -76,31 +79,43 @@ function SparklineCard({ label, value, subtext, icon, color, data, type = 'area'
 export function SummaryCards({ onTabChange }: { onTabChange?: (tab: string) => void } = {}) {
   const stats = useLiveQuery(async () => {
     const now = new Date();
-    const today = now.toISOString().split('T')[0];
+    const todayLocal = getLocalDateString(now);
 
-    // 1. Weekly Trend Data
+    // 1. Weekly Trend Data using local calendar dates (WIB safe)
     const last7Days = eachDayOfInterval({
       start: subDays(now, 6),
       end: now
     });
 
-    const transactions = await db.transactions
-      .where('status')
-      .equals('COMPLETED')
-      .toArray();
+    const [transactions, products, movements, receivables, customers] = await Promise.all([
+      db.transactions.where('status').equals('COMPLETED').toArray(),
+      db.products.toArray(),
+      db.stockMovements.toArray(),
+      db.receivables.toArray(),
+      db.customers.toArray()
+    ]);
 
     const revenueTrend = last7Days.map(date => {
-      const d = date.toISOString().split('T')[0];
-      const dayTxs = transactions.filter(tx => tx.clientTimestamp.startsWith(d));
+      const dayStart = startOfDay(date);
+      const dayEnd = endOfDay(date);
+      const dayTxs = transactions.filter(tx => {
+        const txDate = new Date(tx.clientTimestamp);
+        return txDate >= dayStart && txDate <= dayEnd;
+      });
+      const net = dayTxs.reduce((sum, tx) => sum + (tx.type === 'RETURN' ? -(tx.total || 0) : (tx.total || 0)), 0);
       return {
         name: format(date, 'EEE'),
-        value: dayTxs.reduce((sum, tx) => sum + tx.total, 0)
+        value: Math.max(0, net)
       };
     });
 
     const volumeTrend = last7Days.map(date => {
-      const d = date.toISOString().split('T')[0];
-      const dayTxs = transactions.filter(tx => tx.clientTimestamp.startsWith(d));
+      const dayStart = startOfDay(date);
+      const dayEnd = endOfDay(date);
+      const dayTxs = transactions.filter(tx => {
+        const txDate = new Date(tx.clientTimestamp);
+        return tx.type !== 'RETURN' && txDate >= dayStart && txDate <= dayEnd;
+      });
       return {
         name: format(date, 'EEE'),
         value: dayTxs.length
@@ -111,40 +126,65 @@ export function SummaryCards({ onTabChange }: { onTabChange?: (tab: string) => v
     const totalSalesToday = revenueTrend[revenueTrend.length - 1].value;
     const todayVolume = volumeTrend[volumeTrend.length - 1].value;
 
-    // 3. Low Stock Items
-    const lowStockCount = await db.products
-      .filter(p => p.status === 'ACTIVE' && p.stock <= p.minimumStock)
-      .count();
+    // 3. Derived Low Stock Items
+    const seenMovements = new Set<string>();
+    const derivedMap = new Map<string, number>();
+    for (const m of movements) {
+      const key = m.stockMovementId || `${m.referenceId}_${m.movementType}_${m.clientTimestamp || m.timestamp || ''}`;
+      if (seenMovements.has(key)) continue;
+      seenMovements.add(key);
+      derivedMap.set(m.productId, (derivedMap.get(m.productId) || 0) + (m.movementType ? getMovementDelta(m) : Number(m.quantity || 0)));
+    }
+    const lowStockCount = products.filter(p => {
+      if (p.status !== 'ACTIVE' || p.productType === 'BUNDLE') return false;
+      const derived = derivedMap.has(p.productId)
+        ? Number((derivedMap.get(p.productId) || 0).toFixed(4))
+        : Number(p.stock ?? 0);
+      return derived <= (p.minimumStock ?? 0);
+    }).length;
 
-    // 4. Top Selling Item Today
-    const todayTxs = transactions.filter(tx => tx.clientTimestamp.startsWith(today));
+    // 4. Top Selling Item Today (local calendar day, subtracting RETURN items)
+    const todayTxs = transactions.filter(tx => getLocalDateString(tx.clientTimestamp) === todayLocal);
     const itemSales: Record<string, { name: string; count: number }> = {};
     todayTxs.forEach(tx => {
+      const sign = tx.type === 'RETURN' ? -1 : 1;
       tx.items.forEach(item => {
         if (!itemSales[item.productId]) {
           itemSales[item.productId] = { name: item.nameSnapshot, count: 0 };
         }
-        itemSales[item.productId].count += item.quantity;
+        itemSales[item.productId].count += item.quantity * sign;
       });
     });
 
-    const topItem = Object.values(itemSales).sort((a, b) => b.count - a.count)[0];
+    const topItem = Object.values(itemSales)
+      .filter(i => i.count > 0)
+      .sort((a, b) => b.count - a.count)[0];
 
-    // 5. Total Outstanding Debt (Total Piutang)
-    const receivables = await db.receivables.toArray();
+    // 5. Total Outstanding Customer Debt (excluding VOIDED and Staff Kasbon)
+    const staffCustomerIds = new Set(
+      customers
+        .filter(c => c.name?.toLowerCase().startsWith('kasir - ') || c.notes?.includes('Akun Piutang Karyawan'))
+        .map(c => c.customerId)
+    );
     let totalOutstandingDebt = 0;
     let activeReceivablesCount = 0;
     let overdueDebtCount = 0;
     let overdueDebtAmount = 0;
-    const nowTime = new Date();
 
     receivables.forEach(r => {
+      const isStaff = Boolean(
+        r.isStaffDebt ||
+        staffCustomerIds.has(r.customerId) ||
+        r.transactionId?.startsWith('SHIFT-') ||
+        r.transactionId?.startsWith('KASBON-')
+      );
+      if (isStaff || r.status === 'VOIDED' || r.status === 'PAID') return;
+
       const rem = Number(r.remainingAmount || 0);
-      if (rem > 0 && r.status !== 'PAID' && r.status !== 'VOIDED') {
+      if (rem > 0) {
         totalOutstandingDebt += rem;
         activeReceivablesCount++;
-        const due = new Date(r.dueDate);
-        if (due < nowTime && differenceInDays(nowTime, due) >= 1) {
+        if (r.dueDate && isPastLocalDate(r.dueDate)) {
           overdueDebtCount++;
           overdueDebtAmount += rem;
         }

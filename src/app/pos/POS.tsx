@@ -1,9 +1,10 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { db } from '@/core/database';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { useFirestoreCollection } from '@/core/firestore-realtime';
+import { useFirestoreCollection, cloudSetDoc } from '@/core/firestore-realtime';
 import { TransactionEngine } from '@/core/transaction-engine';
 import { PricingEngine } from '@/core/pricing-engine';
+import { AuditEngine } from '@/core/audit-engine';
 import { useAuthStore } from '@/core/auth-store';
 import { 
   Search, 
@@ -50,7 +51,7 @@ import { SalesHistory } from './SalesHistory';
 import { LoyaltyEngine } from '@/core/loyalty-engine';
 import { formatMultiUnitBreakdown, getProductAvailableUnits } from '@/core/utils/unit-helper';
 import { motion, AnimatePresence } from 'motion/react';
-import type { Product, TransactionItem, Customer, Transaction, Bundle, GajianTempoType, MoneyStorageId } from '@/core/types';
+import type { Product, TransactionItem, Customer, Transaction, Bundle, GajianTempoType, MoneyStorageId, ConsignmentItem } from '@/core/types';
 import { calculateGajianDueDate, formatGajianDueDateLabel } from '@/core/utils/gajian-tempo';
 import { v4 as uuidv4 } from 'uuid';
 import { ShiftService } from '@/core/services/shift-service';
@@ -90,7 +91,7 @@ export function WeightModal({ product, onConfirm, onClose }: { product: Product,
           <div>
             <h3 className="font-black text-slate-900 text-base uppercase tracking-tight">{product.name}</h3>
             <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
-              Timbangan Kasir ({product.baseUnit || 'KG'}) • Rp {product.normalPrice.toLocaleString()}/kg
+              Timbangan Kasir ({product.baseUnit || 'KG'}) • Rp {product.normalPrice.toLocaleString()}/{(product.baseUnit || 'KG').toLowerCase()}
             </p>
           </div>
         </div>
@@ -177,9 +178,10 @@ export default function POS() {
   const { currentUser } = useAuthStore();
   const { addToast } = useToastStore();
   const [search, setSearch] = useState('');
-  const [selectedCategoryTab, setSelectedCategoryTab] = useState<'ALL' | 'FRUIT' | 'FISH' | 'BUNDLE' | 'SEMBAKO'>('ALL');
+  const [selectedCategoryTab, setSelectedCategoryTab] = useState<'ALL' | 'FRUIT' | 'FISH' | 'BUNDLE' | 'SEMBAKO' | 'TITIPAN'>('ALL');
   const [cart, setCart] = useState<TransactionItem[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
+  const isProcessingRef = useRef(false);
   const [showSuccess, setShowSuccess] = useState(false);
   const [lastTx, setLastTx] = useState<Transaction | null>(null);
   
@@ -195,6 +197,8 @@ export default function POS() {
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<'CASH' | 'QRIS' | 'TRANSFER'>('CASH');
   const [cashTendered, setCashTendered] = useState<number>(0);
+  const [isNonCashConfirmed, setIsNonCashConfirmed] = useState(false);
+  const [pendingExpressCheckout, setPendingExpressCheckout] = useState<{ cashTendered?: number } | null>(null);
 
   // Partial Payment / Bon Kasir States (Uang Pembeli Kurang)
   const [allowPartialDebt, setAllowPartialDebt] = useState(false);
@@ -217,8 +221,11 @@ export default function POS() {
   const [newProductName, setNewProductName] = useState('');
   const [newProductBarcode, setNewProductBarcode] = useState('');
   const [newProductPrice, setNewProductPrice] = useState('');
+  const [newProductHpp, setNewProductHpp] = useState('');
   const [newProductCategory, setNewProductCategory] = useState<'SEMBAKO' | 'FISH' | 'MINUMAN' | 'LAINNYA'>('SEMBAKO');
   const [newProductUnit, setNewProductUnit] = useState('PCS');
+  const [quickAddOwnerPin, setQuickAddOwnerPin] = useState('');
+  const [quickAddPinError, setQuickAddPinError] = useState('');
 
   // Camera Barcode Scanner
   const [isCameraScannerOpen, setIsCameraScannerOpen] = useState(false);
@@ -362,6 +369,7 @@ export default function POS() {
   }, [cloudProducts, localProducts]);
 
   const products = React.useMemo(() => {
+    if (selectedCategoryTab === 'TITIPAN') return [];
     return rawProducts.filter(p => {
       if (p.status !== 'ACTIVE') return false;
       if (selectedCategoryTab === 'FRUIT' && p.productType !== 'FRUIT') return false;
@@ -379,6 +387,26 @@ export default function POS() {
       );
     });
   }, [rawProducts, search, selectedCategoryTab]);
+
+  const { data: cloudConsignments } = useFirestoreCollection<ConsignmentItem>('consignmentItems');
+  const localConsignments = useLiveQuery(() => db.consignmentItems.toArray(), []);
+  const rawConsignments = React.useMemo(() => {
+    if (cloudConsignments && cloudConsignments.length > 0) return cloudConsignments;
+    return localConsignments || [];
+  }, [cloudConsignments, localConsignments]);
+
+  const activeConsignments = React.useMemo(() => {
+    if (selectedCategoryTab !== 'ALL' && selectedCategoryTab !== 'TITIPAN') return [];
+    const q = search.toLowerCase();
+    return rawConsignments.filter(ci => {
+      if (ci.status !== 'ACTIVE' || (ci.currentStock || 0) <= 0) return false;
+      if (!search) return true;
+      return (
+        (ci.name || '').toLowerCase().includes(q) ||
+        (ci.barcode || '').includes(search)
+      );
+    });
+  }, [rawConsignments, search, selectedCategoryTab]);
 
   const { data: cloudCustomers } = useFirestoreCollection<Customer>('customers');
   const localCustomers = useLiveQuery(() => db.customers.toArray());
@@ -476,6 +504,7 @@ export default function POS() {
     if (cart.length === 0 || !rawProducts) return;
     setCart(prevCart =>
       prevCart.map(item => {
+        if (item.isConsignment) return item;
         const prod = rawProducts.find(p => p.productId === item.productId);
         if (!prod) return item;
         const pricing = PricingEngine.calculateCartItemPricing({
@@ -498,8 +527,49 @@ export default function POS() {
     );
   }, [selectedCustomer, transactionType, rawProducts]);
 
+  const addConsignmentToCart = (ci: ConsignmentItem, qty: number = 1) => {
+    const existing = cart.find(item => item.isConsignment && item.productId === ci.id);
+    if (existing) {
+      const nextQty = existing.quantity + qty;
+      if (nextQty > ci.currentStock) {
+        addToast(`Stok titipan "${ci.name}" tersisa ${ci.currentStock} PCS.`, 'warning');
+        return;
+      }
+      setCart(cart.map(item =>
+        (item.isConsignment && item.productId === ci.id)
+          ? {
+              ...item,
+              quantity: nextQty,
+              subtotal: Math.round(nextQty * item.unitPrice)
+            }
+          : item
+      ));
+    } else {
+      if (qty > ci.currentStock) {
+        addToast(`Stok titipan "${ci.name}" tersisa ${ci.currentStock} PCS.`, 'warning');
+        return;
+      }
+      setCart([...cart, {
+        productId: ci.id,
+        nameSnapshot: ci.name,
+        barcodeSnapshot: ci.barcode || '',
+        quantity: qty,
+        unit: 'PCS',
+        unitPrice: ci.salePrice,
+        priceSource: 'NORMAL',
+        discount: 0,
+        netPrice: ci.salePrice,
+        subtotal: Math.round(ci.salePrice * qty),
+        hppSnapshot: ci.costPrice,
+        isConsignment: true,
+      }]);
+    }
+  };
+
   const addToCart = (product: Product, qtyOrKg?: number, preferredUnit?: string) => {
-    const isWeightedItem = product.productType === 'FISH' || product.productType === 'FRUIT' || (product.baseUnit === 'KG' && !product.productType);
+    const isWeightedItem =
+      product.productType === 'FISH' ||
+      ((product.productType === 'FRUIT' || !product.productType) && (product.baseUnit || '').toUpperCase() === 'KG');
     if (isWeightedItem && qtyOrKg === undefined) {
       setWeightProduct(product);
       return;
@@ -508,10 +578,10 @@ export default function POS() {
     const targetUnit = preferredUnit || product.baseUnit;
     const quantity = qtyOrKg || 1;
     // Distinguish cart items by productId AND unit (e.g. 1 BUNGKUS + 2 BATANG in the same cart)
-    const existing = cart.find(item => item.productId === product.productId && item.unit === targetUnit);
+    const existing = cart.find(item => !item.isConsignment && item.productId === product.productId && item.unit === targetUnit);
     
     if (existing) {
-      const isWeighted = product.productType === 'FISH' || product.productType === 'FRUIT' || targetUnit === 'KG';
+      const isWeighted = product.productType === 'FISH' || (targetUnit || '').toUpperCase() === 'KG';
       const newTotalQty = isWeighted
         ? Number((existing.quantity + quantity).toFixed(2))
         : existing.quantity + quantity;
@@ -523,7 +593,7 @@ export default function POS() {
         quantity: newTotalQty
       });
       setCart(cart.map(item => 
-        (item.productId === product.productId && item.unit === targetUnit)
+        (!item.isConsignment && item.productId === product.productId && item.unit === targetUnit)
           ? {
               ...item,
               quantity: newTotalQty,
@@ -576,6 +646,9 @@ export default function POS() {
       if (item.productId === productId && (!unit || item.unit === unit)) {
         const newQty = Math.max(0, Number(exactQty.toFixed(2)));
         if (newQty <= 0) return null;
+        if (item.isConsignment) {
+          return { ...item, quantity: newQty, subtotal: Math.round(newQty * item.unitPrice) };
+        }
         const prod = rawProducts.find(p => p.productId === productId);
         if (prod) {
           const pricing = PricingEngine.calculateCartItemPricing({
@@ -609,6 +682,14 @@ export default function POS() {
         const step = isKg ? (delta > 0 ? 0.25 : -0.25) : delta;
         const newQty = Math.max(0, Number((item.quantity + step).toFixed(2)));
         if (newQty <= 0) return null;
+        if (item.isConsignment) {
+          const ci = rawConsignments.find(c => c.id === productId);
+          if (ci && newQty > ci.currentStock) {
+            addToast(`Stok titipan "${ci.name}" tersisa ${ci.currentStock} PCS.`, 'warning');
+            return item;
+          }
+          return { ...item, quantity: newQty, subtotal: Math.round(newQty * item.unitPrice) };
+        }
         const prod = rawProducts.find(p => p.productId === productId);
         if (prod) {
           const pricing = PricingEngine.calculateCartItemPricing({
@@ -791,23 +872,31 @@ export default function POS() {
     }
 
     // Normal Sale Payment Modal
+    setIsNonCashConfirmed(false);
     setCashTendered(presetCash !== undefined ? presetCash : payableTotal);
     setIsPaymentModalOpen(true);
   };
 
-  const handleOwnerApproveGajian = async () => {
-    const ownerUser = await db.users.filter(u => u.role === 'OWNER' && u.pinHash === ownerPinInput).first();
-    if (!ownerUser) {
-      setApprovalError('PIN Owner salah! Otorisasi gajian ditolak.');
-      return;
-    }
+  // Trigger express checkout deterministically after QuickSale item updates cart state
+  useEffect(() => {
+    if (!pendingExpressCheckout || cart.length === 0) return;
+    const { cashTendered: preset } = pendingExpressCheckout;
+    setPendingExpressCheckout(null);
+    triggerCheckout(preset);
+  }, [cart, pendingExpressCheckout]);
 
-    setIsGajianApprovalOpen(false);
-    executeFinalSale('GAJIAN');
+  const handleOwnerApproveGajian = async () => {
+    try {
+      const owner = await useAuthStore.getState().verifyRolePin(['OWNER'], ownerPinInput, 'pos_gajian');
+      setIsGajianApprovalOpen(false);
+      await executeFinalSale('GAJIAN', false, undefined, true, owner.userId);
+    } catch (err: any) {
+      setApprovalError(err?.message || 'PIN Owner salah! Otorisasi gajian ditolak.');
+    }
   };
 
   const executeFinalSale = async (
-    finalMethod: string, 
+    finalMethod: string,
     allowInsufficientStock: boolean = false,
     partialConfig?: {
       paidCashAmount: number;
@@ -816,10 +905,18 @@ export default function POS() {
       customerId?: string;
       customerName?: string;
     },
-    shouldPrint: boolean = true
+    shouldPrint: boolean = true,
+    overrideAuthorizedBy?: string
   ) => {
     if (!currentUser || !currentShift) return;
+    if (isProcessingRef.current) return;
 
+    if ((finalMethod === 'QRIS' || finalMethod === 'TRANSFER') && !isNonCashConfirmed) {
+      addToast(`Harap centang konfirmasi dana ${finalMethod} telah masuk terlebih dahulu.`, 'warning');
+      return;
+    }
+
+    isProcessingRef.current = true;
     setIsProcessing(true);
     try {
       const targetCustomerId = partialConfig?.customerId || selectedCustomer?.customerId;
@@ -839,6 +936,7 @@ export default function POS() {
         type: transactionType,
         allowInsufficientStock,
         allowStoreClosedOverride: currentUser.role === 'OWNER',
+        overrideAuthorizedBy,
         gajianDueDate,
         partialPayment: partialConfig ? {
           paidCashAmount: partialConfig.paidCashAmount,
@@ -860,7 +958,9 @@ export default function POS() {
           customerId: targetCustomerId,
           type: 'REDEEM',
           points: activeRedeemPoints,
-          reason: `Tukar Poin Diskon Belanja Nota #${transaction?.receiptNumber || transactionId}`
+          reason: `Tukar Poin Diskon Belanja Nota #${transaction?.receiptNumber || transactionId}`,
+          actorUserId: currentUser.userId,
+          deviceId
         });
       }
 
@@ -885,9 +985,11 @@ export default function POS() {
       setLoyaltyPointsToRedeem(0);
       setTransactionType('SALE');
       setIsPaymentModalOpen(false);
+      setIsNonCashConfirmed(false);
       setAllowPartialDebt(false);
       setPartialDebtCustomerName('');
       setPartialDebtCustomerPhone('');
+      setPartialOwnerPin('');
       setSelectedCustomerIdInCheckout('');
       setOverrideStockPrompt(null);
       setMoneyStorageId('WARUNG');
@@ -896,8 +998,8 @@ export default function POS() {
       setTimeout(() => setShowSuccess(false), 5000);
     } catch (error: any) {
       const errMsg = error?.message || 'Gagal memproses transaksi.';
-      const isShortage = errMsg.toLowerCase().includes('stok') || 
-                         errMsg.toLowerCase().includes('mencukupi') || 
+      const isShortage = errMsg.toLowerCase().includes('stok') ||
+                         errMsg.toLowerCase().includes('mencukupi') ||
                          errMsg.toLowerCase().includes('shortage');
       if (isShortage) {
         console.warn('Checkout stock shortage detected:', errMsg);
@@ -912,23 +1014,41 @@ export default function POS() {
         addToast(errMsg, 'error');
       }
     } finally {
+      isProcessingRef.current = false;
       setIsProcessing(false);
     }
   };
 
   const handleConfirmPartialPayment = async (shouldPrint: boolean = true) => {
     if (!currentUser || !currentShift) return;
+    if (isProcessingRef.current) return;
     setPartialPinError('');
 
     const shortage = Math.max(0, payableTotal - cashTendered);
     if (shortage <= 0) {
-      executeFinalSale(paymentMethod, false, undefined, shouldPrint);
+      await executeFinalSale(paymentMethod, false, undefined, shouldPrint);
       return;
     }
 
     if (cashTendered < 0) {
       addToast('Nominal uang diterima tidak valid.', 'error');
       return;
+    }
+
+    // Mandatory Owner PIN for non-Owner when creating partial debt (verify BEFORE writing customer record)
+    let partialOverrideAuthorizerId: string | undefined;
+    if (currentUser.role !== 'OWNER') {
+      if (!partialOwnerPin.trim()) {
+        setPartialPinError('PIN Owner wajib diisi kasir untuk mencatat transaksi hutang sebagian.');
+        return;
+      }
+      try {
+        const owner = await useAuthStore.getState().verifyRolePin(['OWNER'], partialOwnerPin.trim(), 'pos_partial_debt');
+        partialOverrideAuthorizerId = owner.userId;
+      } catch (err: any) {
+        setPartialPinError(err?.message || 'PIN Owner salah! Otorisasi ditolak.');
+        return;
+      }
     }
 
     // Resolve Customer
@@ -947,6 +1067,7 @@ export default function POS() {
         custName = existing.name;
       } else {
         custId = uuidv4();
+        const nowIso = new Date().toISOString();
         const newCust: Customer = {
           customerId: custId,
           name: custName,
@@ -956,23 +1077,14 @@ export default function POS() {
           defaultDueDateDays: partialDueDateDays || 1,
           loyaltyPoints: 0,
           status: 'ACTIVE',
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString()
+          createdAt: nowIso,
+          updatedAt: nowIso
         };
-        await db.customers.add(newCust);
+        await cloudSetDoc('customers', custId, newCust);
       }
     } else {
       const found = customers?.find(c => c.customerId === custId);
       if (found) custName = found.name;
-    }
-
-    // Check PIN if Kasir and policy requires it
-    if (currentUser.role === 'KASIR' && partialOwnerPin) {
-      const ownerUser = await db.users.filter(u => u.role === 'OWNER' && u.pinHash === partialOwnerPin.trim()).first();
-      if (!ownerUser) {
-        setPartialPinError('PIN Owner salah! Otorisasi ditolak.');
-        return;
-      }
     }
 
     // Determine Due Date
@@ -989,27 +1101,47 @@ export default function POS() {
       dueDate: dueDateStr,
       customerId: custId,
       customerName: custName
-    }, shouldPrint);
+    }, shouldPrint, partialOverrideAuthorizerId);
   };
 
   const handleKasirStockOverride = async () => {
     if (!overrideStockPrompt) return;
-    const ownerUser = await db.users.filter(u => u.role === 'OWNER' && u.pinHash === overrideOwnerPin).first();
-    if (!ownerUser) {
-      setOverridePinError('PIN Owner salah! Otorisasi ditolak.');
-      return;
+    try {
+      const owner = await useAuthStore.getState().verifyRolePin(['OWNER'], overrideOwnerPin, 'pos_stock_override');
+      const method = overrideStockPrompt.method;
+      setOverrideStockPrompt(null);
+      await executeFinalSale(method, true, undefined, true, owner.userId);
+    } catch (err: any) {
+      setOverridePinError(err?.message || 'PIN Owner salah! Otorisasi ditolak.');
     }
-    const method = overrideStockPrompt.method;
-    setOverrideStockPrompt(null);
-    executeFinalSale(method, true);
   };
 
   const handleQuickRestockFromModal = async () => {
-    if (!overrideStockPrompt) return;
+    if (!overrideStockPrompt || !currentUser || isProcessingRef.current) return;
+
+    let authorizerId = currentUser.userId;
+    if (currentUser.role !== 'OWNER') {
+      if (!overrideOwnerPin.trim()) {
+        setOverridePinError('Masukkan PIN Owner terlebih dahulu untuk melakukan restock cepat.');
+        return;
+      }
+      try {
+        const owner = await useAuthStore.getState().verifyRolePin(['OWNER'], overrideOwnerPin, 'pos_quick_restock');
+        authorizerId = owner.userId;
+      } catch (err: any) {
+        setOverridePinError(err?.message || 'PIN Owner salah! Restock ditolak.');
+        return;
+      }
+    }
+
+    isProcessingRef.current = true;
     setIsProcessing(true);
     try {
       const nowStr = new Date().toISOString();
+      let restockedCount = 0;
+
       for (const item of cart) {
+        if (item.isConsignment) continue;
         const prod = await db.products.get(item.productId);
         if (!prod) continue;
         if (prod.productType === 'BUNDLE') {
@@ -1017,52 +1149,82 @@ export default function POS() {
           if (bundle) {
             for (const comp of bundle.components) {
               const compId = comp.componentProductId || comp.productId;
-              if (compId) {
-                const compProd = await db.products.get(compId);
+              if (!compId) continue;
+              const compProd = await db.products.get(compId);
+              if (!compProd) continue;
+              const compDerived = await StockService.getDerivedStock(compId);
+              const neededBase = ProductService.convertToBaseUnit(
+                compProd,
+                Number(comp.qtyPerBundle || comp.qty || 1) * item.quantity,
+                comp.unit || compProd.baseUnit
+              ).baseQty;
+              const deficit = Number((neededBase - compDerived).toFixed(4));
+              if (deficit > 0) {
                 await StockService.recordMovement({
                   productId: compId,
                   movementType: 'ADJUSTMENT_IN',
-                  qty: 100,
-                  unit: compProd?.baseUnit || 'PCS',
-                  baseQty: 100,
+                  qty: deficit,
+                  unit: compProd.baseUnit,
+                  baseQty: deficit,
                   referenceId: `restock_b_${uuidv4().slice(0, 6)}`,
-                  segmentId: compProd?.productType === 'FISH' ? 'IKAN' : 'WARUNG',
-                  reason: `Restock Cepat Kasir POS untuk Komponen Paket ${prod.name}`,
-                  costSnapshot: compProd?.hpp || 10000,
-                  userId: currentUser?.userId || 'SYSTEM',
-                  deviceId: 'LOCAL',
+                  segmentId: compProd.productType === 'FRUIT' ? 'BUAH' : compProd.productType === 'FISH' ? 'IKAN' : 'WARUNG',
+                  reason: `Restock Cepat Sesuai Kekurangan untuk Komponen Paket ${prod.name}`,
+                  costSnapshot: compProd.hpp ?? 0,
+                  userId: authorizerId,
+                  deviceId,
                   timestamp: nowStr
                 });
-                await StockService.reconcileProductStock(compId);
+                restockedCount++;
               }
             }
           }
         } else {
-          await StockService.recordMovement({
-            productId: item.productId,
-            movementType: 'ADJUSTMENT_IN',
-            qty: 100,
-            unit: item.unit || prod.baseUnit,
-            baseQty: 100,
-            referenceId: `restock_pos_${uuidv4().slice(0, 6)}`,
-            segmentId: prod.productType === 'FISH' ? 'IKAN' : 'WARUNG',
-            reason: `Restock Cepat Kasir POS: ${prod.name}`,
-            costSnapshot: prod.hpp || 10000,
-            userId: currentUser?.userId || 'SYSTEM',
-            deviceId: 'LOCAL',
-            timestamp: nowStr
-          });
-          await StockService.reconcileProductStock(item.productId);
+          const currentDerived = await StockService.getDerivedStock(item.productId);
+          const neededBase = ProductService.convertToBaseUnit(prod, item.quantity, item.unit).baseQty;
+          const deficit = Number((neededBase - currentDerived).toFixed(4));
+          if (deficit > 0) {
+            await StockService.recordMovement({
+              productId: item.productId,
+              movementType: 'ADJUSTMENT_IN',
+              qty: deficit,
+              unit: prod.baseUnit,
+              baseQty: deficit,
+              referenceId: `restock_pos_${uuidv4().slice(0, 6)}`,
+              segmentId: prod.productType === 'FRUIT' ? 'BUAH' : prod.productType === 'FISH' ? 'IKAN' : 'WARUNG',
+              reason: `Restock Cepat Sesuai Kekurangan POS: ${prod.name}`,
+              costSnapshot: prod.hpp ?? 0,
+              userId: authorizerId,
+              deviceId,
+              timestamp: nowStr
+            });
+            restockedCount++;
+          }
         }
       }
-      addToast('Stok berhasil dipulihkan (+100)! Memproses transaksi...', 'success');
+
+      if (restockedCount > 0) {
+        await AuditEngine.log({
+          userId: authorizerId,
+          role: 'OWNER',
+          deviceId,
+          action: 'POS_QUICK_RESTOCK_DEFICIT',
+          module: 'INVENTORY',
+          referenceId: `restock_${Date.now()}`,
+          after: { restockedCount, initiatedBy: currentUser.userId }
+        });
+      }
+
+      addToast('Stok berhasil dipulihkan sesuai kekurangan! Memproses transaksi...', 'success');
       const method = overrideStockPrompt.method;
       setOverrideStockPrompt(null);
-      await executeFinalSale(method, false);
+      isProcessingRef.current = false;
+      setIsProcessing(false);
+      await executeFinalSale(method, false, undefined, true, authorizerId);
     } catch (err: any) {
       console.warn('Restock failed:', err);
       addToast(err?.message || 'Gagal menambah stok', 'error');
     } finally {
+      isProcessingRef.current = false;
       setIsProcessing(false);
     }
   };
@@ -1090,6 +1252,15 @@ export default function POS() {
           return;
         }
       }
+
+      // 3. Exact match on active consignment barcode
+      const consignmentMatch = rawConsignments.find(c => c.status === 'ACTIVE' && c.currentStock > 0 && c.barcode === val);
+      if (consignmentMatch) {
+        addConsignmentToCart(consignmentMatch, 1);
+        addToast(`Titipan "${consignmentMatch.name}" otomatis ditambahkan!`, 'success');
+        setSearch('');
+        return;
+      }
     }
   };
 
@@ -1106,28 +1277,39 @@ export default function POS() {
       );
 
       if (match) {
-        // match might have already been added by handleSearchChange, 
-        // but if timing varies, this ensures it's added.
-        // We only add if it's still in the search box (not yet cleared by handleSearchChange)
         if (search === val) {
           const rule = match.conversionRules?.find(r => r.barcode === val);
           addToCart(match, 1, rule?.toUnit);
           setSearch('');
         }
       } else {
-        // If search results currently displayed on screen has exactly 1 product, select it!
-        if (products && products.length === 1) {
-          addToCart(products[0]);
+        const consignmentMatch = rawConsignments.find(
+          c => c.status === 'ACTIVE' && c.currentStock > 0 && c.barcode === val
+        );
+        if (consignmentMatch) {
+          addConsignmentToCart(consignmentMatch, 1);
           setSearch('');
-          return;
-        } else if (products && products.length > 1) {
-          addToast(`Ditemukan ${products.length} produk untuk "${val}". Silakan klik produk yang diinginkan.`, 'info');
           return;
         }
 
-        // Only prompt quick registration if absolutely no products found in catalog
+        // If search results currently displayed on screen has exactly 1 product, select it!
+        if (products && products.length === 1 && activeConsignments.length === 0) {
+          addToCart(products[0]);
+          setSearch('');
+          return;
+        } else if (products && products.length === 0 && activeConsignments.length === 1) {
+          addConsignmentToCart(activeConsignments[0], 1);
+          setSearch('');
+          return;
+        } else if ((products?.length || 0) + activeConsignments.length > 1) {
+          addToast(`Ditemukan ${(products?.length || 0) + activeConsignments.length} produk untuk "${val}". Silakan klik produk yang diinginkan.`, 'info');
+          return;
+        }
+
         addToast(`Produk atau barcode "${val}" tidak ditemukan.`, 'warning');
         setNewProductBarcode(val);
+        setQuickAddOwnerPin('');
+        setQuickAddPinError('');
         setIsQuickAddProductOpen(true);
       }
     }
@@ -1163,8 +1345,19 @@ export default function POS() {
       }
     }
 
+    // Check active consignment barcode
+    const consignmentMatch = rawConsignments.find(c => c.status === 'ACTIVE' && c.currentStock > 0 && c.barcode === scannedCode);
+    if (consignmentMatch) {
+      addConsignmentToCart(consignmentMatch, 1);
+      addToast(`Titipan "${consignmentMatch.name}" ditambahkan ke keranjang!`, 'success');
+      setLastScannedProduct({ name: consignmentMatch.name, price: consignmentMatch.salePrice, barcode: scannedCode });
+      return;
+    }
+
     addToast(`Barcode "${scannedCode}" tidak ditemukan. Silakan daftarkan produk.`, 'warning');
     setNewProductBarcode(scannedCode);
+    setQuickAddOwnerPin('');
+    setQuickAddPinError('');
     setIsQuickAddProductOpen(true);
   };
 
@@ -1228,85 +1421,72 @@ export default function POS() {
     category?: string;
   }, cashTendered?: number) => {
     handleQuickSaleAddItem(item);
-    setTimeout(() => {
-      triggerCheckout(cashTendered);
-    }, 150);
+    setPendingExpressCheckout({ cashTendered });
   };
 
-  // Quick Add Product by Kasir
+  // Quick Add Product (Owner-only or Owner PIN authorized; never auto-creates stock = 20 or 0.85 HPP)
   const handleQuickAddProduct = async () => {
-    if (!newProductName.trim() || !newProductPrice) return;
+    if (!newProductName.trim() || !newProductPrice || !currentUser) return;
+    setQuickAddPinError('');
 
-    const prodId = uuidv4();
-    const priceNum = Number(newProductPrice) || 0;
-    const hppEst = Math.round(priceNum * 0.85);
-    const barcodeVal = newProductBarcode.trim() || `888${Date.now().toString().slice(-6)}`;
-    const now = new Date().toISOString();
-    const initialStock = 20;
+    const priceNum = Number(newProductPrice);
+    if (!Number.isFinite(priceNum) || priceNum <= 0) {
+      addToast('Harga jual harus lebih besar dari Rp 0.', 'error');
+      return;
+    }
 
-    const newProd: Product = {
-      productId: prodId,
-      sku: `PROD-${Date.now().toString().slice(-4)}`,
-      barcode: barcodeVal,
-      name: newProductName.trim(),
-      categoryId: newProductCategory,
-      productType: newProductCategory === 'FISH' ? 'FISH' : 'SEMBAKO',
-      baseUnit: newProductUnit,
-      saleUnits: [newProductUnit],
-      conversionRules: [],
-      normalPrice: priceNum,
-      hpp: hppEst,
-      stock: 0, // Will be derived from OPENING_BALANCE movement below
-      minimumStock: 5,
-      targetStock: 25,
-      status: 'ACTIVE',
-      createdAt: now,
-      updatedAt: now
-    };
+    const parsedHpp = newProductHpp.trim() ? Number(newProductHpp) : 0;
+    if (!Number.isFinite(parsedHpp) || parsedHpp < 0) {
+      addToast('HPP / Harga modal tidak valid.', 'error');
+      return;
+    }
 
-    await db.products.add(newProd);
-    await db.productCosts.put({
-      productId: prodId,
-      hpp: hppEst,
-      updatedAt: now
-    });
+    if (currentUser.role !== 'OWNER') {
+      if (!quickAddOwnerPin.trim()) {
+        setQuickAddPinError('PIN Owner wajib diisi untuk mendaftarkan produk baru.');
+        return;
+      }
+      try {
+        await useAuthStore.getState().verifyRolePin(['OWNER'], quickAddOwnerPin.trim(), 'pos_quick_add_product');
+      } catch (err: any) {
+        setQuickAddPinError(err?.message || 'PIN Owner salah! Pendaftaran produk ditolak.');
+        return;
+      }
+    }
 
-    // Record Opening Balance Stock Movement so getDerivedStock matches 20
-    await StockService.recordMovement({
-      productId: prodId,
-      movementType: 'OPENING_BALANCE',
-      qty: initialStock,
-      unit: newProductUnit,
-      baseQty: initialStock,
-      referenceId: `quick_add_${prodId}`,
-      segmentId: newProductCategory === 'FISH' ? 'IKAN' : 'WARUNG',
-      reason: 'Stok Awal Tambah Produk Cepat (POS)',
-      costSnapshot: hppEst,
-      userId: currentUser?.userId || 'SYSTEM',
-      deviceId: deviceId,
-      timestamp: now
-    });
+    try {
+      const barcodeVal = newProductBarcode.trim() || undefined;
+      const prodId = await ProductService.saveProduct({
+        name: newProductName.trim(),
+        barcode: barcodeVal,
+        categoryId: newProductCategory,
+        productType: newProductCategory === 'FISH' ? 'FISH' : 'SEMBAKO',
+        baseUnit: newProductUnit,
+        saleUnits: [newProductUnit],
+        conversionRules: [],
+        normalPrice: Math.round(priceNum),
+        stock: 0,
+        minimumStock: 5,
+        targetStock: 25,
+        status: 'ACTIVE',
+      }, parsedHpp);
 
-    const updatedProd = (await db.products.get(prodId)) || { ...newProd, stock: initialStock };
+      const savedProd = await db.products.get(prodId);
+      if (savedProd) {
+        addToCart(savedProd);
+      }
 
-    await db.syncQueue.add({
-      entityType: 'products',
-      entityId: prodId,
-      action: 'CREATE',
-      payload: updatedProd,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: now
-    });
-
-    // Auto add to cart
-    addToCart(updatedProd);
-
-    // Reset & Close
-    setNewProductName('');
-    setNewProductBarcode('');
-    setNewProductPrice('');
-    setIsQuickAddProductOpen(false);
+      addToast(`Produk "${newProductName.trim()}" berhasil didaftarkan (stok awal 0).`, 'success');
+      setNewProductName('');
+      setNewProductBarcode('');
+      setNewProductPrice('');
+      setNewProductHpp('');
+      setQuickAddOwnerPin('');
+      setQuickAddPinError('');
+      setIsQuickAddProductOpen(false);
+    } catch (err: any) {
+      addToast('Gagal mendaftarkan produk: ' + (err?.message || 'Terjadi kesalahan'), 'error');
+    }
   };
 
   const quickCashOptions = useMemo<number[]>(() => {
@@ -1549,6 +1729,7 @@ export default function POS() {
                 { id: 'FISH', label: 'Ikan Hidup', icon: '🐟' },
                 { id: 'BUNDLE', label: 'Paket Sembako', icon: '📦' },
                 { id: 'SEMBAKO', label: 'Sembako & Toko', icon: '🌾' },
+                { id: 'TITIPAN', label: 'Titipan Sales', icon: '🧺' },
               ].map((tab) => (
                 <button
                   key={tab.id}
@@ -1571,9 +1752,9 @@ export default function POS() {
 
           {/* Product Grid - Compact High-Density View */}
           <div className="flex-1 overflow-y-auto p-3 custom-scrollbar">
-            {products && products.length > 0 ? (
+            {((products && products.length > 0) || activeConsignments.length > 0) ? (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-2">
-                {products.map((product) => {
+                {(products || []).map((product) => {
                   const isBundle = product.productType === 'BUNDLE';
                   const isFruit = product.productType === 'FRUIT' || product.categoryId === 'BUAH';
                   const availableBundles = isBundle ? (bundleStocks[product.productId] ?? 0) : 0;
@@ -1622,7 +1803,7 @@ export default function POS() {
                       <div className="mt-auto pt-1 border-t border-slate-50 space-y-0.5">
                         <div className="flex justify-between items-center">
                           <span className="font-black text-blue-600 text-[10px] tabular-nums">
-                            Rp {product.normalPrice.toLocaleString()} {product.productType === 'FISH' || product.productType === 'FRUIT' || product.baseUnit === 'KG' ? '/ kg' : `/${product.baseUnit || 'PCS'}`}
+                            Rp {product.normalPrice.toLocaleString()} {product.productType === 'FISH' || (product.baseUnit || '').toUpperCase() === 'KG' ? '/ kg' : `/${product.baseUnit || 'PCS'}`}
                           </span>
                         </div>
 
@@ -1648,6 +1829,44 @@ export default function POS() {
                     </div>
                   );
                 })}
+
+                {activeConsignments.map((ci) => (
+                  <div
+                    key={`consign-${ci.id}`}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => addConsignmentToCart(ci, 1)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        addConsignmentToCart(ci, 1);
+                      }
+                    }}
+                    className="group flex flex-col p-2 bg-white border border-amber-200/80 rounded-xl hover:border-amber-500 hover:shadow-md transition-all text-left relative overflow-hidden cursor-pointer select-none"
+                  >
+                    <span className="absolute top-1.5 right-1.5 text-[7px] font-black uppercase tracking-wider bg-amber-500 text-slate-950 px-1 py-0.5 rounded shadow-sm z-10">
+                      TITIPAN
+                    </span>
+                    <div className="w-full aspect-square bg-amber-50/70 rounded-lg mb-1.5 flex items-center justify-center text-amber-500">
+                      <Store size={24} />
+                    </div>
+                    <h3 className="font-bold text-slate-900 text-[10px] line-clamp-1 leading-tight mb-0.5 uppercase tracking-tight" title={ci.name}>
+                      {ci.name}
+                    </h3>
+                    <div className="mt-auto pt-1 border-t border-slate-50 space-y-0.5">
+                      <div className="flex justify-between items-center">
+                        <span className="font-black text-amber-700 text-[10px] tabular-nums">
+                          Rp {ci.salePrice.toLocaleString()} /PCS
+                        </span>
+                      </div>
+                      <div className="text-[9px] font-bold">
+                        <span className="text-amber-700 bg-amber-50 px-1 rounded truncate block">
+                          Stok: {ci.currentStock} PCS
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ))}
               </div>
             ) : (
               <div className="flex flex-col items-center justify-center h-full text-center p-8 text-slate-400">
@@ -1656,6 +1875,8 @@ export default function POS() {
                 <button
                   onClick={() => {
                     setNewProductBarcode(search);
+                    setQuickAddOwnerPin('');
+                    setQuickAddPinError('');
                     setIsQuickAddProductOpen(true);
                   }}
                   className="mt-3 px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-500 shadow-sm"
@@ -1726,7 +1947,7 @@ export default function POS() {
                 </div>
               ) : (
                 cart.map((item) => {
-                  const prod = rawProducts?.find(p => p.productId === item.productId);
+                  const prod = item.isConsignment ? undefined : rawProducts?.find(p => p.productId === item.productId);
                   const availableUnits = prod ? getProductAvailableUnits(prod) : [{ unit: item.unit, price: item.unitPrice, factor: 1 }];
                   const currentUnitTiers = (prod?.qtyPriceTiers || [])
                     .filter(t => t.unit.toUpperCase() === (item.unit || '').toUpperCase())
@@ -1747,6 +1968,11 @@ export default function POS() {
                           {item.isBundle && (
                             <span className="text-[8px] bg-indigo-100 text-indigo-700 font-black px-1 py-0.5 rounded uppercase shrink-0">
                               PAKET
+                            </span>
+                          )}
+                          {item.isConsignment && (
+                            <span className="text-[8px] bg-amber-100 text-amber-800 font-black px-1 py-0.5 rounded uppercase shrink-0">
+                              TITIPAN
                             </span>
                           )}
                         </div>
@@ -2087,6 +2313,7 @@ export default function POS() {
                   type="button"
                   onClick={() => {
                     setPaymentMethod(method);
+                    setIsNonCashConfirmed(false);
                     if (method === 'QRIS' || method === 'TRANSFER') {
                       setMoneyStorageId('UANG_DIGITAL');
                     } else {
@@ -2308,22 +2535,22 @@ export default function POS() {
                           </div>
                         </div>
 
-                        {/* PIN Owner jika Kasir (opsional / otorisasi) */}
-                        {currentUser?.role === 'KASIR' && (
+                        {/* PIN Owner wajib jika Kasir */}
+                        {currentUser?.role !== 'OWNER' && (
                           <div className="pt-2 border-t border-amber-200">
-                            <label className="text-[10px] font-bold text-slate-600 block mb-1">
-                              PIN Owner Otorisasi (Jika Diwajibkan Toko)
+                            <label className="text-[10px] font-bold text-slate-700 block mb-1">
+                              PIN Owner Wajib (Otorisasi Kasir Mencatat Bon / Piutang) *
                             </label>
                             <input
                               type="password"
                               maxLength={6}
-                              placeholder="PIN Owner (opsional)"
+                              placeholder="6 Digit PIN Owner"
                               value={partialOwnerPin}
                               onChange={(e) => {
                                 setPartialOwnerPin(e.target.value);
                                 setPartialPinError('');
                               }}
-                              className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-mono text-center tracking-widest outline-none focus:border-amber-500"
+                              className="w-full px-3 py-1.5 bg-white border border-amber-300 rounded-lg text-xs font-mono text-center tracking-widest outline-none focus:border-amber-500"
                             />
                             {partialPinError && (
                               <p className="text-[10px] text-rose-600 font-bold text-center mt-1">{partialPinError}</p>
@@ -2355,6 +2582,15 @@ export default function POS() {
                   <span className="text-sm">⚠️</span>
                   <span>Pastikan notifikasi dana masuk telah terkonfirmasi di HP / dashboard QRIS sebelum menekan tombol Selesai.</span>
                 </div>
+                <label className="flex items-center gap-2 p-2.5 bg-white border border-blue-200 rounded-xl text-left text-xs font-bold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isNonCashConfirmed}
+                    onChange={(e) => setIsNonCashConfirmed(e.target.checked)}
+                    className="w-4 h-4 rounded text-blue-600 cursor-pointer"
+                  />
+                  <span>Saya telah memastikan dana QRIS Rp {payableTotal.toLocaleString()} masuk</span>
+                </label>
               </div>
             )}
 
@@ -2376,6 +2612,15 @@ export default function POS() {
                   <span className="text-sm">ℹ️</span>
                   <span>Periksa bukti transfer atau mutasi rekening masuk sebelum menyelesaikan pesanan.</span>
                 </div>
+                <label className="flex items-center gap-2 p-2.5 bg-white border border-indigo-200 rounded-xl text-left text-xs font-bold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isNonCashConfirmed}
+                    onChange={(e) => setIsNonCashConfirmed(e.target.checked)}
+                    className="w-4 h-4 rounded text-indigo-600 cursor-pointer"
+                  />
+                  <span>Saya telah memastikan mutasi Transfer Rp {payableTotal.toLocaleString()} masuk</span>
+                </label>
               </div>
             )}
 
@@ -2448,15 +2693,23 @@ export default function POS() {
                 <>
                   <button
                     onClick={() => executeFinalSale(paymentMethod, false, undefined, false)}
-                    disabled={paymentMethod === 'CASH' && cashTendered < payableTotal}
-                    className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] uppercase tracking-wider rounded-xl transition-all flex items-center justify-center gap-1 cursor-pointer"
+                    disabled={
+                      isProcessing ||
+                      (paymentMethod === 'CASH' && cashTendered < payableTotal) ||
+                      ((paymentMethod === 'QRIS' || paymentMethod === 'TRANSFER') && !isNonCashConfirmed)
+                    }
+                    className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 font-bold text-[10px] uppercase tracking-wider rounded-xl transition-all flex items-center justify-center gap-1 cursor-pointer"
                   >
                     <span>Hanya Selesai</span>
                   </button>
                   <button
                     onClick={() => executeFinalSale(paymentMethod, false, undefined, true)}
-                    disabled={paymentMethod === 'CASH' && cashTendered < payableTotal}
-                    className="flex-[1.5] py-3 bg-blue-600 hover:bg-blue-500 text-white font-black text-[10px] uppercase tracking-wider rounded-xl shadow-lg shadow-blue-200 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                    disabled={
+                      isProcessing ||
+                      (paymentMethod === 'CASH' && cashTendered < payableTotal) ||
+                      ((paymentMethod === 'QRIS' || paymentMethod === 'TRANSFER') && !isNonCashConfirmed)
+                    }
+                    className="flex-[1.5] py-3 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-black text-[10px] uppercase tracking-wider rounded-xl shadow-lg shadow-blue-200 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     <CheckCircle size={14} />
                     <span>Cetak Struk</span>
@@ -2475,7 +2728,7 @@ export default function POS() {
             <div className="flex justify-between items-center pb-3 border-b border-slate-100 mb-4">
               <div className="flex items-center gap-2 text-emerald-600 font-black text-sm uppercase">
                 <PlusCircle size={18} />
-                <span>Tambah Produk Cepat (Kasir)</span>
+                <span>Daftarkan Produk Baru (Stok Awal 0)</span>
               </div>
               <button onClick={() => setIsQuickAddProductOpen(false)} className="p-1 text-slate-400 hover:text-slate-600">
                 <X size={18} />
@@ -2516,6 +2769,7 @@ export default function POS() {
                   </label>
                   <input
                     type="number"
+                    min="1"
                     placeholder="0"
                     value={newProductPrice ?? ''}
                     onChange={(e) => setNewProductPrice(e.target.value)}
@@ -2557,6 +2811,42 @@ export default function POS() {
                   </select>
                 </div>
               </div>
+
+              <div>
+                <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 block mb-1">
+                  HPP / Modal Awal (Rp, opsional)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  placeholder="0 (isi HPP modal sebenarnya jika diketahui)"
+                  value={newProductHpp}
+                  onChange={(e) => setNewProductHpp(e.target.value)}
+                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 tabular-nums outline-none focus:border-blue-500"
+                />
+              </div>
+
+              {currentUser?.role !== 'OWNER' && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl space-y-1.5">
+                  <label className="text-[10px] font-black uppercase tracking-wider text-amber-800 block">
+                    PIN Owner Wajib (Otorisasi Tambah Produk Katalog) *
+                  </label>
+                  <input
+                    type="password"
+                    maxLength={6}
+                    placeholder="6 Digit PIN Owner"
+                    value={quickAddOwnerPin}
+                    onChange={(e) => {
+                      setQuickAddOwnerPin(e.target.value);
+                      setQuickAddPinError('');
+                    }}
+                    className="w-full p-2 bg-white border border-amber-300 rounded-xl text-center font-black tracking-widest outline-none focus:border-amber-500"
+                  />
+                  {quickAddPinError && (
+                    <p className="text-[10px] text-rose-600 font-bold text-center">{quickAddPinError}</p>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="flex gap-2">
@@ -2568,7 +2858,7 @@ export default function POS() {
               </button>
               <button
                 onClick={handleQuickAddProduct}
-                disabled={!newProductName.trim() || !newProductPrice}
+                disabled={!newProductName.trim() || !newProductPrice || (currentUser?.role !== 'OWNER' && !quickAddOwnerPin.trim())}
                 className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-emerald-200 disabled:bg-slate-200 disabled:text-slate-400 disabled:shadow-none transition-all flex items-center justify-center gap-1.5"
               >
                 <Plus size={16} />
@@ -2827,12 +3117,12 @@ export default function POS() {
 
               {/* Quick Restock Option */}
               <button
-                disabled={isProcessing}
+                disabled={isProcessing || (currentUser?.role !== 'OWNER' && !overrideOwnerPin.trim())}
                 onClick={handleQuickRestockFromModal}
-                className="w-full py-2.5 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-black text-xs uppercase tracking-wider rounded-xl transition-all flex items-center justify-center gap-1.5"
+                className="w-full py-2.5 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 border border-emerald-200 text-emerald-800 font-black text-xs uppercase tracking-wider rounded-xl transition-all flex items-center justify-center gap-1.5"
               >
                 <Plus size={15} />
-                <span>Restock Cepat (+100 Unit) & Selesaikan</span>
+                <span>Restock Sesuai Kekurangan & Selesaikan</span>
               </button>
             </div>
           </div>

@@ -21,6 +21,10 @@ import {
 import { v4 as uuidv4 } from 'uuid';
 import { useToastStore } from '@/core/toast-store';
 import { LoyaltyEngine, CustomerLoyaltyStats } from '@/core/loyalty-engine';
+import { cloudSetDoc, cloudDeleteDoc } from '@/core/firestore-realtime';
+import { useAuthStore } from '@/core/auth-store';
+import { assertOwnerSession, assertSessionRole } from '@/core/utils/security-guard';
+import { AuditEngine } from '@/core/audit-engine';
 
 interface CustomerModalProps {
   customer?: Customer;
@@ -95,6 +99,8 @@ const TIER_THEME: Record<string, {
 
 export function CustomerModal({ customer, onClose }: CustomerModalProps) {
   const { addToast } = useToastStore();
+  const { currentUser } = useAuthStore();
+  const isOwner = currentUser?.role === 'OWNER';
   const loyaltyConfig = useLiveQuery(() => db.settings.get('loyalty')) as LoyaltySettingsConfig | undefined;
   const [stats, setStats] = useState<CustomerLoyaltyStats | null>(null);
 
@@ -124,10 +130,15 @@ export function CustomerModal({ customer, onClose }: CustomerModalProps) {
     if (!customer?.customerId) return;
     setIsDeleting(true);
     try {
+      const actor = await assertOwnerSession(
+        currentUser?.userId,
+        'Akses ditolak: Hanya Owner yang berwenang menghapus data pelanggan.'
+      );
+
       const unpaidReceivables = await db.receivables
         .where('customerId')
         .equals(customer.customerId)
-        .filter(r => r.status !== 'PAID' && (r.remainingAmount || 0) > 0)
+        .filter(r => r.status !== 'PAID' && r.status !== 'VOIDED' && (r.remainingAmount || 0) > 0)
         .count();
 
       if (unpaidReceivables > 0) {
@@ -136,59 +147,115 @@ export function CustomerModal({ customer, onClose }: CustomerModalProps) {
         return;
       }
 
-      const timestamp = new Date().toISOString();
-      await db.customers.delete(customer.customerId);
-      await db.syncQueue.add({
-        entityType: 'customers',
-        entityId: customer.customerId,
-        action: 'DELETE',
-        payload: { customerId: customer.customerId },
-        status: 'PENDING',
-        retryCount: 0,
-        createdAt: timestamp
+      await cloudDeleteDoc('customers', customer.customerId);
+      await AuditEngine.log({
+        userId: actor.userId,
+        role: actor.role,
+        deviceId: 'system',
+        action: 'DELETE_CUSTOMER',
+        module: 'CUSTOMERS',
+        referenceId: customer.customerId,
+        before: customer
       });
 
       addToast(`Pelanggan "${customer.name}" berhasil dihapus.`, 'success');
       onClose();
-    } catch (error) {
+    } catch (error: any) {
       console.error('Failed to delete customer:', error);
-      addToast('Gagal menghapus data pelanggan.', 'error');
+      addToast(error?.message || 'Gagal menghapus data pelanggan.', 'error');
     } finally {
       setIsDeleting(false);
     }
   };
 
   const handleSave = async () => {
-    if (!formData.name) return;
+    const cleanName = formData.name?.trim();
+    if (!cleanName) {
+      addToast('Nama lengkap pelanggan wajib diisi.', 'warning');
+      return;
+    }
+
+    const creditLimit = Number(formData.creditLimit ?? 0);
+    if (!Number.isFinite(creditLimit) || creditLimit < 0) {
+      addToast('Limit kredit tidak boleh bernilai negatif.', 'warning');
+      return;
+    }
+
+    const defaultDueDateDays = Math.floor(Number(formData.defaultDueDateDays ?? 30));
+    if (!Number.isFinite(defaultDueDateDays) || defaultDueDateDays < 1) {
+      addToast('Termin jatuh tempo minimal 1 hari.', 'warning');
+      return;
+    }
+
+    const desiredPoints = Math.max(0, Math.floor(Number(formData.loyaltyPoints ?? 0)));
+    const originalPoints = customer?.loyaltyPoints ?? 0;
+    const pointsChanged = Boolean(customer?.customerId) && desiredPoints !== originalPoints;
+
     setIsSaving(true);
     try {
+      const actor = await assertSessionRole(
+        ['OWNER', 'MANAGER', 'KASIR'],
+        currentUser?.userId,
+        'Akses ditolak: Silakan login terlebih dahulu.'
+      );
+
+      if (pointsChanged && actor.role !== 'OWNER') {
+        throw new Error('Akses ditolak: Hanya Owner yang dapat mengubah saldo poin secara manual di profil pelanggan.');
+      }
+
       const timestamp = new Date().toISOString();
       const customerId = formData.customerId || uuidv4();
       const finalData: Customer = {
         ...(formData as Customer),
         customerId,
-        loyaltyPoints: formData.loyaltyPoints || 0,
+        name: cleanName,
+        phone: formData.phone?.trim() || '',
+        address: formData.address?.trim() || '',
+        creditLimit,
+        defaultDueDateDays,
+        loyaltyPoints: customer?.customerId ? originalPoints : desiredPoints,
+        status: formData.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
         createdAt: formData.createdAt || timestamp,
         updatedAt: timestamp
       };
 
-      await db.customers.put(finalData);
-      
-      await db.syncQueue.add({
-        entityType: 'customers',
-        entityId: customerId,
-        action: formData.customerId ? 'UPDATE' : 'CREATE',
-        payload: finalData,
-        status: 'PENDING',
-        retryCount: 0,
-        createdAt: timestamp
+      await cloudSetDoc('customers', customerId, finalData);
+
+      if (pointsChanged) {
+        const delta = desiredPoints - originalPoints;
+        await LoyaltyEngine.recordAdjustmentEvent({
+          customerId,
+          type: delta > 0 ? 'EARN' : 'REDEEM',
+          points: Math.abs(delta),
+          reason: `Penyesuaian saldo poin manual oleh ${actor.name}`,
+          actorUserId: actor.userId
+        });
+      } else if (!customer?.customerId && desiredPoints > 0) {
+        await LoyaltyEngine.recordAdjustmentEvent({
+          customerId,
+          type: 'EARN',
+          points: desiredPoints,
+          reason: `Saldo poin awal member oleh ${actor.name}`,
+          actorUserId: actor.userId
+        });
+      }
+
+      await AuditEngine.log({
+        userId: actor.userId,
+        role: actor.role,
+        deviceId: 'system',
+        action: formData.customerId ? 'UPDATE_CUSTOMER' : 'CREATE_CUSTOMER',
+        module: 'CUSTOMERS',
+        referenceId: customerId,
+        before: customer || undefined,
+        after: finalData
       });
 
       addToast(formData.customerId ? 'Data pelanggan berhasil diperbarui.' : 'Pelanggan baru berhasil ditambahkan.', 'success');
       onClose();
-    } catch (error) {
+    } catch (error: any) {
       console.error('Failed to save customer:', error);
-      addToast('Gagal menyimpan data pelanggan.', 'error');
+      addToast(error?.message || 'Gagal menyimpan data pelanggan.', 'error');
     } finally {
       setIsSaving(false);
     }
@@ -240,6 +307,7 @@ export function CustomerModal({ customer, onClose }: CustomerModalProps) {
               <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Status Member</label>
               <div className="flex gap-2">
                 <button 
+                  type="button"
                   onClick={() => setFormData({ ...formData, isReseller: !formData.isReseller })}
                   className={`flex-1 py-3 rounded-xl font-black text-[10px] uppercase tracking-widest border transition-all ${
                     formData.isReseller ? 'bg-amber-500 text-white border-amber-500' : 'bg-white text-slate-400 border-slate-200'
@@ -248,6 +316,7 @@ export function CustomerModal({ customer, onClose }: CustomerModalProps) {
                   Reseller
                 </button>
                 <button 
+                  type="button"
                   onClick={() => setFormData({ ...formData, status: formData.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE' })}
                   className={`flex-1 py-3 rounded-xl font-black text-[10px] uppercase tracking-widest border transition-all ${
                     formData.status === 'ACTIVE' ? 'bg-emerald-500 text-white border-emerald-500' : 'bg-rose-500 text-white border-rose-500'
@@ -477,12 +546,13 @@ export function CustomerModal({ customer, onClose }: CustomerModalProps) {
 
               <div className="space-y-2">
                 <label className="text-[9px] font-black text-slate-500 uppercase tracking-widest">
-                  Saldo Poin Loyalty (Pts)
+                  Saldo Poin Loyalty (Pts) {!isOwner && customer?.customerId ? '• Khusus Owner' : ''}
                 </label>
                 <input 
                   type="number"
                   min={0}
-                  className="w-full px-4 py-3 bg-white border border-slate-200 rounded-xl font-black text-slate-900 outline-none focus:ring-2 focus:ring-amber-500 tabular-nums"
+                  disabled={!isOwner && Boolean(customer?.customerId)}
+                  className="w-full px-4 py-3 bg-white border border-slate-200 rounded-xl font-black text-slate-900 outline-none focus:ring-2 focus:ring-amber-500 tabular-nums disabled:bg-slate-100 disabled:text-slate-400"
                   value={formData.loyaltyPoints ?? 0}
                   onChange={e => setFormData({ ...formData, loyaltyPoints: Math.max(0, Number(e.target.value)) })}
                 />
@@ -496,7 +566,7 @@ export function CustomerModal({ customer, onClose }: CustomerModalProps) {
         </div>
 
         <div className="p-6 bg-slate-50 border-t border-slate-100 flex gap-3">
-          {customer?.customerId && (
+          {customer?.customerId && isOwner && (
             confirmDelete ? (
               <button
                 type="button"
@@ -521,14 +591,16 @@ export function CustomerModal({ customer, onClose }: CustomerModalProps) {
             )
           )}
           <button 
+            type="button"
             onClick={onClose}
             className="flex-1 py-4 bg-white border border-slate-200 text-slate-600 rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-slate-100 transition-all"
           >
             Batal
           </button>
           <button 
+            type="button"
             onClick={handleSave}
-            disabled={isSaving || !formData.name}
+            disabled={isSaving || !formData.name?.trim()}
             className="flex-[2] py-4 bg-blue-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-blue-500 transition-all shadow-xl shadow-blue-200 disabled:bg-slate-200 flex items-center justify-center gap-2"
           >
             {isSaving ? (

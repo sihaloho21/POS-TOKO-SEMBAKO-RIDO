@@ -3,12 +3,13 @@ import ReceiptSettings from './ReceiptSettings';
 import PaymentMethods from './PaymentMethods';
 import LoyaltySettings from './LoyaltySettings';
 import DigitalFeeSettings from './DigitalFeeSettings';
+import PinSettings from './PinSettings';
 import SystemHealth from '../system/SystemHealth';
-import { Printer, CreditCard, Trophy, Cpu, Sliders } from 'lucide-react';
+import { Printer, CreditCard, Trophy, Cpu, Sliders, KeyRound } from 'lucide-react';
 import { useDevModeStore } from '@/core/dev-mode-store';
 
 export default function Settings() {
-  const [activeTab, setActiveTab] = useState<'RECEIPT' | 'PAYMENT' | 'LOYALTY' | 'DIGITAL_FEES' | 'DIAGNOSTICS'>('RECEIPT');
+  const [activeTab, setActiveTab] = useState<'RECEIPT' | 'PAYMENT' | 'LOYALTY' | 'DIGITAL_FEES' | 'SECURITY' | 'DIAGNOSTICS'>('RECEIPT');
   const { isDevMode, toggleDevMode } = useDevModeStore();
   const [clickCount, setClickCount] = useState(0);
 
@@ -19,7 +20,6 @@ export default function Settings() {
       setClickCount(0);
     } else {
       setClickCount(newCount);
-      // Reset after 3 seconds of inactivity
       setTimeout(() => setClickCount(0), 3000);
     }
   };
@@ -27,7 +27,7 @@ export default function Settings() {
   return (
     <div className="space-y-8">
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-        <h2 
+        <h2
           className="text-2xl font-black text-slate-900 uppercase tracking-tight cursor-default select-none"
           onClick={handleHeaderClick}
         >
@@ -36,7 +36,7 @@ export default function Settings() {
       </div>
 
       <div className="flex flex-wrap gap-4 border-b border-slate-200">
-        <button 
+        <button
           onClick={() => setActiveTab('RECEIPT')}
           className={`pb-4 px-2 font-black text-xs uppercase tracking-widest transition-all relative ${
             activeTab === 'RECEIPT' ? 'text-blue-600' : 'text-slate-400 hover:text-slate-600'
@@ -51,7 +51,7 @@ export default function Settings() {
           )}
         </button>
 
-        <button 
+        <button
           onClick={() => setActiveTab('PAYMENT')}
           className={`pb-4 px-2 font-black text-xs uppercase tracking-widest transition-all relative ${
             activeTab === 'PAYMENT' ? 'text-blue-600' : 'text-slate-400 hover:text-slate-600'
@@ -66,7 +66,7 @@ export default function Settings() {
           )}
         </button>
 
-        <button 
+        <button
           onClick={() => setActiveTab('LOYALTY')}
           className={`pb-4 px-2 font-black text-xs uppercase tracking-widest transition-all relative ${
             activeTab === 'LOYALTY' ? 'text-blue-600' : 'text-slate-400 hover:text-slate-600'
@@ -81,7 +81,7 @@ export default function Settings() {
           )}
         </button>
 
-        <button 
+        <button
           onClick={() => setActiveTab('DIGITAL_FEES')}
           className={`pb-4 px-2 font-black text-xs uppercase tracking-widest transition-all relative ${
             activeTab === 'DIGITAL_FEES' ? 'text-indigo-600' : 'text-slate-400 hover:text-slate-600'
@@ -96,8 +96,23 @@ export default function Settings() {
           )}
         </button>
 
+        <button
+          onClick={() => setActiveTab('SECURITY')}
+          className={`pb-4 px-2 font-black text-xs uppercase tracking-widest transition-all relative ${
+            activeTab === 'SECURITY' ? 'text-blue-600' : 'text-slate-400 hover:text-slate-600'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <KeyRound size={16} />
+            Keamanan & PIN
+          </div>
+          {activeTab === 'SECURITY' && (
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-blue-600 rounded-t-full" />
+          )}
+        </button>
+
         {isDevMode && (
-          <button 
+          <button
             onClick={() => setActiveTab('DIAGNOSTICS')}
             className={`pb-4 px-2 font-black text-xs uppercase tracking-widest transition-all relative ${
               activeTab === 'DIAGNOSTICS' ? 'text-indigo-600' : 'text-slate-400 hover:text-slate-600'
@@ -123,6 +138,8 @@ export default function Settings() {
           <LoyaltySettings />
         ) : activeTab === 'DIGITAL_FEES' ? (
           <DigitalFeeSettings />
+        ) : activeTab === 'SECURITY' ? (
+          <PinSettings />
         ) : isDevMode ? (
           <SystemHealth />
         ) : (

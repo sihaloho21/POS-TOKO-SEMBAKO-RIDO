@@ -20,9 +20,10 @@ export function CustomerBalance({ customerId }: CustomerBalanceProps) {
 
   if (!customer || !activeReceivables) return null;
 
-  const totalDebt = activeReceivables.reduce((acc, r) => acc + r.remainingAmount, 0);
-  const remainingLimit = customer.creditLimit - totalDebt;
-  const usagePercentage = customer.creditLimit > 0 ? (totalDebt / customer.creditLimit) * 100 : (totalDebt > 0 ? 100 : 0);
+  const creditLimit = customer.creditLimit || 0;
+  const totalDebt = activeReceivables.reduce((acc, r) => acc + (r.remainingAmount || 0), 0);
+  const remainingLimit = Math.max(0, creditLimit - totalDebt);
+  const usagePercentage = creditLimit > 0 ? (totalDebt / creditLimit) * 100 : (totalDebt > 0 ? 100 : 0);
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

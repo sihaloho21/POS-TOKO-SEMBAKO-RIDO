@@ -3,6 +3,8 @@ import App from './App.tsx';
 import { ErrorBoundary } from './app/components/ErrorBoundary.tsx';
 import './index.css';
 import { registerSW } from 'virtual:pwa-register';
+import { useToastStore } from './core/toast-store';
+import { db } from './core/database';
 
 // Prevent unhandled promise rejections and errors from crashing the app silently
 window.addEventListener('unhandledrejection', (event) => {
@@ -25,9 +27,32 @@ window.addEventListener('error', (event) => {
 
 // Register service worker in production only
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
-  registerSW({
-    onNeedRefresh() {
-      window.location.reload();
+  const updateSW = registerSW({
+    async onNeedRefresh() {
+      try {
+        const pendingCount = await db.syncQueue
+          .where('status')
+          .anyOf(['PENDING', 'SYNCING'])
+          .count();
+        if (pendingCount > 0) {
+          useToastStore.getState().addToast(
+            `Pembaruan aplikasi siap, namun masih ada ${pendingCount} antrian sinkronisasi. Selesaikan transaksi/sync terlebih dahulu.`,
+            'warning',
+            8000
+          );
+          return;
+        }
+      } catch {
+        // fallback notify
+      }
+      useToastStore.getState().addToast(
+        'Versi baru aplikasi tersedia. Tutup/selesaikan nota aktif lalu muat ulang halaman.',
+        'info',
+        7000
+      );
+      setTimeout(() => {
+        updateSW(true);
+      }, 6500);
     },
     onOfflineReady() {
       console.log('App ready to work offline');

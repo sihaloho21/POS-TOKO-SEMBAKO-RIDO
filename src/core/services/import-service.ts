@@ -21,43 +21,89 @@ export class ImportService {
             errors: []
           };
 
+          const seenBarcodes = new Set<string>();
+          const seenSkus = new Set<string>();
+          const validTypes: ProductType[] = ['SEMBAKO', 'FISH', 'FRUIT', 'SIDE_PRODUCT', 'DIGITAL', 'BUNDLE', 'PACKAGE'];
+
           for (let i = 0; i < results.data.length; i++) {
             const row: any = results.data[i];
             try {
-              // Validation
-              if (!row.name || !row.normalPrice) {
-                throw new Error(`Baris ${i + 1}: Nama dan Harga Jual (normalPrice) wajib diisi.`);
+              const name = String(row.name || '').trim();
+              if (!name) {
+                throw new Error('Nama produk wajib diisi.');
               }
 
-              const stockVal = parseFloat(row.stock || '0');
-              const normalPriceVal = parseFloat(row.normalPrice);
-              let hppVal = parseFloat(row.hpp || '0');
+              const normalPriceVal = Number(row.normalPrice);
+              if (!Number.isFinite(normalPriceVal) || normalPriceVal <= 0) {
+                throw new Error('Harga jual (normalPrice) harus lebih dari 0.');
+              }
+
+              const stockVal = row.stock !== undefined && String(row.stock).trim() !== '' ? Number(row.stock) : 0;
+              if (!Number.isFinite(stockVal) || stockVal < 0) {
+                throw new Error('Stok tidak boleh negatif.');
+              }
+
+              const hppVal = row.hpp !== undefined && String(row.hpp).trim() !== '' ? Number(row.hpp) : 0;
+              if (!Number.isFinite(hppVal) || hppVal < 0) {
+                throw new Error('HPP tidak valid.');
+              }
               if (stockVal > 0 && hppVal <= 0) {
-                // Default fallback opening cost if user omitted hpp on positive stock
-                hppVal = Math.max(1, Math.round(normalPriceVal * 0.85));
+                throw new Error('Stok awal > 0 wajib memiliki HPP > 0 (tidak boleh kosong/nol).');
               }
 
-              const baseUnit = (row.baseUnit || 'PCS').toUpperCase();
+              const minimumStockVal = row.minimumStock !== undefined && String(row.minimumStock).trim() !== '' ? Number(row.minimumStock) : 0;
+              const targetStockVal = row.targetStock !== undefined && String(row.targetStock).trim() !== '' ? Number(row.targetStock) : 0;
+              if (!Number.isFinite(minimumStockVal) || minimumStockVal < 0 || !Number.isFinite(targetStockVal) || targetStockVal < 0) {
+                throw new Error('Nilai minimumStock dan targetStock harus >= 0.');
+              }
+
+              const rawType = String(row.productType || 'SEMBAKO').trim().toUpperCase() as ProductType;
+              if (!validTypes.includes(rawType)) {
+                throw new Error(`Tipe produk tidak valid: "${row.productType}".`);
+              }
+
+              const baseUnit = String(row.baseUnit || 'PCS').trim().toUpperCase();
+              if (!baseUnit) {
+                throw new Error('Satuan dasar (baseUnit) wajib diisi.');
+              }
+
+              const barcode = row.barcode ? String(row.barcode).trim() : '';
+              const sku = row.sku ? String(row.sku).trim() : '';
+              if (barcode) {
+                const key = barcode.toUpperCase();
+                if (seenBarcodes.has(key)) {
+                  throw new Error(`Barcode duplikat di dalam file CSV: "${barcode}".`);
+                }
+                seenBarcodes.add(key);
+              }
+              if (sku) {
+                const skuKey = sku.toUpperCase();
+                if (seenSkus.has(skuKey)) {
+                  throw new Error(`SKU duplikat di dalam file CSV: "${sku}".`);
+                }
+                seenSkus.add(skuKey);
+              }
+
               const rawTags = row.tags
                 ? String(row.tags).split(/[;,]/).map((t: string) => t.trim().toUpperCase()).filter(Boolean)
                 : [];
 
               const productData: Partial<Product> = {
-                barcode: row.barcode || `INT-${Date.now()}-${i}`,
-                sku: row.sku || '',
-                name: String(row.name).trim(),
-                categoryId: row.categoryId || 'GENERAL',
-                productType: ((row.productType as ProductType) || 'SEMBAKO'),
+                barcode,
+                sku,
+                name,
+                categoryId: String(row.categoryId || 'GENERAL').trim() || 'GENERAL',
+                productType: rawType,
                 baseUnit,
                 saleUnits: [baseUnit],
                 conversionRules: [],
                 normalPrice: normalPriceVal,
                 hpp: hppVal,
                 stock: stockVal,
-                minimumStock: parseFloat(row.minimumStock || '5'),
-                targetStock: parseFloat(row.targetStock || '20'),
+                minimumStock: minimumStockVal,
+                targetStock: targetStockVal,
                 tags: rawTags,
-                status: row.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+                status: String(row.status || '').trim().toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
               };
 
               await ProductService.saveProduct(productData, hppVal);

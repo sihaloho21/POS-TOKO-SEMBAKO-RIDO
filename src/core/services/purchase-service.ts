@@ -1,9 +1,12 @@
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../database';
-import type { Purchase, PurchaseItem, StockMovement, FinanceEvent, SyncQueueItem, MoneyStorageId } from '../types';
+import type { Purchase, PurchaseItem, MoneyStorageId, Product } from '../types';
 import { CostingEngine } from '../costing-engine';
 import { AuditEngine } from '../audit-engine';
 import { StockService } from './stock-service';
+import { FinanceService } from './finance-service';
+import { cloudSetDoc, cloudUpdateDoc } from '../firestore-realtime';
+import { assertSessionRole } from '../utils/security-guard';
 
 export class PurchaseService {
   static async createPurchase(params: {
@@ -25,54 +28,67 @@ export class PurchaseService {
     userId: string;
     deviceId: string;
   }): Promise<string> {
-    const purchaseId = uuidv4();
-    const timestamp = new Date().toISOString();
-    
-    const additionalCost = Math.max(0, params.additionalCost || 0);
-    const allocation = params.additionalCostAllocation || 'CAPITALIZE_INTO_WAC';
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER'],
+      params.userId,
+      'Akses ditolak: Hanya Owner atau Manager yang berwenang mencatat faktur pembelian.'
+    );
 
-    // 1. Calculate items subtotal
-    let itemsSubtotal = 0;
-    for (const item of params.items) {
-      const effectiveUnitPrice = Math.max(0, item.purchasePrice - item.discount);
-      itemsSubtotal += (effectiveUnitPrice * item.quantity);
+    if (!params.supplierId?.trim()) {
+      throw new Error('Supplier wajib dipilih.');
+    }
+    const supplier = await db.suppliers.get(params.supplierId);
+    if (!supplier) {
+      throw new Error('Data supplier tidak ditemukan.');
+    }
+    const cleanInvoice = (params.invoiceNumber || '').trim();
+    if (!cleanInvoice) {
+      throw new Error('Nomor faktur / invoice pembelian wajib diisi.');
+    }
+    if (!Array.isArray(params.items) || params.items.length === 0) {
+      throw new Error('Daftar barang pembelian tidak boleh kosong.');
     }
 
-    const totalInvoice = itemsSubtotal + additionalCost;
-    const purchaseItems: PurchaseItem[] = [];
-    const additionalCostMappings: { productId: string; productName: string; allocatedCost: number }[] = [];
+    const additionalCost = Number(params.additionalCost || 0);
+    if (!Number.isFinite(additionalCost) || additionalCost < 0) {
+      throw new Error('Biaya tambahan pembelian tidak boleh negatif.');
+    }
+    const allocation = params.additionalCostAllocation || 'CAPITALIZE_INTO_WAC';
+
+    // Pre-validate all items & compute totals before any mutation
+    let itemsSubtotal = 0;
+    const validatedEntries: Array<{
+      item: typeof params.items[number];
+      product: Product;
+      factor: number;
+      baseQty: number;
+      effectiveUnitPrice: number;
+      itemSubtotal: number;
+    }> = [];
 
     for (const item of params.items) {
-      const effectiveUnitPrice = Math.max(0, item.purchasePrice - item.discount);
-      const itemSubtotal = effectiveUnitPrice * item.quantity;
-
-      // Allocate additional cost if Owner chose to capitalize into WAC
-      let itemAdditionalCostShare = 0;
-      if (additionalCost > 0 && allocation === 'CAPITALIZE_INTO_WAC') {
-        itemAdditionalCostShare = itemsSubtotal > 0
-          ? Math.round((itemSubtotal / itemsSubtotal) * additionalCost)
-          : Math.round(additionalCost / params.items.length);
+      const product = await db.products.get(item.productId);
+      if (!product) {
+        throw new Error(`Produk dengan ID ${item.productId} tidak ditemukan di master produk.`);
+      }
+      if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
+        throw new Error(`Kuantitas pembelian untuk "${product.name}" harus lebih dari 0.`);
+      }
+      if (!Number.isFinite(item.purchasePrice) || item.purchasePrice <= 0) {
+        throw new Error(`Harga beli satuan untuk "${product.name}" harus lebih dari Rp 0.`);
+      }
+      const discount = Number(item.discount || 0);
+      if (!Number.isFinite(discount) || discount < 0 || discount > item.purchasePrice) {
+        throw new Error(`Diskon untuk "${product.name}" tidak valid.`);
       }
 
-      purchaseItems.push({
-        ...item,
-        effectiveCost: effectiveUnitPrice + (item.quantity > 0 ? itemAdditionalCostShare / item.quantity : 0),
-        total: itemSubtotal + itemAdditionalCostShare
-      });
+      const effectiveUnitPrice = item.purchasePrice - discount;
+      const itemSubtotal = effectiveUnitPrice * item.quantity;
+      itemsSubtotal += itemSubtotal;
 
-      const product = await db.products.get(item.productId);
-      if (!product) continue;
-
-      additionalCostMappings.push({
-        productId: item.productId,
-        productName: product.name,
-        allocatedCost: itemAdditionalCostShare
-      });
-
-      // 1. Calculate New WAC with effective purchase cost (accounting for unit conversion, discount & allocated additional cost)
-      let baseQty = item.quantity;
       let factor = 1;
-      if (item.unit !== product.baseUnit) {
+      let baseQty = item.quantity;
+      if (item.unit && item.unit !== product.baseUnit) {
         const conversion = product.conversionRules?.find(
           r => r.toUnit.toUpperCase() === item.unit.toUpperCase()
         );
@@ -81,6 +97,59 @@ export class PurchaseService {
           baseQty = item.quantity * factor;
         }
       }
+
+      validatedEntries.push({
+        item: { ...item, discount },
+        product,
+        factor,
+        baseQty,
+        effectiveUnitPrice,
+        itemSubtotal
+      });
+    }
+
+    const totalInvoice = itemsSubtotal + additionalCost;
+
+    if (params.paymentStatus === 'PAID') {
+      if (!params.moneyStorageId) {
+        throw new Error('Sumber dana kas wajib dipilih untuk pembelian lunas.');
+      }
+      FinanceService.assertValidStorage(params.moneyStorageId);
+      const balances = await FinanceService.getLedgerBalances();
+      const available = balances[params.moneyStorageId] || 0;
+      if (available < totalInvoice) {
+        throw new Error(
+          `Saldo ${params.moneyStorageId.replace('_', ' ')} (Rp ${available.toLocaleString('id-ID')}) tidak mencukupi untuk pembayaran faktur Rp ${totalInvoice.toLocaleString('id-ID')}.`
+        );
+      }
+    }
+
+    const purchaseId = uuidv4();
+    const timestamp = new Date().toISOString();
+    const purchaseItems: PurchaseItem[] = [];
+    const additionalCostMappings: { productId: string; productName: string; allocatedCost: number }[] = [];
+
+    for (const entry of validatedEntries) {
+      const { item, product, factor, baseQty, effectiveUnitPrice, itemSubtotal } = entry;
+
+      let itemAdditionalCostShare = 0;
+      if (additionalCost > 0 && allocation === 'CAPITALIZE_INTO_WAC') {
+        itemAdditionalCostShare = itemsSubtotal > 0
+          ? Math.round((itemSubtotal / itemsSubtotal) * additionalCost)
+          : Math.round(additionalCost / validatedEntries.length);
+      }
+
+      purchaseItems.push({
+        ...item,
+        effectiveCost: effectiveUnitPrice + (item.quantity > 0 ? itemAdditionalCostShare / item.quantity : 0),
+        total: itemSubtotal + itemAdditionalCostShare
+      });
+
+      additionalCostMappings.push({
+        productId: item.productId,
+        productName: product.name,
+        allocatedCost: itemAdditionalCostShare
+      });
 
       const purchasePricePerBase = factor > 0 ? item.purchasePrice / factor : item.purchasePrice;
       const discountPerBase = factor > 0 ? item.discount / factor : item.discount;
@@ -92,20 +161,26 @@ export class PurchaseService {
         discountPerUnit: discountPerBase,
         additionalCostTotal: itemAdditionalCostShare
       });
-      await CostingEngine.updateHpp(item.productId, newWac);
+      await CostingEngine.updateHpp(item.productId, newWac, actor.userId);
 
-      // 2. Record Stock Movement via StockService (derives stock)
+      const segmentId =
+        product.productType === 'FISH'
+          ? 'IKAN'
+          : product.productType === 'FRUIT'
+          ? 'BUAH'
+          : 'WARUNG';
+
       await StockService.recordMovement({
         productId: item.productId,
         movementType: 'PURCHASE_IN',
         qty: item.quantity,
-        unit: item.unit,
+        unit: item.unit || product.baseUnit,
         baseQty,
         referenceId: purchaseId,
-        segmentId: product.productType === 'FISH' ? 'IKAN' : 'WARUNG',
-        reason: `Penerimaan Pembelian Faktur #${params.invoiceNumber || purchaseId} (Diskon: Rp ${item.discount.toLocaleString()}${itemAdditionalCostShare > 0 ? `, Biaya Tambahan WAC: Rp ${itemAdditionalCostShare.toLocaleString()}` : ''})`,
+        segmentId,
+        reason: `Penerimaan Pembelian Faktur #${cleanInvoice} (Diskon: Rp ${item.discount.toLocaleString('id-ID')}${itemAdditionalCostShare > 0 ? `, Biaya Tambahan WAC: Rp ${itemAdditionalCostShare.toLocaleString('id-ID')}` : ''})`,
         costSnapshot: Math.round((itemSubtotal + itemAdditionalCostShare) / (baseQty || 1)),
-        userId: params.userId || 'SYSTEM',
+        userId: actor.userId,
         deviceId: params.deviceId || 'LOCAL',
         timestamp
       });
@@ -114,17 +189,16 @@ export class PurchaseService {
     const purchase: Purchase = {
       purchaseId,
       supplierId: params.supplierId,
-      invoiceNumber: params.invoiceNumber,
-      status: params.paymentStatus === 'PAID' ? 'PAID' : (params.paymentStatus === 'SPAYLATER' ? 'PAYABLE' : 'CONFIRMED'),
+      invoiceNumber: cleanInvoice,
+      status: params.paymentStatus === 'PAID' ? 'PAID' : 'PAYABLE',
       items: purchaseItems,
       total: totalInvoice,
       timestamp,
       createdAt: timestamp
     };
 
-    await db.purchases.add(purchase);
+    await cloudSetDoc('purchases', purchaseId, purchase);
 
-    // If SPAYLATER, create the bill and installments
     if (params.paymentStatus === 'SPAYLATER') {
       const { PayLaterService } = await import('./paylater-service');
       await PayLaterService.createPayLaterBill({
@@ -136,38 +210,32 @@ export class PurchaseService {
       });
     }
 
-    await this.addToQueue('purchases', purchaseId, 'CREATE', purchase);
-
-    // 3. Handle additional cost audit and operational expense if chosen
     if (additionalCost > 0) {
       if (allocation === 'OPERATIONAL_EXPENSE') {
-        // Only record immediate cash outflow if purchase is PAID
         if (params.paymentStatus === 'PAID' && params.moneyStorageId) {
-          const expenseEvent: FinanceEvent = {
-            financeEventId: uuidv4(),
+          await FinanceService.recordLedgerEntry({
             amount: additionalCost,
             storageId: params.moneyStorageId,
             direction: 'OUT',
             referenceId: purchaseId,
             referenceType: 'EXPENSE',
-            description: `Biaya Tambahan / Ongkir Faktur #${params.invoiceNumber} (${params.additionalCostNotes || 'Beban Opex'})`,
-            userId: params.userId,
+            description: `Biaya Tambahan / Ongkir Faktur #${cleanInvoice} (${params.additionalCostNotes || 'Beban Opex'})`,
+            userId: actor.userId,
+            role: actor.role,
             deviceId: params.deviceId,
             timestamp
-          };
-          await db.financeEvents.add(expenseEvent);
-          await this.addToQueue('financeEvents', expenseEvent.financeEventId, 'CREATE', expenseEvent);
+          });
         }
 
         await AuditEngine.log({
-          userId: params.userId,
-          role: 'OWNER',
+          userId: actor.userId,
+          role: actor.role,
           deviceId: params.deviceId,
           action: 'PURCHASE_ADDITIONAL_COST_EXPENSED',
           module: 'COSTING',
           referenceId: purchaseId,
           after: {
-            invoiceNumber: params.invoiceNumber,
+            invoiceNumber: cleanInvoice,
             additionalCost,
             paymentStatus: params.paymentStatus,
             treatment: 'OPERATIONAL_EXPENSE',
@@ -176,14 +244,14 @@ export class PurchaseService {
         });
       } else {
         await AuditEngine.log({
-          userId: params.userId,
-          role: 'OWNER',
+          userId: actor.userId,
+          role: actor.role,
           deviceId: params.deviceId,
           action: 'PURCHASE_ADDITIONAL_COST_CAPITALIZED',
           module: 'COSTING',
           referenceId: purchaseId,
           after: {
-            invoiceNumber: params.invoiceNumber,
+            invoiceNumber: cleanInvoice,
             additionalCost,
             paymentStatus: params.paymentStatus,
             treatment: 'CAPITALIZE_INTO_WAC',
@@ -194,30 +262,27 @@ export class PurchaseService {
       }
     }
 
-    // 4. Handle Finance (Outflow if PAID)
     if (params.paymentStatus === 'PAID' && params.moneyStorageId) {
       const goodsAmount = allocation === 'OPERATIONAL_EXPENSE' ? itemsSubtotal : totalInvoice;
-
-      const financeEvent: FinanceEvent = {
-        financeEventId: uuidv4(),
-        amount: goodsAmount,
-        storageId: params.moneyStorageId,
-        direction: 'OUT',
-        referenceId: purchaseId,
-        referenceType: 'PURCHASE',
-        description: `Pembayaran Pembelian Faktur #${params.invoiceNumber}`,
-        userId: params.userId,
-        deviceId: params.deviceId,
-        timestamp
-      };
-      await db.financeEvents.add(financeEvent);
-      await this.addToQueue('financeEvents', financeEvent.financeEventId, 'CREATE', financeEvent);
+      if (goodsAmount > 0) {
+        await FinanceService.recordLedgerEntry({
+          amount: goodsAmount,
+          storageId: params.moneyStorageId,
+          direction: 'OUT',
+          referenceId: purchaseId,
+          referenceType: 'PURCHASE',
+          description: `Pembayaran Pembelian Faktur #${cleanInvoice}`,
+          userId: actor.userId,
+          role: actor.role,
+          deviceId: params.deviceId,
+          timestamp
+        });
+      }
     }
 
-    // 5. Audit
     await AuditEngine.log({
-      userId: params.userId,
-      role: 'OWNER',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'CREATE_PURCHASE',
       module: 'PURCHASES',
@@ -234,38 +299,54 @@ export class PurchaseService {
     userId: string;
     deviceId: string;
   }): Promise<void> {
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER'],
+      params.userId,
+      'Akses ditolak: Hanya Owner atau Manager yang berwenang melunasi hutang supplier.'
+    );
+    FinanceService.assertValidStorage(params.moneyStorageId);
+
     const purchase = await db.purchases.get(params.purchaseId);
     if (!purchase) throw new Error('Data pembelian tidak ditemukan.');
     if (purchase.status === 'PAID') throw new Error('Faktur pembelian ini sudah lunas.');
+    if (purchase.status === 'CANCELLED') throw new Error('Faktur pembelian yang dibatalkan tidak dapat dilunasi.');
 
-    const timestamp = new Date().toISOString();
-    const financeEvent: FinanceEvent = {
-      financeEventId: uuidv4(),
-      amount: purchase.total,
-      storageId: params.moneyStorageId,
-      direction: 'OUT',
-      referenceId: purchase.purchaseId,
-      referenceType: 'PURCHASE',
-      description: `Pelunasan Hutang Supplier Faktur #${purchase.invoiceNumber}`,
-      userId: params.userId,
-      deviceId: params.deviceId,
-      timestamp
-    };
+    const linkedPayLater = await db.payLaterBills
+      .where('purchaseId')
+      .equals(params.purchaseId)
+      .filter(b => b.status === 'ACTIVE')
+      .first();
+    if (linkedPayLater) {
+      throw new Error('Faktur ini menggunakan skema SPayLater. Silakan bayar per cicilan di tab Hutang PayLater.');
+    }
 
-    const updatedPurchase: Purchase = {
-      ...purchase,
-      status: 'PAID'
-    };
+    if (purchase.total > 0) {
+      const balances = await FinanceService.getLedgerBalances();
+      const available = balances[params.moneyStorageId] || 0;
+      if (available < purchase.total) {
+        throw new Error(
+          `Saldo ${params.moneyStorageId.replace('_', ' ')} (Rp ${available.toLocaleString('id-ID')}) tidak mencukupi untuk pelunasan Rp ${purchase.total.toLocaleString('id-ID')}.`
+        );
+      }
 
-    await db.purchases.update(params.purchaseId, { status: 'PAID' });
-    await db.financeEvents.add(financeEvent);
+      await FinanceService.recordLedgerEntry({
+        amount: purchase.total,
+        storageId: params.moneyStorageId,
+        direction: 'OUT',
+        referenceId: purchase.purchaseId,
+        referenceType: 'PURCHASE',
+        description: `Pelunasan Hutang Supplier Faktur #${purchase.invoiceNumber}`,
+        userId: actor.userId,
+        role: actor.role,
+        deviceId: params.deviceId
+      });
+    }
 
-    await this.addToQueue('purchases', params.purchaseId, 'UPDATE', updatedPurchase);
-    await this.addToQueue('financeEvents', financeEvent.financeEventId, 'CREATE', financeEvent);
+    await cloudUpdateDoc('purchases', params.purchaseId, { status: 'PAID' });
 
     await AuditEngine.log({
-      userId: params.userId,
-      role: 'OWNER',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'PAY_SUPPLIER_PAYABLE',
       module: 'PURCHASES',
@@ -274,17 +355,5 @@ export class PurchaseService {
       after: { status: 'PAID', amount: purchase.total, storageId: params.moneyStorageId }
     });
   }
-
-  private static async addToQueue(entityType: string, entityId: string, action: 'CREATE' | 'UPDATE' | 'DELETE', payload: any) {
-    const queueItem: SyncQueueItem = {
-      entityType,
-      entityId,
-      action,
-      payload,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: new Date().toISOString()
-    };
-    await db.syncQueue.add(queueItem);
-  }
 }
+

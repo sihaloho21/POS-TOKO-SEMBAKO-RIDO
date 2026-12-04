@@ -1,32 +1,48 @@
 import { db } from '@/core/database';
 import { cloudSetDoc, cloudUpdateDoc, cloudDeleteDoc } from '@/core/firestore-realtime';
+import { AuditEngine } from '@/core/audit-engine';
+import { assertSessionRole, assertOwnerSession } from '@/core/utils/security-guard';
 import { format } from 'date-fns';
-import type { 
-  PrepOrder, 
-  PrepOrderItem, 
-  PrepOrderStatus, 
-  PrepOrderPriority, 
+import type {
+  PrepOrder,
+  PrepOrderItem,
+  PrepOrderStatus,
+  PrepOrderPriority,
   PrepPaymentStatus,
   ScheduleCategory,
-  ScheduleFulfillmentType
+  ScheduleFulfillmentType,
 } from '@/core/types';
+
+function getCurrentDeviceId(): string {
+  return typeof localStorage !== 'undefined'
+    ? localStorage.getItem('harapan_jaya_device_id') || 'device-local'
+    : 'device-local';
+}
 
 export class PrepOrderService {
   /**
-   * Generate next order number, e.g. ORD-20261030-001 or SPK-20261030-001
+   * Generate next order number, e.g. IKN-20261030-001, without colliding on deleted orders
    */
   static async generateOrderNumber(dateStr?: string, category?: ScheduleCategory): Promise<string> {
     const targetDate = dateStr || format(new Date(), 'yyyy-MM-dd');
-    const prefixLetter = category === 'IKAN' ? 'IKN' : category === 'BUAH' ? 'BUH' : category === 'SEMBAKO' ? 'SBK' : 'ORD';
+    const prefixLetter =
+      category === 'IKAN' ? 'IKN' : category === 'BUAH' ? 'BUH' : category === 'SEMBAKO' ? 'SBK' : 'ORD';
     const prefix = `${prefixLetter}-${targetDate.replace(/-/g, '')}`;
-    
+
     try {
-      const todayOrders = await db.prepOrders
-        .where('scheduledDate')
-        .equals(targetDate)
-        .toArray();
-      
-      const nextSeq = (todayOrders.length + 1).toString().padStart(3, '0');
+      const todayOrders = await db.prepOrders.where('scheduledDate').equals(targetDate).toArray();
+      let maxSeq = 0;
+      for (const order of todayOrders) {
+        const num = order.orderNumber || '';
+        const match = num.match(/-(\d+)$/);
+        if (match) {
+          const parsed = parseInt(match[1], 10);
+          if (Number.isFinite(parsed) && parsed > maxSeq) {
+            maxSeq = parsed;
+          }
+        }
+      }
+      const nextSeq = (maxSeq + 1).toString().padStart(3, '0');
       return `${prefix}-${nextSeq}`;
     } catch {
       const rand = Math.floor(100 + Math.random() * 900);
@@ -39,7 +55,7 @@ export class PrepOrderService {
    */
   static inferCategory(items: PrepOrderItem[], fallback: ScheduleCategory = 'IKAN'): ScheduleCategory {
     if (!items || items.length === 0) return fallback;
-    const cats = new Set(items.map(it => it.category).filter(Boolean));
+    const cats = new Set(items.map((it) => it.category).filter(Boolean));
     if (cats.size === 1) return Array.from(cats)[0] as ScheduleCategory;
     if (cats.size > 1) return 'CAMPURAN';
     return fallback;
@@ -64,42 +80,107 @@ export class PrepOrderService {
     generalNotes?: string;
     assignedStaffName?: string;
     createdBy: string;
+    userId?: string;
   }): Promise<PrepOrder> {
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER', 'KASIR'],
+      params.userId,
+      'Akses ditolak: Anda harus login sebagai staf aktif untuk membuat jadwal pesanan.'
+    );
+
+    const cleanCustomerName = (params.customerName || '').trim();
+    if (!cleanCustomerName) {
+      throw new Error('Nama pemesan wajib diisi.');
+    }
+    if (!params.scheduledDate) {
+      throw new Error('Tanggal jadwal wajib diisi.');
+    }
+    if (!params.items || params.items.length === 0) {
+      throw new Error('Minimal harus ada 1 item pesanan.');
+    }
+
+    const fulfillmentType: ScheduleFulfillmentType = params.fulfillmentType || 'PICKUP';
+    const cleanAddress = (params.customerAddress || '').trim();
+    if (fulfillmentType === 'DELIVERY' && !cleanAddress) {
+      throw new Error('Alamat pengiriman wajib diisi untuk pesanan antar.');
+    }
+
+    const rawDeliveryFee = Number(params.deliveryFee ?? 0);
+    if (!Number.isFinite(rawDeliveryFee) || rawDeliveryFee < 0) {
+      throw new Error('Ongkos kirim tidak boleh bernilai negatif.');
+    }
+    const effectiveDeliveryFee = fulfillmentType === 'DELIVERY' ? rawDeliveryFee : 0;
+
     const now = new Date().toISOString();
     const orderId = `po-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const category = params.category || this.inferCategory(params.items as PrepOrderItem[], 'IKAN');
     const orderNumber = await this.generateOrderNumber(params.scheduledDate, category);
 
-    const items: PrepOrderItem[] = params.items.map((item, idx) => ({
-      ...item,
-      itemId: `item-${orderId}-${idx + 1}`,
-      category: item.category || category,
-      weightKg: Number(item.weightKg) || 0,
-      quantityValue: Number(item.quantityValue) || Number(item.weightKg) || 1,
-      quantityUnit: item.quantityUnit || 'KG',
-      cleanScale: Boolean(item.cleanScale),
-      cleanGills: Boolean(item.cleanGills),
-      cleanGut: Boolean(item.cleanGut),
-      cuttingStyle: item.cuttingStyle || 'UTUH',
-      sizeSpec: item.sizeSpec || 'Standar',
-      estimatedPrice: Number(item.estimatedPrice) || 0,
-      fruitSpecs: item.fruitSpecs,
-      sembakoSpecs: item.sembakoSpecs
-    }));
+    const items: PrepOrderItem[] = params.items.map((item, idx) => {
+      const cleanProductName = (item.productName || '').trim();
+      if (!cleanProductName) {
+        throw new Error(`Nama produk pada item #${idx + 1} wajib diisi.`);
+      }
+      const rawQty = Number(item.quantityValue ?? item.weightKg ?? 0);
+      if (!Number.isFinite(rawQty) || rawQty <= 0) {
+        throw new Error(`Jumlah item "${cleanProductName}" harus lebih besar dari 0.`);
+      }
+      const rawWeight = Number(item.weightKg ?? rawQty);
+      if (!Number.isFinite(rawWeight) || rawWeight < 0) {
+        throw new Error(`Berat item "${cleanProductName}" tidak valid.`);
+      }
+      const rawEstPrice = Number(item.estimatedPrice ?? 0);
+      if (!Number.isFinite(rawEstPrice) || rawEstPrice < 0) {
+        throw new Error(`Estimasi harga item "${cleanProductName}" tidak boleh negatif.`);
+      }
+
+      return {
+        ...item,
+        productName: cleanProductName,
+        itemId: `item-${orderId}-${idx + 1}`,
+        category: item.category || category,
+        weightKg: rawWeight,
+        quantityValue: rawQty,
+        quantityUnit: item.quantityUnit || 'KG',
+        cleanScale: Boolean(item.cleanScale),
+        cleanGills: Boolean(item.cleanGills),
+        cleanGut: Boolean(item.cleanGut),
+        cuttingStyle: item.cuttingStyle || 'UTUH',
+        sizeSpec: item.sizeSpec || 'Standar',
+        estimatedPrice: rawEstPrice,
+        fruitSpecs: item.fruitSpecs,
+        sembakoSpecs: item.sembakoSpecs,
+      };
+    });
 
     const totalWeightKg = items.reduce((sum, item) => sum + (Number(item.weightKg) || 0), 0);
-    const totalQuantityPcs = items.reduce((sum, item) => sum + (item.quantityUnit === 'PCS' ? (Number(item.quantityValue) || 0) : 0), 0);
-    const totalEstimatedPrice = items.reduce((sum, item) => sum + (Number(item.estimatedPrice) || 0), 0) + (Number(params.deliveryFee) || 0);
+    const totalQuantityPcs = items.reduce(
+      (sum, item) => sum + (item.quantityUnit === 'PCS' ? Number(item.quantityValue) || 0 : 0),
+      0
+    );
+    const totalEstimatedPrice =
+      items.reduce((sum, item) => sum + (Number(item.estimatedPrice) || 0), 0) + effectiveDeliveryFee;
+
+    const paymentStatus: PrepPaymentStatus = params.paymentStatus || 'UNPAID';
+    const rawDp = Number(params.downPaymentAmount ?? 0);
+    if (!Number.isFinite(rawDp) || rawDp < 0) {
+      throw new Error('Nominal uang muka (DP) tidak boleh negatif.');
+    }
+    const effectiveDp =
+      paymentStatus === 'DOWN_PAYMENT' ? rawDp : paymentStatus === 'PAID' ? totalEstimatedPrice : 0;
+    if (paymentStatus === 'DOWN_PAYMENT' && effectiveDp > totalEstimatedPrice && totalEstimatedPrice > 0) {
+      throw new Error('Nominal DP tidak boleh melebihi estimasi total tagihan.');
+    }
 
     const newOrder: PrepOrder = {
       orderId,
       orderNumber,
       category,
-      fulfillmentType: params.fulfillmentType || 'PICKUP',
-      customerName: params.customerName.trim(),
+      fulfillmentType,
+      customerName: cleanCustomerName,
       customerPhone: params.customerPhone?.trim(),
-      customerAddress: params.customerAddress?.trim(),
-      deliveryFee: Number(params.deliveryFee) || 0,
+      customerAddress: fulfillmentType === 'DELIVERY' ? cleanAddress : undefined,
+      deliveryFee: effectiveDeliveryFee,
       scheduledDate: params.scheduledDate,
       scheduledTime: params.scheduledTime || '09:00',
       priority: params.priority || 'NORMAL',
@@ -108,17 +189,31 @@ export class PrepOrderService {
       totalWeightKg,
       totalQuantityPcs,
       totalEstimatedPrice,
-      paymentStatus: params.paymentStatus || 'UNPAID',
-      downPaymentAmount: Number(params.downPaymentAmount) || 0,
+      paymentStatus,
+      downPaymentAmount: effectiveDp,
       generalNotes: params.generalNotes?.trim(),
-      assignedStaffName: params.assignedStaffName?.trim(),
-      createdBy: params.createdBy,
+      assignedStaffName: params.assignedStaffName?.trim() || actor.name,
+      createdBy: params.createdBy || actor.name,
       createdAt: now,
-      updatedAt: now
+      updatedAt: now,
     };
 
-    // Direct write to Cloud Firestore (Realtime & Instant)
     await cloudSetDoc('prepOrders', orderId, newOrder);
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: getCurrentDeviceId(),
+      action: 'CREATE_PREP_ORDER',
+      module: 'SCHEDULE_TO_DO',
+      referenceId: orderId,
+      after: {
+        orderNumber,
+        customerName: cleanCustomerName,
+        scheduledDate: newOrder.scheduledDate,
+        totalEstimatedPrice,
+      },
+    }).catch(() => {});
 
     return newOrder;
   }
@@ -126,55 +221,195 @@ export class PrepOrderService {
   /**
    * Update the status of an order directly in cloud
    */
-  static async updateStatus(orderId: string, status: PrepOrderStatus, staffName?: string): Promise<void> {
+  static async updateStatus(
+    orderId: string,
+    status: PrepOrderStatus,
+    staffName?: string,
+    actorUserId?: string
+  ): Promise<void> {
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER', 'KASIR'],
+      actorUserId,
+      'Akses ditolak: Anda harus login sebagai staf aktif untuk memperbarui status pesanan.'
+    );
+
     const existing = await db.prepOrders.get(orderId);
+    if (!existing) {
+      throw new Error('Jadwal pesanan tidak ditemukan.');
+    }
 
     const now = new Date().toISOString();
     const updates: Partial<PrepOrder> = {
       status,
-      updatedAt: now
+      updatedAt: now,
     };
 
-    if (status === 'IN_PROGRESS' && !existing?.startedAt) {
+    if (status === 'IN_PROGRESS' && !existing.startedAt) {
       updates.startedAt = now;
-      if (staffName) updates.assignedStaffName = staffName;
+      if (staffName || actor.name) updates.assignedStaffName = staffName || actor.name;
     } else if (status === 'READY') {
       updates.readyAt = now;
-      if (staffName && !existing?.assignedStaffName) updates.assignedStaffName = staffName;
+      if ((staffName || actor.name) && !existing.assignedStaffName) {
+        updates.assignedStaffName = staffName || actor.name;
+      }
     } else if (status === 'COMPLETED') {
       updates.completedAt = now;
       updates.paymentStatus = 'PAID';
     }
 
     await cloudUpdateDoc('prepOrders', orderId, updates);
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: getCurrentDeviceId(),
+      action: 'UPDATE_PREP_ORDER_STATUS',
+      module: 'SCHEDULE_TO_DO',
+      referenceId: orderId,
+      before: { status: existing.status },
+      after: { status, orderNumber: existing.orderNumber },
+    }).catch(() => {});
   }
 
   /**
    * Update order details directly in cloud
    */
-  static async updateOrder(orderId: string, updates: Partial<PrepOrder>): Promise<void> {
-    const existing = await db.prepOrders.get(orderId);
+  static async updateOrder(
+    orderId: string,
+    updates: Partial<PrepOrder>,
+    actorUserId?: string
+  ): Promise<void> {
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER', 'KASIR'],
+      actorUserId,
+      'Akses ditolak: Anda harus login sebagai staf aktif untuk mengubah jadwal pesanan.'
+    );
 
-    const items = updates.items || existing?.items || [];
-    const totalWeightKg = items.reduce((sum, item) => sum + (Number(item.weightKg) || 0), 0);
-    const totalQuantityPcs = items.reduce((sum, item) => sum + (item.quantityUnit === 'PCS' ? (Number(item.quantityValue) || 0) : 0), 0);
-    const totalEstimatedPrice = items.reduce((sum, item) => sum + (Number(item.estimatedPrice) || 0), 0) + (Number(updates.deliveryFee ?? existing?.deliveryFee) || 0);
+    const existing = await db.prepOrders.get(orderId);
+    if (!existing) {
+      throw new Error('Jadwal pesanan tidak ditemukan.');
+    }
+
+    const cleanCustomerName = (updates.customerName ?? existing.customerName ?? '').trim();
+    if (!cleanCustomerName) {
+      throw new Error('Nama pemesan wajib diisi.');
+    }
+
+    const fulfillmentType = updates.fulfillmentType ?? existing.fulfillmentType ?? 'PICKUP';
+    const cleanAddress = (updates.customerAddress ?? existing.customerAddress ?? '').trim();
+    if (fulfillmentType === 'DELIVERY' && !cleanAddress) {
+      throw new Error('Alamat pengiriman wajib diisi untuk pesanan antar.');
+    }
+
+    const rawDeliveryFee = Number(updates.deliveryFee ?? existing.deliveryFee ?? 0);
+    if (!Number.isFinite(rawDeliveryFee) || rawDeliveryFee < 0) {
+      throw new Error('Ongkos kirim tidak boleh bernilai negatif.');
+    }
+    const effectiveDeliveryFee = fulfillmentType === 'DELIVERY' ? rawDeliveryFee : 0;
+
+    const items = updates.items || existing.items || [];
+    if (items.length === 0) {
+      throw new Error('Minimal harus ada 1 item pesanan.');
+    }
+
+    const sanitizedItems = items.map((item, idx) => {
+      const cleanName = (item.productName || '').trim();
+      if (!cleanName) {
+        throw new Error(`Nama produk pada item #${idx + 1} wajib diisi.`);
+      }
+      const rawQty = Number(item.quantityValue ?? item.weightKg ?? 0);
+      if (!Number.isFinite(rawQty) || rawQty <= 0) {
+        throw new Error(`Jumlah item "${cleanName}" harus lebih besar dari 0.`);
+      }
+      const rawPrice = Number(item.estimatedPrice ?? 0);
+      if (!Number.isFinite(rawPrice) || rawPrice < 0) {
+        throw new Error(`Estimasi harga item "${cleanName}" tidak boleh negatif.`);
+      }
+      return {
+        ...item,
+        productName: cleanName,
+        quantityValue: rawQty,
+        weightKg: Number(item.weightKg ?? rawQty) || 0,
+        estimatedPrice: rawPrice,
+      };
+    });
+
+    const totalWeightKg = sanitizedItems.reduce((sum, item) => sum + (Number(item.weightKg) || 0), 0);
+    const totalQuantityPcs = sanitizedItems.reduce(
+      (sum, item) => sum + (item.quantityUnit === 'PCS' ? Number(item.quantityValue) || 0 : 0),
+      0
+    );
+    const totalEstimatedPrice =
+      sanitizedItems.reduce((sum, item) => sum + (Number(item.estimatedPrice) || 0), 0) +
+      effectiveDeliveryFee;
+
+    const paymentStatus = updates.paymentStatus ?? existing.paymentStatus ?? 'UNPAID';
+    const rawDp = Number(updates.downPaymentAmount ?? existing.downPaymentAmount ?? 0);
+    if (!Number.isFinite(rawDp) || rawDp < 0) {
+      throw new Error('Nominal DP tidak boleh bernilai negatif.');
+    }
+    const effectiveDp =
+      paymentStatus === 'DOWN_PAYMENT' ? rawDp : paymentStatus === 'PAID' ? totalEstimatedPrice : 0;
+    if (paymentStatus === 'DOWN_PAYMENT' && effectiveDp > totalEstimatedPrice && totalEstimatedPrice > 0) {
+      throw new Error('Nominal DP tidak boleh melebihi estimasi total tagihan.');
+    }
 
     await cloudUpdateDoc('prepOrders', orderId, {
       ...updates,
-      items,
+      customerName: cleanCustomerName,
+      customerAddress: fulfillmentType === 'DELIVERY' ? cleanAddress : undefined,
+      deliveryFee: effectiveDeliveryFee,
+      paymentStatus,
+      downPaymentAmount: effectiveDp,
+      items: sanitizedItems,
       totalWeightKg,
       totalQuantityPcs,
       totalEstimatedPrice,
-      updatedAt: new Date().toISOString()
+      updatedAt: new Date().toISOString(),
     });
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: getCurrentDeviceId(),
+      action: 'UPDATE_PREP_ORDER',
+      module: 'SCHEDULE_TO_DO',
+      referenceId: orderId,
+      before: {
+        customerName: existing.customerName,
+        scheduledDate: existing.scheduledDate,
+        totalEstimatedPrice: existing.totalEstimatedPrice,
+      },
+      after: {
+        customerName: cleanCustomerName,
+        scheduledDate: updates.scheduledDate || existing.scheduledDate,
+        totalEstimatedPrice,
+      },
+    }).catch(() => {});
   }
 
   /**
-   * Delete an order directly from cloud
+   * Delete an order directly from cloud (Owner Only)
    */
-  static async deleteOrder(orderId: string): Promise<void> {
+  static async deleteOrder(orderId: string, actorUserId?: string): Promise<void> {
+    const actor = await assertOwnerSession(
+      actorUserId,
+      'Akses ditolak: Hanya OWNER yang dapat menghapus jadwal pesanan.'
+    );
+    const existing = await db.prepOrders.get(orderId);
     await cloudDeleteDoc('prepOrders', orderId);
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: getCurrentDeviceId(),
+      action: 'DELETE_PREP_ORDER',
+      module: 'SCHEDULE_TO_DO',
+      referenceId: orderId,
+      before: existing
+        ? { orderNumber: existing.orderNumber, customerName: existing.customerName }
+        : { orderId },
+    }).catch(() => {});
   }
 
   /**
@@ -182,12 +417,15 @@ export class PrepOrderService {
    */
   static getWhatsAppMessage(order: PrepOrder): string {
     const isPickup = order.fulfillmentType !== 'DELIVERY';
-    const itemsList = order.items.map(it => {
-      const qtyStr = it.quantityValue && it.quantityUnit 
-        ? `${it.quantityValue} ${it.quantityUnit}` 
-        : `${it.weightKg || 1} Kg`;
-      return `- ${it.productName} (${qtyStr})`;
-    }).join('\n');
+    const itemsList = order.items
+      .map((it) => {
+        const qtyStr =
+          it.quantityValue && it.quantityUnit
+            ? `${it.quantityValue} ${it.quantityUnit}`
+            : `${it.weightKg || 1} Kg`;
+        return `- ${it.productName} (${qtyStr})`;
+      })
+      .join('\n');
 
     let msg = `Halo Kak ${order.customerName},\n\n`;
     if (order.status === 'READY') {
@@ -206,7 +444,7 @@ export class PrepOrderService {
       msg += `Alamat Antar: ${order.customerAddress}\n`;
     }
 
-    const remaining = (order.totalEstimatedPrice || 0) - (order.downPaymentAmount || 0);
+    const remaining = Math.max(0, (order.totalEstimatedPrice || 0) - (order.downPaymentAmount || 0));
     if (order.paymentStatus === 'PAID') {
       msg += `Status Pembayaran: *LUNAS*\n`;
     } else if (order.paymentStatus === 'DOWN_PAYMENT') {
@@ -239,7 +477,7 @@ export class PrepOrderService {
     breakdown: Record<string, { qty: number; unit: string; category: string }>;
   }> {
     const orders = await db.prepOrders.where('scheduledDate').equals(dateStr).toArray();
-    
+
     let totalKg = 0;
     let totalPcs = 0;
     let pendingCount = 0;
@@ -249,17 +487,17 @@ export class PrepOrderService {
     const categoryCounts = { ikan: 0, buah: 0, sembako: 0, campuran: 0 };
     const breakdown: Record<string, { qty: number; unit: string; category: string }> = {};
 
-    orders.forEach(order => {
-      if (order.status !== 'CANCELLED') {
-        totalKg += order.totalWeightKg || 0;
-        totalPcs += order.totalQuantityPcs || 0;
-        
-        const cat = (order.category || 'IKAN').toLowerCase() as 'ikan' | 'buah' | 'sembako' | 'campuran';
-        if (categoryCounts[cat] !== undefined) {
-          categoryCounts[cat]++;
-        } else {
-          categoryCounts.ikan++;
-        }
+    orders.forEach((order) => {
+      if (order.status === 'CANCELLED') return;
+
+      totalKg += order.totalWeightKg || 0;
+      totalPcs += order.totalQuantityPcs || 0;
+
+      const cat = (order.category || 'IKAN').toLowerCase() as 'ikan' | 'buah' | 'sembako' | 'campuran';
+      if (categoryCounts[cat] !== undefined) {
+        categoryCounts[cat]++;
+      } else {
+        categoryCounts.ikan++;
       }
 
       if (order.status === 'PENDING') pendingCount++;
@@ -267,14 +505,14 @@ export class PrepOrderService {
       else if (order.status === 'READY') readyCount++;
       else if (order.status === 'COMPLETED') completedCount++;
 
-      order.items?.forEach(item => {
+      order.items?.forEach((item) => {
         const key = item.productName || 'Produk';
         const qty = item.quantityValue || item.weightKg || 1;
         const unit = item.quantityUnit || (item.weightKg ? 'KG' : 'PCS');
-        const cat = item.category || order.category || 'IKAN';
+        const itemCat = item.category || order.category || 'IKAN';
 
         if (!breakdown[key]) {
-          breakdown[key] = { qty, unit, category: cat };
+          breakdown[key] = { qty, unit, category: itemCat };
         } else {
           breakdown[key].qty += qty;
         }
@@ -282,7 +520,7 @@ export class PrepOrderService {
     });
 
     return {
-      totalOrders: orders.filter(o => o.status !== 'CANCELLED').length,
+      totalOrders: orders.filter((o) => o.status !== 'CANCELLED').length,
       totalKg,
       totalPcs,
       pendingCount,
@@ -290,7 +528,7 @@ export class PrepOrderService {
       readyCount,
       completedCount,
       categoryCounts,
-      breakdown
+      breakdown,
     };
   }
 

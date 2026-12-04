@@ -10,6 +10,7 @@ import type {
 import { collection, getDocs, query, where } from 'firebase/firestore';
 import { AuditEngine } from '../audit-engine';
 import { firestoreDb, cloudUpdateDoc, cloudSetDoc } from '../firestore-realtime';
+import { assertSessionRole } from '../utils/security-guard';
 
 export function getMovementDelta(movement: { 
   movementType?: StockMovementType | string; 
@@ -87,12 +88,13 @@ export interface RecordMovementParams {
   baseQty?: number;
   referenceId: string;
   transactionId?: string;
-  segmentId?: 'WARUNG' | 'IKAN' | string;
+  segmentId?: 'WARUNG' | 'IKAN' | 'BUAH' | string;
   reason: string;
   costSnapshot?: number;
   userId?: string;
   deviceId?: string;
   timestamp?: string;
+  allowNegative?: boolean;
 }
 
 export interface StockShortage {
@@ -248,6 +250,10 @@ export class StockService {
    * Record a validated stock movement. Single gateway for stock updates.
    */
   static async recordMovement(params: RecordMovementParams): Promise<StockMovement> {
+    if (!Number.isFinite(params.qty) || params.qty <= 0) {
+      throw new Error('Kuantitas pergerakan stok harus lebih besar dari 0.');
+    }
+
     const product = await db.products.get(params.productId);
     if (!product) {
       throw new Error(`Produk dengan ID ${params.productId} tidak ditemukan.`);
@@ -258,11 +264,14 @@ export class StockService {
     const normBase = (product.baseUnit || 'PCS').trim().toUpperCase();
 
     // Calculate baseQty
-    let baseQty = params.baseQty !== undefined ? Math.abs(params.baseQty) : Math.abs(params.qty);
+    let baseQty = params.baseQty !== undefined ? Number(params.baseQty) : Number(params.qty);
+    if (!Number.isFinite(baseQty) || baseQty <= 0) {
+      throw new Error('Kuantitas dasar pergerakan stok harus lebih besar dari 0.');
+    }
     if (params.baseQty === undefined && unit !== normBase) {
       const conversion = product.conversionRules?.find(r => (r.toUnit || '').trim().toUpperCase() === unit);
       if (conversion && conversion.factor > 0) {
-        baseQty = Math.abs(params.qty) * conversion.factor;
+        baseQty = Number((params.qty * conversion.factor).toFixed(4));
       }
     }
 
@@ -272,9 +281,14 @@ export class StockService {
     });
 
     const isDirectionIn = isMovementIn(params.movementType);
-    const segmentId = params.segmentId || (product.productType === 'FISH' ? 'IKAN' : 'WARUNG');
+    const segmentId =
+      params.segmentId ||
+      (product.productType === 'FISH' ? 'IKAN' : product.productType === 'FRUIT' ? 'BUAH' : 'WARUNG');
     const deviceId = params.deviceId || 'device-1';
     const userId = params.userId || 'SYSTEM';
+
+    // Pre-warm cloud movements BEFORE entering Dexie transaction (never run getDocs inside db.transaction)
+    await this.getDerivedStock(params.productId);
 
     const costDoc = params.costSnapshot === undefined ? await db.productCosts.get(params.productId) : undefined;
     const resolvedCostSnapshot = params.costSnapshot !== undefined
@@ -307,22 +321,54 @@ export class StockService {
       timestamp
     };
 
-    // 1. Persist stock movement using canonical stockMovementId across Dexie + Cloud SyncQueue
-    await cloudSetDoc('stockMovements', stockMovementId, movement);
+    let derivedStock = 0;
 
-    // 2. Derive and update product stock projection
-    const derivedStock = await this.getDerivedStock(params.productId);
-    await db.products.update(params.productId, {
-      stock: derivedStock,
-      updatedAt: timestamp
+    await db.transaction('rw', db.products, db.stockMovements, db.syncQueue, async () => {
+      const txProduct = await db.products.get(params.productId);
+      const localMovements = await db.stockMovements.where('productId').equals(params.productId).toArray();
+
+      const seenIds = new Set<string>();
+      const uniqueLocal: StockMovement[] = [];
+      for (const m of localMovements) {
+        const key = m.stockMovementId || `${m.referenceId}_${m.movementType}_${m.clientTimestamp || m.timestamp || ''}`;
+        if (seenIds.has(key)) continue;
+        seenIds.add(key);
+        uniqueLocal.push(m);
+      }
+
+      let currentStock = 0;
+      if (uniqueLocal.length === 0) {
+        const cachedStock = Number(txProduct?.stock || 0);
+        if (
+          txProduct &&
+          txProduct.productType !== 'BUNDLE' &&
+          params.movementType !== 'OPENING_BALANCE' &&
+          cachedStock > 0
+        ) {
+          currentStock = cachedStock;
+        }
+      } else {
+        for (const m of uniqueLocal) {
+          currentStock += m.movementType ? getMovementDelta(m) : Number(m.quantity || 0);
+        }
+      }
+      currentStock = Number(currentStock.toFixed(4));
+
+      derivedStock = Number((currentStock + movementDelta).toFixed(4));
+      if (!isDirectionIn && !params.allowNegative && derivedStock < -0.0001) {
+        throw new Error(
+          `Stok ${product.name} tidak mencukupi (tersedia ${currentStock} ${normBase}, diminta keluar ${baseQty} ${normBase}).`
+        );
+      }
+
+      await cloudSetDoc('stockMovements', stockMovementId, movement);
+      await cloudUpdateDoc('products', params.productId, {
+        stock: derivedStock,
+        updatedAt: timestamp
+      });
     });
 
-    // Cloud Realtime Firestore update for zero latency sync across devices
-    cloudUpdateDoc('products', params.productId, { stock: derivedStock }).catch(err => {
-      console.warn(`Cloud product stock update notice for ${params.productId}:`, err?.message || err);
-    });
-
-    // 4. Audit log
+    // Audit log post-commit (uses crypto.subtle)
     await AuditEngine.log({
       userId,
       role: 'SYSTEM',
@@ -361,8 +407,17 @@ export class StockService {
     notes?: string;
     isOwnerOverride?: boolean;
   }): Promise<StockMovement> {
-    if (params.role !== 'OWNER' && params.role !== 'MANAGER') {
-      throw new Error('Akses Ditolak: Hanya Owner atau Manager yang diperbolehkan melakukan penyesuaian stok manual.');
+    if (!Number.isFinite(params.qty) || params.qty <= 0) {
+      throw new Error('Jumlah penyesuaian stok harus lebih besar dari 0.');
+    }
+
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER'],
+      params.userId,
+      'Akses Ditolak: Hanya Owner atau Manager yang diperbolehkan melakukan penyesuaian stok manual.'
+    );
+    if (params.isOwnerOverride && actor.role !== 'OWNER') {
+      throw new Error('Akses Ditolak: Hanya OWNER yang diperbolehkan mengaktifkan override stok negatif.');
     }
 
     const product = await db.products.get(params.productId);
@@ -373,13 +428,13 @@ export class StockService {
     let baseQty = Math.abs(params.qty);
     if (unit !== normBase) {
       const conv = product.conversionRules?.find(r => (r.toUnit || '').trim().toUpperCase() === unit);
-      if (conv && conv.factor > 0) baseQty = Math.abs(params.qty) * conv.factor;
+      if (conv && conv.factor > 0) baseQty = Number((Math.abs(params.qty) * conv.factor).toFixed(4));
     }
 
     const currentStock = await this.getDerivedStock(params.productId);
 
     // Normal flow prevents negative stock
-    if (params.direction === 'OUT' && currentStock - baseQty < 0 && !params.isOwnerOverride) {
+    if (params.direction === 'OUT' && currentStock - baseQty < -0.0001 && !params.isOwnerOverride) {
       throw new Error(
         `Penyesuaian stok ditolak: Stok tidak mencukupi. Stok saat ini ${currentStock} ${product.baseUnit}, permohonan keluar ${baseQty} ${product.baseUnit}. Memerlukan Owner override untuk kekurangan stok.`
       );
@@ -431,8 +486,9 @@ export class StockService {
       baseQty,
       referenceId,
       reason: fullReason,
-      userId: params.userId,
-      deviceId: params.deviceId || 'device-1'
+      userId: actor.userId,
+      deviceId: params.deviceId || 'device-1',
+      allowNegative: Boolean(params.isOwnerOverride)
     });
 
     // Check if adjustment created negative shortage with Owner override
@@ -442,7 +498,7 @@ export class StockService {
         productId: params.productId,
         productName: product.name,
         currentStock: newStock,
-        userId: params.userId,
+        userId: actor.userId,
         deviceId: params.deviceId || 'device-1',
         referenceId,
         reason: `Penyesuaian stok (${fullReason}) menyebabkan stok negatif: ${newStock} ${product.baseUnit}`
@@ -570,11 +626,12 @@ export class StockService {
       status: 'PENDING'
     };
 
-    await db.conflicts.put(conflict);
+    await cloudSetDoc('conflicts', conflictId, conflict);
 
-    // Create notification
-    await db.notifications.put({
-      notificationId: `NOTIF_SHORTAGE_${params.productId}_${new Date().getTime()}`,
+    // Create notification synced to cloud
+    const notifId = `NOTIF_SHORTAGE_${params.productId}_${new Date().getTime()}`;
+    await cloudSetDoc('notifications', notifId, {
+      notificationId: notifId,
       severity: isExcessive ? 'URGENT' : 'WARNING',
       referenceId: conflictId,
       message: `Review Stok! Produk ${params.productName} memiliki shortage stok (${params.currentStock}). ${isExcessive ? 'Shortage berlebih memerlukan audit dan persetujuan Owner.' : 'Segera lakukan opname atau penerimaan barang.'}`,
@@ -615,6 +672,6 @@ export class StockService {
       status: 'PENDING'
     };
 
-    await db.conflicts.put(conflict);
+    await cloudSetDoc('conflicts', conflictId, conflict);
   }
 }

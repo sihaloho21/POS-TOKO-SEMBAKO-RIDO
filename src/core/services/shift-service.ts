@@ -1,10 +1,19 @@
 import { db } from '../database';
-import type { CashierShift, FinanceEvent, BusinessConflict, Receivable, Customer } from '../types';
+import type { CashierShift, FinanceEvent, BusinessConflict, Receivable } from '../types';
 import { v4 as uuidv4 } from 'uuid';
 import { AuditEngine } from '../audit-engine';
 import { StoreStatusService } from './store-status-service';
 import { DiscrepancyNotificationService } from './discrepancy-notification-service';
-import { cloudSetDoc } from '../firestore-realtime';
+import { cloudSetDoc, cloudUpdateDoc } from '../firestore-realtime';
+import { useAuthStore } from '../auth-store';
+import { assertOwnerSession, assertSessionRole } from '../utils/security-guard';
+import { getLocalDateString } from '../utils/date-helper';
+
+const RESOLVED_DISCREPANCY_STATUSES = new Set([
+  'APPROVED',
+  'CHARGED_TO_CASHIER',
+  'STORE_EXPENSE',
+]);
 
 export interface ShiftClosingMetrics {
   shift: CashierShift;
@@ -33,19 +42,37 @@ export class ShiftService {
     notes?: string;
     startNotes?: string;
   }): Promise<string> {
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER', 'KASIR'],
+      params.userId,
+      'Akses ditolak: Hanya Kasir, Manager, atau Owner yang dapat membuka shift.'
+    );
+
+    const bills = params.startingCashBills !== undefined ? Number(params.startingCashBills) : undefined;
+    const coins = params.startingCashCoins !== undefined ? Number(params.startingCashCoins) : undefined;
+    if ((bills !== undefined && (!Number.isFinite(bills) || bills < 0)) ||
+        (coins !== undefined && (!Number.isFinite(coins) || coins < 0))) {
+      throw new Error('Modal uang lembaran/koin tidak boleh bernilai negatif.');
+    }
+
+    const startingCash = Number(params.startingCash);
+    if (!Number.isFinite(startingCash) || startingCash < 0) {
+      throw new Error('Modal awal shift harus berupa angka valid dan tidak boleh negatif.');
+    }
+
     // Check if this user already has an active shift on ANY device
     const existingForUser = await db.shifts
       .where('status')
       .equals('OPEN')
-      .filter(s => s.userId === params.userId)
+      .filter(s => s.userId === actor.userId)
       .first();
 
     if (existingForUser) {
-      // If user already has an active shift, attach this device to it!
-      const currentDevices = existingForUser.deviceIds || [existingForUser.deviceId];
+      // If user already has an active shift, attach this device to it and sync to cloud
+      const currentDevices = existingForUser.deviceIds ? [...existingForUser.deviceIds] : [existingForUser.deviceId];
       if (!currentDevices.includes(params.deviceId)) {
         currentDevices.push(params.deviceId);
-        await db.shifts.update(existingForUser.shiftId, { deviceIds: currentDevices });
+        await cloudUpdateDoc('shifts', existingForUser.shiftId, { deviceIds: currentDevices });
       }
       return existingForUser.shiftId;
     }
@@ -57,7 +84,7 @@ export class ShiftService {
       .filter(s => Boolean(s.deviceId === params.deviceId || (s.deviceIds && s.deviceIds.includes(params.deviceId))))
       .first();
 
-    if (existingOnDevice && existingOnDevice.userId !== params.userId) {
+    if (existingOnDevice && existingOnDevice.userId !== actor.userId) {
       throw new Error(`OVERLAP: Terdapat shift aktif oleh kasir lain di perangkat ${params.deviceId}. Harap selesaikan shift tersebut terlebih dahulu.`);
     }
 
@@ -67,13 +94,13 @@ export class ShiftService {
 
     const shift: CashierShift = {
       shiftId,
-      userId: params.userId,
+      userId: actor.userId,
       deviceId: params.deviceId,
       deviceIds: [params.deviceId],
       startTime: timestamp,
-      startingCash: params.startingCash,
-      startingCashBills: params.startingCashBills,
-      startingCashCoins: params.startingCashCoins,
+      startingCash,
+      startingCashBills: bills,
+      startingCashCoins: coins,
       startNotes,
       notes: startNotes,
       status: 'OPEN'
@@ -81,25 +108,29 @@ export class ShiftService {
 
     await db.shifts.add(shift);
 
-    // Record Finance Event for Starting Cash
-    const financeEvent: FinanceEvent = {
-      financeEventId: uuidv4(),
-      amount: params.startingCash,
-      storageId: 'WARUNG',
-      direction: 'IN',
-      referenceId: shiftId,
-      referenceType: 'CAPITAL',
-      userId: params.userId,
-      deviceId: params.deviceId,
-      timestamp
-    };
+    // Record Finance Event for Starting Cash when > 0
+    if (startingCash > 0) {
+      const financeEvent: FinanceEvent = {
+        financeEventId: uuidv4(),
+        amount: startingCash,
+        storageId: 'WARUNG',
+        direction: 'IN',
+        referenceId: shiftId,
+        referenceType: 'CAPITAL',
+        description: `Modal awal shift kasir (${actor.name})`,
+        userId: actor.userId,
+        deviceId: params.deviceId,
+        shiftId,
+        timestamp
+      };
 
-    await db.financeEvents.add(financeEvent);
-    await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent);
+      await db.financeEvents.add(financeEvent);
+      await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent);
+    }
 
     await AuditEngine.log({
-      userId: params.userId,
-      role: 'SYSTEM',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'OPEN_SHIFT',
       module: 'SHIFT',
@@ -121,10 +152,10 @@ export class ShiftService {
     const shift = await db.shifts.get(shiftId);
     if (!shift || shift.status !== 'OPEN') return;
 
-    const deviceIds = shift.deviceIds || [shift.deviceId];
+    const deviceIds = shift.deviceIds ? [...shift.deviceIds] : [shift.deviceId];
     if (!deviceIds.includes(deviceId)) {
       deviceIds.push(deviceId);
-      await db.shifts.update(shiftId, { deviceIds });
+      await cloudUpdateDoc('shifts', shiftId, { deviceIds });
     }
   }
 
@@ -132,7 +163,7 @@ export class ShiftService {
    * Calculates closing metrics for a shift.
    * Displays:
    * - transaction count
-   * - omzet
+   * - omzet (net after returns)
    * - cash in
    * - cash out
    * - payment breakdown
@@ -151,7 +182,7 @@ export class ShiftService {
       .toArray();
 
     const transactionCount = transactions.length;
-    const omzet = transactions.reduce((acc, tx) => acc + (tx.total || 0), 0);
+    let omzet = 0;
 
     const paymentBreakdown: Record<string, number> = {
       CASH: 0,
@@ -170,47 +201,96 @@ export class ShiftService {
 
     let cashSales = 0;
     let cashReturns = 0;
+    const isDrawerStorage = (s: string) => s === 'WARUNG' || s === 'IKAN' || s === 'BUAH';
+
     for (const tx of transactions) {
       const storage = tx.moneyStorageId || 'WARUNG';
-      if (tx.type === 'GAJIAN') {
-        paymentBreakdown.HUTANG = (paymentBreakdown.HUTANG || 0) + (tx.total || 0);
-        storageBreakdown[storage] = (storageBreakdown[storage] || 0) + (tx.total || 0);
-        continue;
-      }
-      if (tx.type === 'RETURN') {
-        const method = (tx.paymentMethodId || 'CASH').toUpperCase();
-        if (method === 'CASH' && (storage === 'WARUNG' || storage === 'IKAN' || storage === 'BUAH')) {
-          cashReturns += (tx.total || 0);
-        }
-        storageBreakdown[storage] = (storageBreakdown[storage] || 0) - (tx.total || 0);
-        continue;
-      }
+      const total = Number(tx.total || 0);
       const method = (tx.paymentMethodId || 'CASH').toUpperCase();
-      paymentBreakdown[method] = (paymentBreakdown[method] || 0) + (tx.total || 0);
-      storageBreakdown[storage] = (storageBreakdown[storage] || 0) + (tx.total || 0);
-      if (method === 'CASH' && (storage === 'WARUNG' || storage === 'IKAN' || storage === 'BUAH')) {
-        cashSales += (tx.total || 0);
+
+      if (tx.type === 'RETURN') {
+        omzet -= total;
+        if (method === 'CASH' && isDrawerStorage(storage)) {
+          cashReturns += total;
+        }
+        storageBreakdown[storage] = (storageBreakdown[storage] || 0) - total;
+        continue;
+      }
+
+      omzet += total;
+      storageBreakdown[storage] = (storageBreakdown[storage] || 0) + total;
+
+      const remainingDebt = Number(tx.remainingDebtAmount || 0);
+      if (tx.type === 'GAJIAN' && remainingDebt <= 0 && (tx.paidAmount === undefined || tx.paidAmount === 0)) {
+        paymentBreakdown.HUTANG = (paymentBreakdown.HUTANG || 0) + total;
+        continue;
+      }
+
+      if (remainingDebt > 0 || tx.type === 'GAJIAN') {
+        const paidNow = Math.max(0, Number(tx.paidAmount ?? (total - remainingDebt)));
+        const debtPart = Math.max(0, remainingDebt || (total - paidNow));
+        if (debtPart > 0) {
+          paymentBreakdown.HUTANG = (paymentBreakdown.HUTANG || 0) + debtPart;
+        }
+        if (paidNow > 0) {
+          paymentBreakdown[method] = (paymentBreakdown[method] || 0) + paidNow;
+          if (method === 'CASH' && isDrawerStorage(storage)) {
+            cashSales += paidNow;
+          }
+        }
+        continue;
+      }
+
+      paymentBreakdown[method] = (paymentBreakdown[method] || 0) + total;
+      if (method === 'CASH' && isDrawerStorage(storage)) {
+        cashSales += total;
       }
     }
 
-    // Cash in from receivable payments during this shift into drawer (WARUNG, IKAN, BUAH)
+    // Build lookup of financeEvents to avoid double-counting POS DP already counted in cashSales
+    const allFinanceEvents = await db.financeEvents.toArray();
+    const financeEventById = new Map(allFinanceEvents.map(e => [e.financeEventId, e]));
+
+    // Cash in from receivable payments belonging to this shift (excluding POS DP already included in tx.paidAmount)
     const shiftPayments = await db.receivablePayments
-      .filter(p => Boolean(p.timestamp >= shift.startTime && (!shift.endTime || p.timestamp <= shift.endTime)))
+      .filter(p => {
+        if (p.shiftId) {
+          return p.shiftId === shiftId;
+        }
+        return Boolean(
+          p.userId === shift.userId &&
+          p.timestamp >= shift.startTime &&
+          (!shift.endTime || p.timestamp <= shift.endTime)
+        );
+      })
       .toArray();
-    
+
     let cashFromReceivables = 0;
     for (const p of shiftPayments) {
+      if (p.financeEventId) {
+        const linkedFe = financeEventById.get(p.financeEventId);
+        if (linkedFe && linkedFe.referenceType === 'TRANSACTION') {
+          // Already included via tx.paidAmount above
+          continue;
+        }
+      }
       const storage = p.moneyStorageId || 'WARUNG';
-      if ((p.paymentMethodId || 'CASH').toUpperCase() === 'CASH' && (storage === 'WARUNG' || storage === 'IKAN' || storage === 'BUAH')) {
-        cashFromReceivables += (p.amount || 0);
+      if ((p.paymentMethodId || 'CASH').toUpperCase() === 'CASH' && isDrawerStorage(storage)) {
+        cashFromReceivables += Number(p.amount || 0);
       }
     }
 
-    // Cash out: expenses or petty cash out during this shift
-    const expenses = await db.financeEvents
-      .filter(e => Boolean(e.referenceId === shiftId && e.direction === 'OUT' && (e.storageId === 'WARUNG' || e.storageId === 'IKAN' || e.storageId === 'BUAH')))
-      .toArray();
-    const cashOut = expenses.reduce((acc, e) => acc + (e.amount || 0), 0);
+    // Cash out: expenses or petty cash out from drawer during this shift (excluding closing reconciliation adjustment)
+    const expenses = allFinanceEvents.filter(
+      e =>
+        Boolean(e.shiftId === shiftId || e.referenceId === shiftId) &&
+        e.direction === 'OUT' &&
+        !e.isNonCash &&
+        e.referenceType !== 'ADJUSTMENT' &&
+        e.financeEventId !== shift.reconciliationEventId &&
+        isDrawerStorage(e.storageId)
+    );
+    const cashOut = expenses.reduce((acc, e) => acc + Number(e.amount || 0), 0);
 
     const cashIn = shift.startingCash + cashSales + cashFromReceivables;
     const expectedCash = shift.startingCash + cashSales - cashReturns + cashFromReceivables - cashOut;
@@ -231,12 +311,14 @@ export class ShiftService {
   /**
    * Performs clock out / closing with full discrepancy audit and reconciliation.
    * Enforces:
+   * - active session role validation
    * - discrepancy reason required
-   * - owner approval required if discrepancy exceeds threshold
+   * - owner hashed PIN approval required if discrepancy exceeds threshold
    * - generates reconciliation/adjustment event without directly modifying the transactions ledger
    */
   static async clockOut(params: {
     shiftId: string;
+    callerUserId?: string;
     actualCash: number;
     transactionCount?: number;
     discrepancyReason?: string;
@@ -247,15 +329,31 @@ export class ShiftService {
     currentDeviceId?: string;
     cashDenominations?: Record<string, number>;
   }): Promise<CashierShift> {
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER', 'KASIR'],
+      params.callerUserId,
+      'Akses ditolak: Sesi tidak valid untuk menutup shift.'
+    );
+
     const shift = await db.shifts.get(params.shiftId);
     if (!shift || shift.status === 'CLOSED') {
       throw new Error('Shift tidak ditemukan atau sudah ditutup.');
     }
 
+    if (actor.userId !== shift.userId && actor.role === 'KASIR') {
+      throw new Error('Akses ditolak: Anda hanya dapat menutup shift milik Anda sendiri.');
+    }
+
+    const actualCash = Number(params.actualCash);
+    if (!Number.isFinite(actualCash) || actualCash < 0) {
+      throw new Error('Jumlah uang fisik laci tidak boleh negatif atau tidak valid.');
+    }
+
     const metrics = await this.getShiftClosingMetrics(params.shiftId);
     const expectedCash = metrics.expectedCash;
-    const actualCash = Number(params.actualCash) || 0;
     const discrepancy = actualCash - expectedCash;
+
+    let approvedByOwner = params.approvedByOwner;
 
     // Discrepancy validation
     if (discrepancy !== 0) {
@@ -264,17 +362,15 @@ export class ShiftService {
       }
 
       const threshold = await StoreStatusService.getDiscrepancyThreshold();
-      if (Math.abs(discrepancy) > threshold && !params.approvedByOwner) {
-        // Must verify owner PIN
-        if (!params.ownerPinApproval) {
+      if (Math.abs(discrepancy) > threshold && !approvedByOwner) {
+        if (!params.ownerPinApproval || !params.ownerPinApproval.trim()) {
           throw new Error(`APPROVAL_REQUIRED: Selisih kas (Rp ${Math.abs(discrepancy).toLocaleString()}) melebihi toleransi (Rp ${threshold.toLocaleString()}). Memerlukan PIN Owner untuk persetujuan.`);
         }
 
-        const ownerUser = await db.users.filter(u => u.role === 'OWNER' && u.pinHash === params.ownerPinApproval).first();
-        if (!ownerUser) {
-          throw new Error('PIN Owner salah! Otorisasi selisih ditolak.');
-        }
-        params.approvedByOwner = ownerUser.name;
+        const ownerUser = await useAuthStore
+          .getState()
+          .verifyRolePin(['OWNER'], params.ownerPinApproval.trim(), 'shift_clockout');
+        approvedByOwner = ownerUser.name;
       }
     }
 
@@ -295,8 +391,10 @@ export class ShiftService {
         direction: discrepancy > 0 ? 'IN' : 'OUT',
         referenceId: params.shiftId,
         referenceType: 'ADJUSTMENT',
-        userId: shift.userId,
+        description: `Rekonsiliasi selisih tutup shift #${params.shiftId.slice(-6).toUpperCase()} (${discrepancy > 0 ? 'Surplus' : 'Defisit'})`,
+        userId: actor.userId,
         deviceId: params.currentDeviceId || shift.deviceId,
+        shiftId: params.shiftId,
         timestamp: endTimestamp
       };
 
@@ -318,9 +416,9 @@ export class ShiftService {
       actualCash,
       discrepancy,
       discrepancyReason: params.discrepancyReason?.trim(),
-      discrepancyApprovalStatus: discrepancy === 0 ? undefined : (params.approvedByOwner ? 'APPROVED' : 'PENDING'),
-      discrepancyApprovedBy: params.approvedByOwner,
-      discrepancyApprovedAt: params.approvedByOwner ? endTimestamp : undefined,
+      discrepancyApprovalStatus: discrepancy === 0 ? undefined : (approvedByOwner ? 'APPROVED' : 'PENDING'),
+      discrepancyApprovedBy: approvedByOwner,
+      discrepancyApprovedAt: approvedByOwner ? endTimestamp : undefined,
       cashDenominations: params.cashDenominations,
       reconciliationEventId,
       endNotes: endNotes || shift.endNotes,
@@ -329,6 +427,17 @@ export class ShiftService {
 
     await db.shifts.put(updatedShift);
     await cloudSetDoc('shifts', params.shiftId, updatedShift);
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: params.currentDeviceId || shift.deviceId,
+      action: 'CLOSE_SHIFT',
+      module: 'SHIFT',
+      referenceId: params.shiftId,
+      before: shift,
+      after: updatedShift
+    });
 
     // If discrepancy occurred, dispatch notification and create business conflict if not approved yet
     if (discrepancy !== 0) {
@@ -348,7 +457,7 @@ export class ShiftService {
         console.warn('Failed to dispatch discrepancy alert:', notifyErr);
       }
 
-      if (!params.approvedByOwner) {
+      if (!approvedByOwner) {
         try {
           const conflictId = uuidv4();
           const conflict: BusinessConflict = {
@@ -369,7 +478,7 @@ export class ShiftService {
             },
             status: 'PENDING'
           };
-          await db.conflicts.add(conflict);
+          await cloudSetDoc('conflicts', conflictId, conflict);
         } catch (conflictErr) {
           console.warn('Failed to record shift discrepancy conflict:', conflictErr);
         }
@@ -388,14 +497,24 @@ export class ShiftService {
     ownerName: string;
     notes?: string;
   }): Promise<CashierShift> {
+    const actor = await assertOwnerSession(
+      params.ownerUserId,
+      'Akses ditolak: Hanya Owner yang berwenang menyetujui selisih shift.'
+    );
+
     const shift = await db.shifts.get(params.shiftId);
     if (!shift) throw new Error('Shift tidak ditemukan.');
 
+    if (RESOLVED_DISCREPANCY_STATUSES.has(shift.discrepancyApprovalStatus || '')) {
+      throw new Error('Selisih shift ini sudah selesai ditindaklanjuti sebelumnya.');
+    }
+
     const timestamp = new Date().toISOString();
+    const approverName = actor.name || params.ownerName;
     const updatedShift: CashierShift = {
       ...shift,
       discrepancyApprovalStatus: 'APPROVED',
-      discrepancyApprovedBy: params.ownerName,
+      discrepancyApprovedBy: approverName,
       discrepancyApprovedAt: timestamp,
       endNotes: params.notes 
         ? (shift.endNotes ? `${shift.endNotes} | Disetujui Owner: ${params.notes}` : `Disetujui Owner: ${params.notes}`) 
@@ -405,16 +524,16 @@ export class ShiftService {
     await db.shifts.put(updatedShift);
     await cloudSetDoc('shifts', params.shiftId, updatedShift);
 
-    // Resolve corresponding conflict in db.conflicts
+    // Resolve corresponding conflict in db.conflicts and sync
     const conflict = await db.conflicts
       .where('entityId')
       .equals(params.shiftId)
       .first();
 
     if (conflict) {
-      await db.conflicts.update(conflict.conflictId, {
+      await cloudUpdateDoc('conflicts', conflict.conflictId, {
         status: 'RESOLVED',
-        resolvedBy: params.ownerName,
+        resolvedBy: approverName,
         resolvedAt: timestamp,
         details: {
           ...conflict.details,
@@ -423,6 +542,18 @@ export class ShiftService {
         }
       });
     }
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: shift.deviceId,
+      action: 'APPROVE_SHIFT_DISCREPANCY',
+      module: 'SHIFT',
+      referenceId: params.shiftId,
+      reason: params.notes || 'Owner menyetujui selisih shift',
+      before: shift,
+      after: updatedShift
+    });
 
     return updatedShift;
   }
@@ -436,24 +567,46 @@ export class ShiftService {
     ownerName: string;
     investigationNotes: string;
   }): Promise<CashierShift> {
+    const actor = await assertOwnerSession(
+      params.ownerUserId,
+      'Akses ditolak: Hanya Owner yang berwenang meminta investigasi selisih shift.'
+    );
+
     const shift = await db.shifts.get(params.shiftId);
     if (!shift) throw new Error('Shift tidak ditemukan.');
+
+    if (RESOLVED_DISCREPANCY_STATUSES.has(shift.discrepancyApprovalStatus || '')) {
+      throw new Error('Selisih shift ini sudah selesai ditindaklanjuti sebelumnya.');
+    }
 
     if (!params.investigationNotes?.trim()) {
       throw new Error('Instruksi / Catatan investigasi wajib diisi.');
     }
 
     const timestamp = new Date().toISOString();
+    const requesterName = actor.name || params.ownerName;
     const updatedShift: CashierShift = {
       ...shift,
       discrepancyApprovalStatus: 'INVESTIGATION_REQUESTED',
       investigationNotes: params.investigationNotes.trim(),
-      investigationRequestedBy: params.ownerName,
+      investigationRequestedBy: requesterName,
       investigationRequestedAt: timestamp
     };
 
     await db.shifts.put(updatedShift);
     await cloudSetDoc('shifts', params.shiftId, updatedShift);
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: shift.deviceId,
+      action: 'REQUEST_SHIFT_INVESTIGATION',
+      module: 'SHIFT',
+      referenceId: params.shiftId,
+      reason: params.investigationNotes.trim(),
+      before: shift,
+      after: updatedShift
+    });
 
     return updatedShift;
   }
@@ -469,24 +622,33 @@ export class ShiftService {
     dueDate?: string;
     notes?: string;
   }): Promise<{ shift: CashierShift; receivable: Receivable }> {
+    const actor = await assertOwnerSession(
+      params.ownerUserId,
+      'Akses ditolak: Hanya Owner yang berwenang membebankan selisih kas ke kasir.'
+    );
+
+    if (!params.ownerPin || !params.ownerPin.trim()) {
+      throw new Error('PIN Owner wajib diisi untuk otorisasi.');
+    }
+    const ownerUser = await useAuthStore
+      .getState()
+      .verifyRolePin(['OWNER'], params.ownerPin.trim(), 'shift_resolve_cashier');
+
     const shift = await db.shifts.get(params.shiftId);
     if (!shift) throw new Error('Shift tidak ditemukan.');
 
-    const ownerUser = await db.users
-      .filter(u => u.role === 'OWNER' && (u.pinHash === params.ownerPin || (u as any).pin === params.ownerPin))
-      .first();
-    if (!ownerUser) {
-      throw new Error('PIN Owner tidak valid atau bukan akun Owner.');
+    if (RESOLVED_DISCREPANCY_STATUSES.has(shift.discrepancyApprovalStatus || '') || shift.staffReceivableId) {
+      throw new Error('Selisih shift ini sudah selesai ditindaklanjuti sebelumnya.');
     }
+
+    const discrepancy = shift.discrepancy || 0;
+    if (discrepancy >= 0) {
+      throw new Error('Hanya selisih kas defisit (minus) yang dapat dibebankan ke kasir.');
+    }
+    const amountToCharge = Math.abs(discrepancy);
 
     const cashierUser = await db.users.get(shift.userId);
     const cashierName = cashierUser?.name || shift.userId;
-
-    const discrepancy = shift.discrepancy || 0;
-    const amountToCharge = Math.abs(discrepancy);
-    if (amountToCharge <= 0) {
-      throw new Error('Tidak ada selisih kas minus untuk dibebankan ke kasir.');
-    }
 
     const timestamp = new Date().toISOString();
 
@@ -514,15 +676,19 @@ export class ShiftService {
       await cloudSetDoc('customers', customerId, staffCustomer);
     }
 
-    // Default due date: +30 days or specified
-    let targetDueDate = params.dueDate;
+    // Default due date: +30 days local date or specified
+    let targetDueDate = params.dueDate?.trim();
     if (!targetDueDate) {
       const d = new Date();
       d.setDate(d.getDate() + 30);
-      targetDueDate = d.toISOString().split('T')[0];
+      targetDueDate = getLocalDateString(d);
+    } else if (Number.isNaN(Date.parse(targetDueDate))) {
+      throw new Error('Tanggal jatuh tempo tidak valid.');
     }
 
-    // Create Receivable record
+    const resolutionNotes = params.notes?.trim() || `Dibebankan ke kasir ${cashierName} atas selisih kas shift senilai Rp ${amountToCharge.toLocaleString()}`;
+
+    // Create Receivable record classified explicitly as staff debt
     const receivableId = uuidv4();
     const staffReceivable: Receivable = {
       receivableId,
@@ -533,13 +699,15 @@ export class ShiftService {
       remainingAmount: amountToCharge,
       dueDate: targetDueDate,
       status: 'OPEN',
+      isStaffDebt: true,
+      sourceType: 'SHIFT_DISCREPANCY',
+      shiftId: shift.shiftId,
+      notes: resolutionNotes,
       createdAt: timestamp
     };
 
     await db.receivables.add(staffReceivable);
     await cloudSetDoc('receivables', receivableId, staffReceivable);
-
-    const resolutionNotes = params.notes?.trim() || `Dibebankan ke kasir ${cashierName} atas selisih kas shift senilai Rp ${amountToCharge.toLocaleString()}`;
 
     const updatedShift: CashierShift = {
       ...shift,
@@ -556,24 +724,37 @@ export class ShiftService {
     await db.shifts.put(updatedShift);
     await cloudSetDoc('shifts', params.shiftId, updatedShift);
 
-    // Resolve corresponding conflict in db.conflicts if exists
+    // Resolve corresponding conflict in db.conflicts and sync
     const conflict = await db.conflicts
       .where('entityId')
       .equals(params.shiftId)
       .first();
 
     if (conflict) {
-      await db.conflicts.update(conflict.conflictId, {
+      await cloudUpdateDoc('conflicts', conflict.conflictId, {
         status: 'RESOLVED',
         resolvedBy: ownerUser.name,
         resolvedAt: timestamp,
         details: {
           ...conflict.details,
           resolution: 'CHARGED_TO_CASHIER',
+          receivableId,
           notes: resolutionNotes
         }
       });
     }
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: shift.deviceId,
+      action: 'CHARGE_DISCREPANCY_TO_CASHIER',
+      module: 'SHIFT',
+      referenceId: params.shiftId,
+      reason: resolutionNotes,
+      before: shift,
+      after: { updatedShift, receivableId }
+    });
 
     return { shift: updatedShift, receivable: staffReceivable };
   }
@@ -587,14 +768,23 @@ export class ShiftService {
     ownerPin: string;
     notes?: string;
   }): Promise<CashierShift> {
+    const actor = await assertOwnerSession(
+      params.ownerUserId,
+      'Akses ditolak: Hanya Owner yang berwenang menyetujui selisih sebagai beban toko.'
+    );
+
+    if (!params.ownerPin || !params.ownerPin.trim()) {
+      throw new Error('PIN Owner wajib diisi untuk otorisasi.');
+    }
+    const ownerUser = await useAuthStore
+      .getState()
+      .verifyRolePin(['OWNER'], params.ownerPin.trim(), 'shift_resolve_expense');
+
     const shift = await db.shifts.get(params.shiftId);
     if (!shift) throw new Error('Shift tidak ditemukan.');
 
-    const ownerUser = await db.users
-      .filter(u => u.role === 'OWNER' && (u.pinHash === params.ownerPin || (u as any).pin === params.ownerPin))
-      .first();
-    if (!ownerUser) {
-      throw new Error('PIN Owner tidak valid atau bukan akun Owner.');
+    if (RESOLVED_DISCREPANCY_STATUSES.has(shift.discrepancyApprovalStatus || '')) {
+      throw new Error('Selisih shift ini sudah selesai ditindaklanjuti sebelumnya.');
     }
 
     const timestamp = new Date().toISOString();
@@ -614,14 +804,14 @@ export class ShiftService {
     await db.shifts.put(updatedShift);
     await cloudSetDoc('shifts', params.shiftId, updatedShift);
 
-    // Resolve corresponding conflict in db.conflicts if exists
+    // Resolve corresponding conflict in db.conflicts and sync
     const conflict = await db.conflicts
       .where('entityId')
       .equals(params.shiftId)
       .first();
 
     if (conflict) {
-      await db.conflicts.update(conflict.conflictId, {
+      await cloudUpdateDoc('conflicts', conflict.conflictId, {
         status: 'RESOLVED',
         resolvedBy: ownerUser.name,
         resolvedAt: timestamp,
@@ -632,6 +822,18 @@ export class ShiftService {
         }
       });
     }
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: shift.deviceId,
+      action: 'RESOLVE_DISCREPANCY_STORE_EXPENSE',
+      module: 'SHIFT',
+      referenceId: params.shiftId,
+      reason: resolutionNotes,
+      before: shift,
+      after: updatedShift
+    });
 
     return updatedShift;
   }

@@ -74,6 +74,8 @@ export function QuickRefundModal({
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [completedReturnTx, setCompletedReturnTx] = useState<Transaction | null>(null);
 
+  const [pastReturnedAmount, setPastReturnedAmount] = useState<number>(0);
+
   // Initialize modal state when opened, calculating already returned quantities and checking for open receivables
   useEffect(() => {
     let isCancelled = false;
@@ -95,7 +97,9 @@ export function QuickRefundModal({
         }
 
         const returnedQtyMap = new Map<string, number>();
+        let priorAmount = 0;
         for (const pr of pastReturns) {
+          priorAmount += Number(pr.total || 0);
           for (const item of pr.items) {
             const current = returnedQtyMap.get(item.productId) || 0;
             returnedQtyMap.set(item.productId, current + (item.quantity || 0));
@@ -110,6 +114,7 @@ export function QuickRefundModal({
 
         if (isCancelled) return;
         setLinkedReceivable(rec || null);
+        setPastReturnedAmount(priorAmount);
 
         let allExhausted = true;
         const initialItems: ReturnItemState[] = transaction.items.map(item => {
@@ -218,33 +223,29 @@ export function QuickRefundModal({
     }
 
     try {
-      // Check for Owner/Manager in db.users or fallback master PIN 240595
-      const supervisor = await db.users
-        .filter(u => (u.role === 'OWNER' || u.role === 'MANAGER') && u.pinHash === cleanPin)
-        .first();
-
-      if (supervisor || cleanPin === '240595') {
-        const authName = supervisor ? `${supervisor.name} (${supervisor.role})` : 'Owner Otorisasi';
-        setIsPinVerified(true);
-        setVerifiedAuthorizerName(authName);
-        setPinError('');
-      } else {
-        setPinError('PIN Otorisasi salah! Hanya Owner/Manager yang dapat menyetujui refund.');
-      }
-    } catch {
-      if (cleanPin === '240595') {
-        setIsPinVerified(true);
-        setVerifiedAuthorizerName('Owner Otorisasi');
-        setPinError('');
-      } else {
-        setPinError('Gagal memverifikasi PIN.');
-      }
+      const supervisor = await useAuthStore
+        .getState()
+        .verifyRolePin(['OWNER', 'MANAGER'], cleanPin, 'quick_refund');
+      setIsPinVerified(true);
+      setVerifiedAuthorizerName(`${supervisor.name} (${supervisor.role})`);
+      setPinError('');
+    } catch (err: any) {
+      setPinError(err?.message || 'PIN Otorisasi salah! Hanya Owner/Manager yang dapat menyetujui refund.');
     }
   };
 
-  // Selected items calculation
+  // Selected items calculation (proportional discount + remaining refundable cap)
   const selectedItems = returnItems.filter(i => i.selected);
-  const totalCalculatedRefund = selectedItems.reduce((acc, i) => acc + i.subtotal, 0);
+  const selectedGrossRefund = selectedItems.reduce((acc, i) => acc + i.subtotal, 0);
+  const discountRatio =
+    Number(transaction.subtotal || 0) > 0
+      ? Math.max(0, Math.min(1, Number(transaction.total || 0) / Number(transaction.subtotal || 1)))
+      : 1;
+  const remainingRefundableCap = Math.max(0, Number(transaction.total || 0) - pastReturnedAmount);
+  const totalCalculatedRefund = Math.min(
+    remainingRefundableCap,
+    Math.round(selectedGrossRefund * discountRatio)
+  );
 
   // Submit Quick Refund
   const handleProcessRefund = async () => {

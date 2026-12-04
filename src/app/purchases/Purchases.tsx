@@ -132,8 +132,27 @@ export default function Purchases() {
   };
 
   const handleSubmit = async () => {
-    if (!selectedSupplierId || !invoiceNumber || items.length === 0 || !currentUser) {
+    if (!selectedSupplierId || !invoiceNumber.trim() || items.length === 0 || !currentUser) {
       addToast('Lengkapi data pembelian (Supplier, No. Invoice, & Item).', 'error');
+      return;
+    }
+    for (const item of items) {
+      if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
+        addToast(`Kuantitas untuk "${item.name}" harus lebih dari 0.`, 'error');
+        return;
+      }
+      if (!Number.isFinite(item.purchasePrice) || item.purchasePrice <= 0) {
+        addToast(`Harga beli satuan untuk "${item.name}" harus lebih dari Rp 0.`, 'error');
+        return;
+      }
+      const disc = Number(item.discount || 0);
+      if (!Number.isFinite(disc) || disc < 0 || disc > item.purchasePrice) {
+        addToast(`Diskon untuk "${item.name}" tidak valid.`, 'error');
+        return;
+      }
+    }
+    if ((Number(additionalCost) || 0) < 0) {
+      addToast('Biaya tambahan tidak boleh negatif.', 'error');
       return;
     }
 
@@ -141,7 +160,7 @@ export default function Purchases() {
     try {
       await PurchaseService.createPurchase({
         supplierId: selectedSupplierId,
-        invoiceNumber,
+        invoiceNumber: invoiceNumber.trim(),
         items,
         additionalCost: Number(additionalCost) || 0,
         additionalCostAllocation,
@@ -159,7 +178,7 @@ export default function Purchases() {
       setAdditionalCost(0);
       setAdditionalCostNotes('');
     } catch (err: any) {
-      addToast('Gagal: ' + err.message, 'error');
+      addToast('Gagal: ' + (err?.message || 'Terjadi kesalahan saat menyimpan pembelian.'), 'error');
     } finally {
       setIsProcessing(false);
     }
@@ -177,6 +196,8 @@ export default function Purchases() {
       });
       addToast(`Hutang supplier Faktur #${settlePurchaseTarget.invoiceNumber} berhasil dilunasi!`, 'success');
       setSettlePurchaseTarget(null);
+    } catch (err: any) {
+      addToast(err?.message || 'Gagal melunasi hutang supplier.', 'error');
     } finally {
       setIsProcessing(false);
     }
@@ -721,6 +742,9 @@ export default function Purchases() {
                   ) : (
                     purchaseHistory?.map(p => {
                       const isSelected = selectedPurchaseIds.has(p.purchaseId);
+                      const hasActivePayLater = payLaterBills?.some(
+                        b => b.purchaseId === p.purchaseId && b.status === 'ACTIVE'
+                      );
                       return (
                         <tr key={p.purchaseId} className={`hover:bg-slate-50/50 transition-colors group ${isSelected ? 'bg-blue-50/40' : ''}`}>
                           {isOwner && (
@@ -738,21 +762,44 @@ export default function Purchases() {
                           <td className="px-6 py-4 text-xs font-bold text-slate-600 uppercase">{suppliers?.find(s => s.supplierId === p.supplierId)?.name || 'Unknown'}</td>
                           <td className="px-6 py-4 text-sm font-black text-slate-900 tabular-nums">Rp {p.total.toLocaleString()}</td>
                           <td className="px-6 py-4">
-                            <span className={`text-[9px] font-black px-2 py-0.5 rounded-full uppercase tracking-widest border ${p.status === 'PAID' ? 'bg-emerald-50 text-emerald-600 border-emerald-100' : 'bg-amber-50 text-amber-600 border-amber-100'}`}>
-                              {p.status === 'PAID' ? 'PAID (LUNAS)' : 'HUTANG SUPPLIER'}
+                            <span className={`text-[9px] font-black px-2 py-0.5 rounded-full uppercase tracking-widest border ${
+                              p.status === 'PAID'
+                                ? 'bg-emerald-50 text-emerald-600 border-emerald-100'
+                                : p.status === 'CANCELLED'
+                                ? 'bg-slate-100 text-slate-500 border-slate-200'
+                                : hasActivePayLater
+                                ? 'bg-orange-50 text-orange-600 border-orange-100'
+                                : 'bg-amber-50 text-amber-600 border-amber-100'
+                            }`}>
+                              {p.status === 'PAID'
+                                ? 'PAID (LUNAS)'
+                                : p.status === 'CANCELLED'
+                                ? 'DIBATALKAN'
+                                : hasActivePayLater
+                                ? 'SPAYLATER (CICILAN)'
+                                : 'HUTANG SUPPLIER'}
                             </span>
                           </td>
                           <td className="px-6 py-4 text-right">
                             {p.status !== 'PAID' && p.status !== 'CANCELLED' ? (
-                              <button
-                                onClick={() => {
-                                  setSettlePurchaseTarget(p);
-                                  setSettleStorageId('WARUNG');
-                                }}
-                                className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-sm transition-all cursor-pointer"
-                              >
-                                Lunasi Hutang
-                              </button>
+                              hasActivePayLater ? (
+                                <button
+                                  onClick={() => setCurrentTab('PAYLATER')}
+                                  className="px-3 py-1.5 bg-orange-500 hover:bg-orange-600 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-sm transition-all cursor-pointer"
+                                >
+                                  Bayar Cicilan
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => {
+                                    setSettlePurchaseTarget(p);
+                                    setSettleStorageId('WARUNG');
+                                  }}
+                                  className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-sm transition-all cursor-pointer"
+                                >
+                                  Lunasi Hutang
+                                </button>
+                              )
                             ) : (
                               <ChevronRight size={18} className="text-slate-300 ml-auto" />
                             )}

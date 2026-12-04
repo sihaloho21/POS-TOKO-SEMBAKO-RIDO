@@ -30,6 +30,7 @@ import { v4 as uuidv4 } from 'uuid';
 import FinanceCharts from './FinanceCharts';
 import { DataResetService } from '@/core/services/data-reset-service';
 import { IntegrityService } from '@/core/services/integrity-service';
+import { getLocalDateString } from '@/core/utils/date-helper';
 
 export default function Finance() {
   const { currentUser } = useAuthStore();
@@ -39,6 +40,7 @@ export default function Finance() {
 
   const [filterStorage, setFilterStorage] = useState('ALL');
   const [search, setSearch] = useState('');
+  const [pnlPeriod, setPnlPeriod] = useState<'TODAY' | 'THIS_MONTH' | 'ALL'>('THIS_MONTH');
 
   // Multi-select & Reset State (OWNER only)
   const [selectedEventIds, setSelectedEventIds] = useState<Set<string>>(new Set());
@@ -50,7 +52,7 @@ export default function Finance() {
 
   // Prive / Capital / Expense Modal State
   const [isPriveModalOpen, setIsPriveModalOpen] = useState(false);
-  const [entryType, setEntryType] = useState<'CAPITAL' | 'PRIVE' | 'EXPENSE'>('CAPITAL');
+  const [entryType, setEntryType] = useState<'CAPITAL' | 'PRIVE' | 'EXPENSE'>(isOwner ? 'CAPITAL' : 'EXPENSE');
   const [entryStorage, setEntryStorage] = useState<'WARUNG' | 'IKAN' | 'UANG_DIGITAL' | 'BUAH'>('WARUNG');
   const [entryAmount, setEntryAmount] = useState('');
   const [entryDesc, setEntryDesc] = useState('');
@@ -67,6 +69,10 @@ export default function Finance() {
   const handleSaveEntry = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUser) return;
+    if ((entryType === 'CAPITAL' || entryType === 'PRIVE') && !isOwner) {
+      addToast('Akses ditolak: Hanya Owner yang dapat mencatat Setor Modal atau Tarik Prive.', 'error');
+      return;
+    }
     const amt = Number(entryAmount);
     if (!amt || amt <= 0) {
       addToast('Masukkan nominal yang valid (lebih dari Rp 0).', 'error');
@@ -108,7 +114,10 @@ export default function Finance() {
 
   const handleSaveTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentUser) return;
+    if (!currentUser || !isOwner) {
+      addToast('Akses ditolak: Hanya Owner yang dapat melakukan transfer antar kas.', 'error');
+      return;
+    }
     if (fromStorage === toStorage) {
       addToast('Kas asal dan kas tujuan tidak boleh sama.', 'error');
       return;
@@ -121,30 +130,12 @@ export default function Finance() {
 
     setIsSubmittingTransfer(true);
     try {
-      const transferRef = `trf_${uuidv4().slice(0, 8)}`;
-      const noteSuffix = transferNotes.trim() ? ` • ${transferNotes.trim()}` : '';
-
-      await FinanceService.recordLedgerEntry({
+      await FinanceService.transferBetweenStorages({
+        fromStorage,
+        toStorage,
         amount: amt,
-        storageId: fromStorage,
-        direction: 'OUT',
-        referenceId: transferRef,
-        referenceType: 'INTERNAL_TRANSFER',
-        description: `Transfer Keluar ke ${toStorage.replace('_', ' ')}${noteSuffix}`,
+        notes: transferNotes.trim() || undefined,
         userId: currentUser.userId,
-        role: currentUser.role,
-        deviceId
-      });
-
-      await FinanceService.recordLedgerEntry({
-        amount: amt,
-        storageId: toStorage,
-        direction: 'IN',
-        referenceId: transferRef,
-        referenceType: 'INTERNAL_TRANSFER',
-        description: `Transfer Masuk dari ${fromStorage.replace('_', ' ')}${noteSuffix}`,
-        userId: currentUser.userId,
-        role: currentUser.role,
         deviceId
       });
 
@@ -277,25 +268,57 @@ export default function Finance() {
     return map;
   }, [users]);
 
-  // Calculate Net Profit & Stock Loss (including Fish Death Loss, Service Revenue & Operational Expense)
+  // Calculate Net Profit & Stock Loss (accurate Return/Void + WIB period filter)
   const pnlSummary = useLiveQuery(async () => {
-    const txs = await db.transactions.where('status').equals('COMPLETED').toArray();
+    const allTxs = await db.transactions.toArray();
     const movements = await db.stockMovements.toArray();
     const allFinanceEvents = await db.financeEvents.toArray();
+
+    const todayStr = getLocalDateString(new Date());
+    const monthPrefix = todayStr.slice(0, 7);
+    const inPeriod = (iso?: string | null) => {
+      if (pnlPeriod === 'ALL') return true;
+      if (!iso) return false;
+      const dStr = getLocalDateString(iso);
+      return pnlPeriod === 'TODAY' ? dStr === todayStr : dStr.startsWith(monthPrefix);
+    };
+
+    const txById = new Map(allTxs.map((t) => [t.transactionId, t]));
 
     let totalRevenue = 0;
     let totalHpp = 0;
 
-    for (const tx of txs) {
-      totalRevenue += Number(tx.total || 0);
-      if (tx.items) {
-        for (const item of tx.items) {
-          const itemHpp = Number(item.hppSnapshot || 0);
-          if (item.isBundle) {
-            // For bundles, hppSnapshot already equals total HPP across item.quantity
-            totalHpp += itemHpp;
-          } else {
-            totalHpp += (Number(item.quantity || 0) * itemHpp);
+    for (const tx of allTxs) {
+      if (!inPeriod(tx.clientTimestamp)) continue;
+      if (tx.status !== 'COMPLETED') continue;
+
+      if (tx.type === 'SALE' || tx.type === 'GAJIAN') {
+        totalRevenue += Number(tx.total || 0);
+        if (tx.items) {
+          for (const item of tx.items) {
+            const itemHpp = Number(item.hppSnapshot || 0);
+            if (item.isBundle) {
+              totalHpp += itemHpp;
+            } else {
+              totalHpp += Number(item.quantity || 0) * itemHpp;
+            }
+          }
+        }
+      } else if (tx.type === 'RETURN') {
+        const origTx = tx.originalTransactionId ? txById.get(tx.originalTransactionId) : undefined;
+        // Only deduct return from revenue when origin tx wasn't already excluded as VOIDED
+        if (!origTx || origTx.status === 'COMPLETED') {
+          totalRevenue -= Number(tx.total || 0);
+          if (tx.isRestocked && tx.items) {
+            for (const item of tx.items) {
+              const origItem = origTx?.items?.find((o) => o.productId === item.productId);
+              const unitHpp = Number(item.hppSnapshot ?? origItem?.hppSnapshot ?? 0);
+              if (item.isBundle) {
+                totalHpp -= unitHpp;
+              } else {
+                totalHpp -= Number(item.quantity || 0) * unitHpp;
+              }
+            }
           }
         }
       }
@@ -312,6 +335,8 @@ export default function Finance() {
       'Pemberian Kasbon Karyawan'
     ];
     for (const fe of allFinanceEvents) {
+      if (!inPeriod(fe.timestamp)) continue;
+      if (fe.isNonCash) continue;
       if (fe.referenceType === 'SERVICE_REVENUE' && fe.direction === 'IN') {
         serviceRevenue += Number(fe.amount || 0);
       } else if (fe.referenceType === 'EXPENSE' && fe.direction === 'OUT') {
@@ -332,6 +357,7 @@ export default function Finance() {
     let otherLossRp = 0;
 
     for (const m of movements) {
+      if (!inPeriod(m.clientTimestamp || m.timestamp || m.createdAt)) continue;
       const qty = m.baseQty || m.qty || 0;
       const cost = m.costSnapshot || 0;
       const isLossMovement = ['DAMAGED_OUT', 'LOST_OUT', 'EXPIRED_OUT'].includes(m.movementType);
@@ -364,7 +390,7 @@ export default function Finance() {
       totalStockLossRp,
       netProfit
     };
-  });
+  }, [pnlPeriod]);
 
   return (
     <div className="space-y-8">
@@ -375,17 +401,22 @@ export default function Finance() {
         </div>
         <div className="flex gap-2">
           <button
-            onClick={() => setIsPriveModalOpen(true)}
+            onClick={() => {
+              setEntryType(isOwner ? 'CAPITAL' : 'EXPENSE');
+              setIsPriveModalOpen(true);
+            }}
             className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-slate-50 transition-all cursor-pointer"
           >
-            <Plus size={18} /> Prive / Capital
+            <Plus size={18} /> {isOwner ? 'Prive / Capital / Opex' : 'Catat Biaya Opex'}
           </button>
-          <button
-            onClick={() => setIsTransferModalOpen(true)}
-            className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-xl font-black text-xs uppercase tracking-widest hover:bg-blue-500 shadow-lg shadow-blue-200 transition-all cursor-pointer"
-          >
-            <ArrowLeftRight size={18} /> Transfer Antar Kas
-          </button>
+          {isOwner && (
+            <button
+              onClick={() => setIsTransferModalOpen(true)}
+              className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-xl font-black text-xs uppercase tracking-widest hover:bg-blue-500 shadow-lg shadow-blue-200 transition-all cursor-pointer"
+            >
+              <ArrowLeftRight size={18} /> Transfer Antar Kas
+            </button>
+          )}
         </div>
       </div>
 
@@ -420,10 +451,28 @@ export default function Finance() {
                 Ringkasan Laba Rugi & Dampak Kerugian Stok
               </h3>
               <p className="text-[11px] text-slate-500 font-medium">
-                Kalkulasi Laba Bersih riil: Laba Kotor dikurangi Kerugian Stok (Mortalitas Ikan Mati & Barang Rusak).
+                Kalkulasi Laba Bersih riil: Laba Kotor dikurangi Kerugian Stok &amp; Biaya Operasional.
               </p>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex bg-slate-100 p-1 rounded-xl text-[10px] font-black uppercase tracking-wider">
+                {([
+                  { id: 'TODAY', label: 'Hari Ini' },
+                  { id: 'THIS_MONTH', label: 'Bulan Ini' },
+                  { id: 'ALL', label: 'Semua' }
+                ] as const).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setPnlPeriod(p.id)}
+                    className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
+                      pnlPeriod === p.id ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
               {isOwner && (
                 <button
                   type="button"
@@ -445,12 +494,14 @@ export default function Finance() {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
               <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block mb-0.5">
-                Omzet Penjualan
+                Omzet Penjualan Bersih
               </span>
               <p className="text-xl font-black text-slate-900 tabular-nums">
                 Rp {pnlSummary.totalRevenue.toLocaleString()}
               </p>
-              <p className="text-[10px] text-slate-400 mt-1">Total pendapatan transaksi</p>
+              <p className="text-[10px] text-slate-400 mt-1">
+                HPP: Rp {pnlSummary.totalHpp.toLocaleString()}
+              </p>
             </div>
 
             <div className="p-4 bg-blue-50/60 rounded-2xl border border-blue-100">
@@ -460,18 +511,20 @@ export default function Finance() {
               <p className="text-xl font-black text-blue-700 tabular-nums">
                 Rp {pnlSummary.grossProfit.toLocaleString()}
               </p>
-              <p className="text-[10px] text-blue-500 mt-1">Omzet - Total HPP Snapshot</p>
+              <p className="text-[10px] text-blue-500 mt-1">
+                Omzet - HPP + Jasa (Rp {pnlSummary.serviceRevenue.toLocaleString()})
+              </p>
             </div>
 
             <div className="p-4 bg-rose-50/60 rounded-2xl border border-rose-100">
               <span className="text-[10px] font-black uppercase tracking-wider text-rose-500 block mb-0.5">
-                Ikan Mati (Death Loss)
+                Kerugian Stok &amp; Biaya Opex
               </span>
               <p className="text-xl font-black text-rose-600 tabular-nums">
-                - Rp {pnlSummary.fishDeathLossRp.toLocaleString()}
+                - Rp {(pnlSummary.totalStockLossRp + pnlSummary.operationalExpense).toLocaleString()}
               </p>
               <p className="text-[10px] font-bold text-rose-600 mt-1">
-                {pnlSummary.fishDeathLossKg.toFixed(2)} KG @ current WAC
+                Stok: Rp {pnlSummary.totalStockLossRp.toLocaleString()} • Opex: Rp {pnlSummary.operationalExpense.toLocaleString()}
               </p>
             </div>
 
@@ -483,7 +536,7 @@ export default function Finance() {
                 Rp {pnlSummary.netProfit.toLocaleString()}
               </p>
               <p className="text-[10px] text-slate-500 mt-1">
-                Laba Kotor - Total Stock Loss
+                Laba Kotor - Stock Loss - Biaya Opex
               </p>
             </div>
           </div>
@@ -697,10 +750,14 @@ export default function Finance() {
                 <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1.5">
                   Jenis Transaksi
                 </label>
-                <div className="grid grid-cols-3 gap-2">
+                <div className={`grid gap-2 ${isOwner ? 'grid-cols-3' : 'grid-cols-1'}`}>
                   {[
-                    { id: 'CAPITAL', label: 'Setor Modal (IN)', color: 'bg-emerald-600 border-emerald-600 text-white' },
-                    { id: 'PRIVE', label: 'Tarik Prive (OUT)', color: 'bg-rose-600 border-rose-600 text-white' },
+                    ...(isOwner
+                      ? [
+                          { id: 'CAPITAL', label: 'Setor Modal (IN)', color: 'bg-emerald-600 border-emerald-600 text-white' },
+                          { id: 'PRIVE', label: 'Tarik Prive (OUT)', color: 'bg-rose-600 border-rose-600 text-white' },
+                        ]
+                      : []),
                     { id: 'EXPENSE', label: 'Biaya Opex (OUT)', color: 'bg-amber-600 border-amber-600 text-white' },
                   ].map((t) => (
                     <button

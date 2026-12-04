@@ -9,6 +9,7 @@ import type {
 } from '../types';
 import { FinanceService } from './finance-service';
 import { AuditEngine } from '../audit-engine';
+import { assertOwnerSession } from '../utils/security-guard';
 
 export class ConsignmentService {
   static async getItems(): Promise<ConsignmentItem[]> {
@@ -27,52 +28,72 @@ export class ConsignmentService {
     deviceId: string;
     role?: string;
   }): Promise<ConsignmentItem> {
-    const role = params.role || 'OWNER';
-    if (role !== 'OWNER') {
-      throw new Error('Akses Ditolak: Hanya Owner yang dapat menambah barang titipan.');
-    }
+    const actor = await assertOwnerSession(
+      params.userId,
+      'Akses Ditolak: Hanya Owner yang dapat menambah barang titipan.'
+    );
 
     const trimmedName = params.name ? params.name.trim() : '';
     if (!trimmedName) {
-      throw new Error('Nama barang titipan tidak boleh kosong');
+      throw new Error('Nama barang titipan tidak boleh kosong.');
     }
-    if (!params.supplierId) {
-      throw new Error('Pilih supplier/sales barang titipan');
+    if (!params.supplierId?.trim()) {
+      throw new Error('Pilih supplier/sales barang titipan.');
     }
-    if (isNaN(params.costPrice) || params.costPrice < 0) {
-      throw new Error('Harga modal tidak valid (minimal Rp 0)');
-    }
-    if (isNaN(params.salePrice) || params.salePrice <= 0) {
-      throw new Error('Harga ecer/jual tidak valid (harus lebih dari Rp 0)');
-    }
-    if (params.costPrice > params.salePrice) {
-      throw new Error('Harga modal tidak boleh melebihi harga jual toko');
+    const supplier = await db.suppliers.get(params.supplierId);
+    if (!supplier) {
+      throw new Error('Supplier yang dipilih tidak ditemukan.');
     }
 
-    const initialStock = Math.max(0, Number(params.initialStock) || 0);
+    const costPrice = Number(params.costPrice);
+    const salePrice = Number(params.salePrice);
+    const initialStock = Number(params.initialStock ?? 0);
+
+    if (!Number.isFinite(costPrice) || costPrice < 0) {
+      throw new Error('Harga modal tidak valid (minimal Rp 0).');
+    }
+    if (!Number.isFinite(salePrice) || salePrice <= 0) {
+      throw new Error('Harga ecer/jual tidak valid (harus lebih dari Rp 0).');
+    }
+    if (costPrice > salePrice) {
+      throw new Error('Harga modal tidak boleh melebihi harga jual toko.');
+    }
+    if (!Number.isFinite(initialStock) || initialStock < 0) {
+      throw new Error('Stok awal tidak boleh negatif.');
+    }
+
+    const cleanBarcode = params.barcode ? params.barcode.trim() : undefined;
+    if (cleanBarcode) {
+      const dupBarcode = await db.consignmentItems
+        .filter(c => c.status === 'ACTIVE' && (c.barcode || '').trim().toUpperCase() === cleanBarcode.toUpperCase())
+        .first();
+      if (dupBarcode) {
+        throw new Error(`Barcode "${cleanBarcode}" sudah digunakan oleh barang titipan "${dupBarcode.name}".`);
+      }
+    }
+
     const now = new Date().toISOString();
 
     const item: ConsignmentItem = {
       id: uuidv4(),
       name: trimmedName,
       supplierId: params.supplierId,
-      costPrice: Number(params.costPrice),
-      salePrice: Number(params.salePrice),
+      costPrice,
+      salePrice,
       currentStock: initialStock,
       totalSold: 0,
       status: 'ACTIVE',
-      barcode: params.barcode ? params.barcode.trim() : undefined,
+      barcode: cleanBarcode,
       description: params.description ? params.description.trim() : undefined,
       createdAt: now,
       updatedAt: now
     };
 
-    // cloudSetDoc mirrors directly to local Dexie and queues to Cloud Firestore
     await cloudSetDoc('consignmentItems', item.id, item);
     
     await AuditEngine.log({
-      userId: params.userId,
-      role: role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'CREATE_CONSIGNMENT_ITEM',
       module: 'CONSIGNMENT',
@@ -91,32 +112,35 @@ export class ConsignmentService {
     deviceId: string;
     role?: string;
   }): Promise<ConsignmentArrival> {
-    const role = params.role || 'OWNER';
-    if (role !== 'OWNER') {
-      throw new Error('Akses Ditolak: Hanya Owner yang dapat mencatat stok datang titipan.');
-    }
+    const actor = await assertOwnerSession(
+      params.userId,
+      'Akses Ditolak: Hanya Owner yang dapat mencatat stok datang titipan.'
+    );
 
     const item = await db.consignmentItems.get(params.itemId);
-    if (!item) throw new Error('Barang titipan tidak ditemukan');
+    if (!item) throw new Error('Barang titipan tidak ditemukan.');
+    if (item.status === 'INACTIVE') {
+      throw new Error(`Barang titipan "${item.name}" berstatus NONAKTIF. Aktifkan terlebih dahulu sebelum menambah stok.`);
+    }
 
     const qty = Number(params.qty);
-    if (isNaN(qty) || qty <= 0) {
-      throw new Error('Jumlah stok masuk harus lebih besar dari 0');
+    if (!Number.isFinite(qty) || qty <= 0) {
+      throw new Error('Jumlah stok masuk harus lebih besar dari 0.');
     }
 
     const now = new Date().toISOString();
     const arrival: ConsignmentArrival = {
       id: uuidv4(),
       itemId: params.itemId,
-      qty: qty,
+      qty,
       notes: params.notes ? params.notes.trim() : undefined,
-      userId: params.userId,
+      userId: actor.userId,
       timestamp: now
     };
 
     const updatedItem: ConsignmentItem = {
       ...item,
-      currentStock: item.currentStock + qty,
+      currentStock: Number((item.currentStock + qty).toFixed(4)),
       updatedAt: now
     };
 
@@ -124,8 +148,8 @@ export class ConsignmentService {
     await cloudUpdateDoc('consignmentItems', params.itemId, updatedItem);
 
     await AuditEngine.log({
-      userId: params.userId,
-      role: role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'RECORD_CONSIGNMENT_ARRIVAL',
       module: 'CONSIGNMENT',
@@ -140,45 +164,69 @@ export class ConsignmentService {
     itemId: string;
     remainingStock: number;
     newStock: number;
-    keepRemaining?: boolean; // Default true: physical unsold stock stays in shop
-    storageId?: MoneyStorageId; // Default 'WARUNG'
+    keepRemaining?: boolean;
+    storageId?: MoneyStorageId;
     notes?: string;
     userId: string;
     deviceId: string;
     role?: string;
   }): Promise<ConsignmentSettlement> {
-    const role = params.role || 'OWNER';
-    if (role !== 'OWNER') {
-      throw new Error('Akses Ditolak: Hanya Owner yang dapat memproses setoran konsinyasi.');
-    }
+    const actor = await assertOwnerSession(
+      params.userId,
+      'Akses Ditolak: Hanya Owner yang dapat memproses setoran konsinyasi.'
+    );
 
     const item = await db.consignmentItems.get(params.itemId);
-    if (!item) throw new Error('Barang titipan tidak ditemukan');
+    if (!item) throw new Error('Barang titipan tidak ditemukan.');
 
-    const remainingStock = Math.max(0, Number(params.remainingStock) || 0);
-    const newStock = Math.max(0, Number(params.newStock) || 0);
-    const previousStock = item.currentStock;
-
-    if (remainingStock > previousStock) {
-      throw new Error(`Sisa stok (${remainingStock}) tidak boleh melebihi stok aktif saat ini (${previousStock})`);
+    const remainingStock = Number(params.remainingStock ?? 0);
+    const newStock = Number(params.newStock ?? 0);
+    if (!Number.isFinite(remainingStock) || remainingStock < 0) {
+      throw new Error('Sisa stok tidak boleh negatif atau tidak valid.');
+    }
+    if (!Number.isFinite(newStock) || newStock < 0) {
+      throw new Error('Stok baru tidak boleh negatif atau tidak valid.');
+    }
+    if (item.status === 'INACTIVE' && newStock > 0) {
+      throw new Error(`Barang "${item.name}" berstatus NONAKTIF. Tidak dapat menambahkan stok baru.`);
     }
 
-    const soldQty = previousStock - remainingStock;
-    const totalPayment = soldQty * item.costPrice;
-    const totalProfit = soldQty * (item.salePrice - item.costPrice);
-
-    if (totalPayment < 0) {
-      throw new Error('Perhitungan pembayaran tidak valid');
+    const previousStock = item.currentStock;
+    if (remainingStock > previousStock) {
+      throw new Error(`Sisa stok (${remainingStock}) tidak boleh melebihi stok aktif saat ini (${previousStock}).`);
     }
 
     const selectedStorage: MoneyStorageId = params.storageId || 'WARUNG';
-    const keepRemaining = params.keepRemaining !== false; // Default: true
-    // Next active stock = (remaining unsold goods kept) + (new batch brought today)
-    const nextStock = (keepRemaining ? remainingStock : 0) + newStock;
+    FinanceService.assertValidStorage(selectedStorage);
 
+    // Combine POS-tracked sales not yet settled + physical rack delta
+    const priorSettlements = await db.consignmentSettlements.where('itemId').equals(params.itemId).toArray();
+    const alreadySettledSold = priorSettlements.reduce((sum, s) => sum + (s.soldQty || 0), 0);
+    const unsettledPosSold = Math.max(0, (item.totalSold || 0) - alreadySettledSold);
+    const rackDelta = Math.max(0, previousStock - remainingStock);
+    const soldQty = Number((unsettledPosSold + rackDelta).toFixed(4));
+
+    const totalPayment = Math.round(soldQty * item.costPrice);
+    const totalProfit = Math.round(soldQty * (item.salePrice - item.costPrice));
+
+    if (totalPayment < 0) {
+      throw new Error('Perhitungan pembayaran tidak valid.');
+    }
+
+    if (totalPayment > 0) {
+      const balances = await FinanceService.getLedgerBalances();
+      const available = balances[selectedStorage] || 0;
+      if (available < totalPayment) {
+        throw new Error(
+          `Saldo ${selectedStorage.replace('_', ' ')} (Rp ${available.toLocaleString('id-ID')}) tidak mencukupi untuk setoran Rp ${totalPayment.toLocaleString('id-ID')}.`
+        );
+      }
+    }
+
+    const keepRemaining = params.keepRemaining !== false;
+    const nextStock = Number(((keepRemaining ? remainingStock : 0) + newStock).toFixed(4));
     const now = new Date().toISOString();
-    
-    // Create Finance Event: Expense from the chosen money storage
+
     let financeEventId = '';
     if (totalPayment > 0) {
       const storageLabelMap: Record<MoneyStorageId, string> = {
@@ -195,8 +243,9 @@ export class ConsignmentService {
         direction: 'OUT',
         referenceId: params.itemId,
         referenceType: 'PURCHASE',
-        description: `Setoran Barang Titipan: ${item.name} (${soldQty} terjual @ Rp${item.costPrice.toLocaleString()}) [${storageLabel}]`,
-        userId: params.userId,
+        description: `Setoran Barang Titipan: ${item.name} (${soldQty} terjual @ Rp${item.costPrice.toLocaleString('id-ID')}) [${storageLabel}]`,
+        userId: actor.userId,
+        role: actor.role,
         deviceId: params.deviceId,
         timestamp: now
       });
@@ -206,24 +255,24 @@ export class ConsignmentService {
     const settlement: ConsignmentSettlement = {
       id: uuidv4(),
       itemId: params.itemId,
-      previousStock: previousStock,
+      previousStock,
       addedStock: newStock,
-      remainingStock: remainingStock,
-      soldQty: soldQty,
-      totalPayment: totalPayment,
-      totalProfit: totalProfit,
-      financeEventId: financeEventId,
+      remainingStock,
+      soldQty,
+      totalPayment,
+      totalProfit,
+      financeEventId,
       storageId: selectedStorage,
-      keepRemaining: keepRemaining,
+      keepRemaining,
       notes: params.notes ? params.notes.trim() : undefined,
-      userId: params.userId,
+      userId: actor.userId,
       timestamp: now
     };
 
     const updatedItem: ConsignmentItem = {
       ...item,
       currentStock: nextStock,
-      totalSold: (item.totalSold || 0) + soldQty,
+      totalSold: Number(((item.totalSold || 0) + rackDelta).toFixed(4)),
       lastSettlementAt: now,
       updatedAt: now
     };
@@ -232,8 +281,8 @@ export class ConsignmentService {
     await cloudUpdateDoc('consignmentItems', params.itemId, updatedItem);
 
     await AuditEngine.log({
-      userId: params.userId,
-      role: role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'PROCESS_CONSIGNMENT_SETTLEMENT',
       module: 'CONSIGNMENT',
@@ -257,39 +306,56 @@ export class ConsignmentService {
     deviceId: string;
     role?: string;
   }): Promise<void> {
-    const role = params.role || 'OWNER';
-    if (role !== 'OWNER') {
-      throw new Error('Akses Ditolak: Hanya Owner yang dapat mengedit barang titipan.');
-    }
+    const actor = await assertOwnerSession(
+      params.userId,
+      'Akses Ditolak: Hanya Owner yang dapat mengedit barang titipan.'
+    );
 
     const item = await db.consignmentItems.get(params.id);
-    if (!item) throw new Error('Item titipan tidak ditemukan');
+    if (!item) throw new Error('Item titipan tidak ditemukan.');
 
     const trimmedName = params.name ? params.name.trim() : '';
     if (!trimmedName) {
-      throw new Error('Nama barang titipan tidak boleh kosong');
+      throw new Error('Nama barang titipan tidak boleh kosong.');
     }
-    if (!params.supplierId) {
-      throw new Error('Pilih supplier/sales barang titipan');
+    if (!params.supplierId?.trim()) {
+      throw new Error('Pilih supplier/sales barang titipan.');
     }
-    if (isNaN(params.costPrice) || params.costPrice < 0) {
-      throw new Error('Harga modal tidak valid');
+    const supplier = await db.suppliers.get(params.supplierId);
+    if (!supplier) {
+      throw new Error('Supplier yang dipilih tidak ditemukan.');
     }
-    if (isNaN(params.salePrice) || params.salePrice <= 0) {
-      throw new Error('Harga jual tidak valid');
+
+    const costPrice = Number(params.costPrice);
+    const salePrice = Number(params.salePrice);
+    if (!Number.isFinite(costPrice) || costPrice < 0) {
+      throw new Error('Harga modal tidak valid.');
     }
-    if (params.costPrice > params.salePrice) {
-      throw new Error('Harga modal tidak boleh melebihi harga jual');
+    if (!Number.isFinite(salePrice) || salePrice <= 0) {
+      throw new Error('Harga jual tidak valid.');
+    }
+    if (costPrice > salePrice) {
+      throw new Error('Harga modal tidak boleh melebihi harga jual.');
+    }
+
+    const nextBarcode = params.barcode !== undefined ? (params.barcode.trim() || undefined) : item.barcode;
+    if (nextBarcode) {
+      const dupBarcode = await db.consignmentItems
+        .filter(c => c.id !== params.id && c.status === 'ACTIVE' && (c.barcode || '').trim().toUpperCase() === nextBarcode.toUpperCase())
+        .first();
+      if (dupBarcode) {
+        throw new Error(`Barcode "${nextBarcode}" sudah digunakan oleh barang titipan "${dupBarcode.name}".`);
+      }
     }
 
     const updatedItem: ConsignmentItem = {
       ...item,
       name: trimmedName,
       supplierId: params.supplierId,
-      costPrice: Number(params.costPrice),
-      salePrice: Number(params.salePrice),
+      costPrice,
+      salePrice,
       status: params.status || item.status,
-      barcode: params.barcode !== undefined ? (params.barcode.trim() || undefined) : item.barcode,
+      barcode: nextBarcode,
       description: params.description !== undefined ? (params.description.trim() || undefined) : item.description,
       updatedAt: new Date().toISOString()
     };
@@ -297,54 +363,76 @@ export class ConsignmentService {
     await cloudUpdateDoc('consignmentItems', params.id, updatedItem);
     
     await AuditEngine.log({
-      userId: params.userId,
-      role: role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'UPDATE_CONSIGNMENT_ITEM',
       module: 'CONSIGNMENT',
       referenceId: params.id,
+      before: item,
       after: updatedItem
     });
   }
 
-  static async deleteItem(id: string, userId: string, deviceId: string, role?: string): Promise<void> {
-    const actualRole = role || 'OWNER';
-    if (actualRole !== 'OWNER') {
-      throw new Error('Akses Ditolak: Hanya Owner yang dapat menghapus barang titipan konsinyasi.');
-    }
-    
+  static async deleteItem(
+    id: string,
+    userId: string,
+    deviceId: string,
+    _role?: string
+  ): Promise<{ deactivated: boolean; message: string }> {
+    const actor = await assertOwnerSession(
+      userId,
+      'Akses Ditolak: Hanya Owner yang dapat menghapus barang titipan konsinyasi.'
+    );
+
     const existing = await db.consignmentItems.get(id);
     if (!existing) {
-      throw new Error('Barang titipan tidak ditemukan');
+      throw new Error('Barang titipan tidak ditemukan.');
     }
 
-    try {
-      // Also delete associated settlement and arrival records for clean state
-      const settlements = await db.consignmentSettlements.where('itemId').equals(id).toArray();
-      for (const s of settlements) {
-        await cloudDeleteDoc('consignmentSettlements', s.id);
-      }
+    const settlementsCount = await db.consignmentSettlements.where('itemId').equals(id).count();
+    const arrivalsCount = await db.consignmentArrivals.where('itemId').equals(id).count();
 
-      const arrivals = await db.consignmentArrivals.where('itemId').equals(id).toArray();
-      for (const a of arrivals) {
-        await cloudDeleteDoc('consignmentArrivals', a.id);
-      }
+    if (settlementsCount > 0 || arrivalsCount > 0 || (existing.totalSold || 0) > 0) {
+      const now = new Date().toISOString();
+      await cloudUpdateDoc('consignmentItems', id, {
+        status: 'INACTIVE',
+        updatedAt: now
+      });
 
-      await cloudDeleteDoc('consignmentItems', id);
-      
       await AuditEngine.log({
-        userId,
-        role: actualRole,
+        userId: actor.userId,
+        role: actor.role,
         deviceId,
-        action: 'DELETE_CONSIGNMENT_ITEM',
+        action: 'DEACTIVATE_CONSIGNMENT_ITEM',
         module: 'CONSIGNMENT',
         referenceId: id,
-        before: existing
+        before: existing,
+        after: { ...existing, status: 'INACTIVE', updatedAt: now }
       });
-    } catch (err) {
-      console.error('[ConsignmentService] deleteItem error:', err);
-      throw err;
+
+      return {
+        deactivated: true,
+        message: `Barang titipan "${existing.name}" memiliki riwayat transaksi/setoran dan dinonaktifkan (status INACTIVE) demi integritas pembukuan.`
+      };
     }
+
+    await cloudDeleteDoc('consignmentItems', id);
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId,
+      action: 'DELETE_CONSIGNMENT_ITEM',
+      module: 'CONSIGNMENT',
+      referenceId: id,
+      before: existing
+    });
+
+    return {
+      deactivated: false,
+      message: `Barang titipan "${existing.name}" berhasil dihapus permanen.`
+    };
   }
 
   /**
@@ -357,38 +445,59 @@ export class ConsignmentService {
     deviceId: string;
     role?: string;
   }): Promise<void> {
-    const role = params.role || 'OWNER';
-    if (role !== 'OWNER') {
-      throw new Error('Akses Ditolak: Hanya Owner yang dapat menghapus data setoran konsinyasi.');
-    }
+    const actor = await assertOwnerSession(
+      params.userId,
+      'Akses Ditolak: Hanya Owner yang dapat menghapus data setoran konsinyasi.'
+    );
 
     const settlement = await db.consignmentSettlements.get(params.settlementId);
     if (!settlement) {
-      throw new Error('Data setoran tidak ditemukan');
+      throw new Error('Data setoran tidak ditemukan.');
     }
 
-    // Rollback finance entry if requested and exists
+    const newerSettlement = await db.consignmentSettlements
+      .where('itemId')
+      .equals(settlement.itemId)
+      .filter(s => s.id !== settlement.id && s.timestamp > settlement.timestamp)
+      .first();
+
     if (params.rollbackFinance && settlement.financeEventId && settlement.totalPayment > 0) {
       const storageId: MoneyStorageId = (settlement.storageId as MoneyStorageId) || 'WARUNG';
+      FinanceService.assertValidStorage(storageId);
       await FinanceService.recordLedgerEntry({
         amount: settlement.totalPayment,
-        storageId: storageId,
-        direction: 'IN', // Refund back to vault
+        storageId,
+        direction: 'IN',
         referenceId: settlement.id,
         referenceType: 'ADJUSTMENT',
-        description: `Koreksi/Pembatalan Setoran Titipan: ${settlement.id.slice(0, 8)} (+Rp${settlement.totalPayment.toLocaleString()})`,
-        userId: params.userId,
+        description: `Koreksi/Pembatalan Setoran Titipan: ${settlement.id.slice(0, 8)} (+Rp${settlement.totalPayment.toLocaleString('id-ID')})`,
+        userId: actor.userId,
+        role: actor.role,
         deviceId: params.deviceId,
         timestamp: new Date().toISOString()
       });
     }
 
-    // Decrement totalSold on the item if item exists
     const item = await db.consignmentItems.get(settlement.itemId);
     if (item) {
-      const updatedSold = Math.max(0, (item.totalSold || 0) - settlement.soldQty);
+      const rackDelta = Math.max(0, (settlement.previousStock || 0) - (settlement.remainingStock || 0));
+      const updatedSold = Math.max(0, Number(((item.totalSold || 0) - rackDelta).toFixed(4)));
+      const nextStock = newerSettlement
+        ? item.currentStock
+        : Math.max(
+            0,
+            Number(
+              (
+                item.currentStock -
+                (settlement.addedStock || 0) +
+                (settlement.keepRemaining === false ? (settlement.remainingStock || 0) : 0) +
+                rackDelta
+              ).toFixed(4)
+            )
+          );
+
       await cloudUpdateDoc('consignmentItems', item.id, {
-        ...item,
+        currentStock: nextStock,
         totalSold: updatedSold,
         updatedAt: new Date().toISOString()
       });
@@ -397,8 +506,8 @@ export class ConsignmentService {
     await cloudDeleteDoc('consignmentSettlements', settlement.id);
 
     await AuditEngine.log({
-      userId: params.userId,
-      role: role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'DELETE_CONSIGNMENT_SETTLEMENT',
       module: 'CONSIGNMENT',
@@ -416,10 +525,10 @@ export class ConsignmentService {
     deviceId: string;
     role?: string;
   }): Promise<{ settlementsDeleted: number; arrivalsDeleted: number }> {
-    const role = params.role || 'OWNER';
-    if (role !== 'OWNER') {
-      throw new Error('Akses Ditolak: Hanya Owner yang dapat mereset data histori konsinyasi.');
-    }
+    const actor = await assertOwnerSession(
+      params.userId,
+      'Akses Ditolak: Hanya Owner yang dapat mereset data histori konsinyasi.'
+    );
 
     const settlements = await db.consignmentSettlements.toArray();
     for (const s of settlements) {
@@ -431,20 +540,18 @@ export class ConsignmentService {
       await cloudDeleteDoc('consignmentArrivals', a.id);
     }
 
-    // Reset totalSold to 0 on all items
     const allItems = await db.consignmentItems.toArray();
     for (const item of allItems) {
       await cloudUpdateDoc('consignmentItems', item.id, {
-        ...item,
         totalSold: 0,
-        lastSettlementAt: undefined,
+        lastSettlementAt: null,
         updatedAt: new Date().toISOString()
       });
     }
 
     await AuditEngine.log({
-      userId: params.userId,
-      role: role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'RESET_CONSIGNMENT_HISTORY',
       module: 'CONSIGNMENT',
@@ -462,3 +569,4 @@ export class ConsignmentService {
     };
   }
 }
+

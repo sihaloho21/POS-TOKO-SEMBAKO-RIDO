@@ -35,7 +35,13 @@ export function VisualAnalyticsSection({ transactions }: VisualAnalyticsSectionP
 
       return {
         name: format(date, 'EEE'),
-        revenue: dayTransactions.reduce((sum, tx) => sum + tx.total, 0)
+        revenue: Math.max(
+          0,
+          dayTransactions.reduce(
+            (sum, tx) => sum + (tx.type === 'RETURN' ? -(tx.total || 0) : (tx.total || 0)),
+            0
+          )
+        )
       };
     });
   }, [transactions]);

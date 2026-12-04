@@ -34,11 +34,15 @@ import { CloudMigrationService } from './core/services/cloud-migration-service';
 import { StockService } from './core/services/stock-service';
 import { useFirestoreCollection } from './core/firestore-realtime';
 
-function RealtimeCloudBridge() {
-  useFirestoreCollection('stockMovements');
+function OwnerProductCostsSync() {
   useFirestoreCollection('productCosts');
-  useFirestoreCollection('bundles');
   return null;
+}
+
+function RealtimeCloudBridge({ isOwner }: { isOwner: boolean }) {
+  useFirestoreCollection('stockMovements');
+  useFirestoreCollection('bundles');
+  return isOwner ? <OwnerProductCostsSync /> : null;
 }
 
 export default function App() {
@@ -59,8 +63,15 @@ export default function App() {
     const runCloudAndStockSync = () => {
       if (navigator.onLine) {
         CloudMigrationService.syncAllBiDirectional()
-          .then(() => StockService.syncDerivedStocksToProducts())
-          .catch(() => {});
+          .then((res) => {
+            if (!res.success && res.error && res.error !== 'ALREADY_RUNNING' && res.error !== 'OFFLINE' && res.error !== 'AUTH_REQUIRED') {
+              console.warn('Cloud bi-directional sync issue:', res.error);
+            }
+            return StockService.syncDerivedStocksToProducts();
+          })
+          .catch((err) => {
+            console.warn('Cloud/stock sync error:', err);
+          });
       }
     };
 
@@ -188,7 +199,7 @@ export default function App() {
 
   return (
     <>
-      <RealtimeCloudBridge />
+      <RealtimeCloudBridge isOwner={currentUser?.role === 'OWNER'} />
       <DashboardLayout currentTab={currentTab} onTabChange={setCurrentTab}>
         <ErrorBoundary>
           {renderContent()}

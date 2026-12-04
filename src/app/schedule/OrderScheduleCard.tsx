@@ -31,6 +31,7 @@ interface OrderScheduleCardProps {
   isSelected?: boolean;
   onToggleSelect?: (orderId: string) => void;
   showCheckbox?: boolean;
+  canDelete?: boolean;
 }
 
 export function OrderScheduleCard({
@@ -41,7 +42,8 @@ export function OrderScheduleCard({
   onStatusChange,
   isSelected,
   onToggleSelect,
-  showCheckbox
+  showCheckbox,
+  canDelete = false
 }: OrderScheduleCardProps) {
   const isDelivery = order.fulfillmentType === 'DELIVERY';
   const remaining = (order.totalEstimatedPrice || 0) - (order.downPaymentAmount || 0);
@@ -129,15 +131,16 @@ export function OrderScheduleCard({
     }
   };
 
-  const handleWhatsApp = () => {
-    if (!order.customerPhone) return;
+  const waUrl = (() => {
+    if (!order.customerPhone) return '';
     let phone = order.customerPhone.replace(/[^0-9]/g, '');
     if (phone.startsWith('0')) {
       phone = '62' + phone.slice(1);
     }
+    if (phone.length < 6) return '';
     const msg = PrepOrderService.getWhatsAppMessage(order);
-    window.open(`https://wa.me/${phone}?text=${msg}`, '_blank');
-  };
+    return `https://wa.me/${phone}?text=${msg}`;
+  })();
 
   return (
     <div className={`bg-white rounded-2xl border transition-all duration-200 p-4 space-y-3.5 shadow-sm hover:shadow-md ${
@@ -352,14 +355,16 @@ export function OrderScheduleCard({
           >
             <Edit size={15} />
           </button>
-          <button
-            type="button"
-            onClick={() => onDelete(order.orderId)}
-            className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
-            title="Hapus"
-          >
-            <Trash2 size={15} />
-          </button>
+          {canDelete && (
+            <button
+              type="button"
+              onClick={() => onDelete(order.orderId)}
+              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
+              title="Hapus"
+            >
+              <Trash2 size={15} />
+            </button>
+          )}
         </div>
 
         {/* Status transition button */}
@@ -388,16 +393,17 @@ export function OrderScheduleCard({
 
           {order.status === 'READY' && (
             <div className="flex items-center gap-1">
-              {order.customerPhone && (
-                <button
-                  type="button"
-                  onClick={handleWhatsApp}
+              {waUrl && (
+                <a
+                  href={waUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
                   className="flex items-center gap-1 px-2.5 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl text-xs font-bold shadow-sm transition-all"
                   title="Kirim pesan WhatsApp bahwa pesanan siap"
                 >
                   <MessageCircle size={13} />
                   WA
-                </button>
+                </a>
               )}
               <button
                 type="button"

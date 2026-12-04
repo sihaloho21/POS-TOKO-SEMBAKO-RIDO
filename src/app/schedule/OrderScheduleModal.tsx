@@ -211,8 +211,37 @@ export function OrderScheduleModal({ isOpen, onClose, orderToEdit, onSaved }: Or
       return;
     }
 
+    if (!scheduledDate || !scheduledTime) {
+      addToast('Tanggal dan jam target wajib diisi', 'error');
+      return;
+    }
+
     if (items.length === 0) {
       addToast('Tambahkan minimal 1 item produk', 'error');
+      return;
+    }
+
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!(it.productName || '').trim()) {
+        addToast(`Nama produk pada item #${i + 1} wajib diisi`, 'error');
+        return;
+      }
+      const qty = Number(it.quantityValue ?? it.weightKg ?? 0);
+      if (!Number.isFinite(qty) || qty <= 0) {
+        addToast(`Jumlah item "${it.productName}" harus lebih dari 0`, 'error');
+        return;
+      }
+      const est = Number(it.estimatedPrice ?? 0);
+      if (!Number.isFinite(est) || est < 0) {
+        addToast(`Estimasi harga item "${it.productName}" tidak boleh negatif`, 'error');
+        return;
+      }
+    }
+
+    const effectiveDeliveryFee = fulfillmentType === 'DELIVERY' ? Number(deliveryFee || 0) : 0;
+    if (!Number.isFinite(effectiveDeliveryFee) || effectiveDeliveryFee < 0) {
+      addToast('Ongkos kirim tidak boleh bernilai negatif', 'error');
       return;
     }
 
@@ -221,27 +250,42 @@ export function OrderScheduleModal({ isOpen, onClose, orderToEdit, onSaved }: Or
       return;
     }
 
+    const dpAmount = Number(downPaymentAmount || 0);
+    if (!Number.isFinite(dpAmount) || dpAmount < 0) {
+      addToast('Nominal DP tidak boleh negatif', 'error');
+      return;
+    }
+    const totalEst = calculateTotalEstimated();
+    if (paymentStatus === 'DOWN_PAYMENT' && dpAmount > totalEst && totalEst > 0) {
+      addToast('Nominal DP tidak boleh melebihi estimasi total tagihan', 'error');
+      return;
+    }
+
     try {
       if (orderToEdit) {
-        await PrepOrderService.updateOrder(orderToEdit.orderId, {
-          category: selectedCategory,
-          fulfillmentType,
-          customerName: customerName.trim(),
-          customerPhone: customerPhone.trim(),
-          customerAddress: customerAddress.trim(),
-          deliveryFee: Number(deliveryFee) || 0,
-          scheduledDate,
-          scheduledTime,
-          priority,
-          assignedStaffName: assignedStaffName.trim(),
-          generalNotes: generalNotes.trim(),
-          paymentStatus,
-          downPaymentAmount: Number(downPaymentAmount) || 0,
-          items: items.map((it, idx) => ({
-            ...it,
-            itemId: (it as any).itemId || (orderToEdit.items[idx]?.itemId) || `item-${Date.now()}-${idx}`
-          })) as PrepOrderItem[]
-        });
+        await PrepOrderService.updateOrder(
+          orderToEdit.orderId,
+          {
+            category: selectedCategory,
+            fulfillmentType,
+            customerName: customerName.trim(),
+            customerPhone: customerPhone.trim(),
+            customerAddress: fulfillmentType === 'DELIVERY' ? customerAddress.trim() : undefined,
+            deliveryFee: effectiveDeliveryFee,
+            scheduledDate,
+            scheduledTime,
+            priority,
+            assignedStaffName: assignedStaffName.trim(),
+            generalNotes: generalNotes.trim(),
+            paymentStatus,
+            downPaymentAmount: dpAmount,
+            items: items.map((it, idx) => ({
+              ...it,
+              itemId: (it as any).itemId || (orderToEdit.items[idx]?.itemId) || `item-${Date.now()}-${idx}`
+            })) as PrepOrderItem[]
+          },
+          currentUser?.userId
+        );
         addToast('Jadwal pemesanan berhasil diperbarui', 'success');
       } else {
         await PrepOrderService.createOrder({
@@ -251,14 +295,15 @@ export function OrderScheduleModal({ isOpen, onClose, orderToEdit, onSaved }: Or
           fulfillmentType,
           customerName,
           customerPhone,
-          customerAddress,
-          deliveryFee: Number(deliveryFee) || 0,
+          customerAddress: fulfillmentType === 'DELIVERY' ? customerAddress : undefined,
+          deliveryFee: effectiveDeliveryFee,
           priority,
           paymentStatus,
-          downPaymentAmount: Number(downPaymentAmount) || 0,
+          downPaymentAmount: dpAmount,
           generalNotes,
           assignedStaffName,
           createdBy: currentUser?.name || 'Kasir',
+          userId: currentUser?.userId,
           items
         });
         addToast('Jadwal pemesanan / to-do baru berhasil disimpan', 'success');
@@ -266,9 +311,9 @@ export function OrderScheduleModal({ isOpen, onClose, orderToEdit, onSaved }: Or
 
       if (onSaved) onSaved();
       onClose();
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      addToast('Gagal menyimpan jadwal pemesanan', 'error');
+      addToast(err?.message || 'Gagal menyimpan jadwal pemesanan', 'error');
     }
   };
 
@@ -287,6 +332,7 @@ export function OrderScheduleModal({ isOpen, onClose, orderToEdit, onSaved }: Or
             </p>
           </div>
           <button 
+            type="button"
             onClick={onClose}
             className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-all"
           >

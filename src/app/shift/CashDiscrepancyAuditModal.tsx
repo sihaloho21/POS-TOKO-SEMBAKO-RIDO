@@ -42,6 +42,7 @@ type TabType = 'SUMMARY' | 'DENOMINATIONS' | 'TRANSACTIONS';
 export function CashDiscrepancyAuditModal({ shiftId, onClose, onSuccess }: CashDiscrepancyAuditModalProps) {
   const { currentUser } = useAuthStore();
   const { addToast } = useToastStore();
+  const isOwner = currentUser?.role === 'OWNER';
 
   const [activeTab, setActiveTab] = useState<TabType>('SUMMARY');
   const [metrics, setMetrics] = useState<ShiftClosingMetrics | null>(null);
@@ -83,11 +84,19 @@ export function CashDiscrepancyAuditModal({ shiftId, onClose, onSuccess }: CashD
     return list.sort((a, b) => new Date(b.clientTimestamp).getTime() - new Date(a.clientTimestamp).getTime());
   }, [shiftId]);
 
-  // Fetch petty cash expenses for this shift (WARUNG, IKAN, BUAH)
+  // Fetch petty cash expenses (OUT only, excluding closing reconciliation adjustment)
   const shiftExpenses = useLiveQuery(async () => {
     if (!shiftId) return [];
+    const currentShift = await db.shifts.get(shiftId);
     return db.financeEvents
-      .filter(e => Boolean(e.referenceId === shiftId && (e.storageId === 'WARUNG' || e.storageId === 'IKAN' || e.storageId === 'BUAH')))
+      .filter(e =>
+        Boolean(e.shiftId === shiftId || e.referenceId === shiftId) &&
+        e.direction === 'OUT' &&
+        !e.isNonCash &&
+        e.referenceType !== 'ADJUSTMENT' &&
+        e.financeEventId !== currentShift?.reconciliationEventId &&
+        (e.storageId === 'WARUNG' || e.storageId === 'IKAN' || e.storageId === 'BUAH')
+      )
       .toArray();
   }, [shiftId]);
 
@@ -471,7 +480,14 @@ export function CashDiscrepancyAuditModal({ shiftId, onClose, onSuccess }: CashD
         </div>
 
         {/* Owner Resolution Action Section (Bottom) */}
-        {!isResolved && hasDiscrepancy && (
+        {!isResolved && hasDiscrepancy && !isOwner && (
+          <div className="pt-4 border-t border-slate-200 flex-shrink-0">
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs font-bold text-amber-900">
+              Menunggu tindakan dan otorisasi PIN dari Owner untuk menyelesaikan selisih kas ini.
+            </div>
+          </div>
+        )}
+        {!isResolved && hasDiscrepancy && isOwner && (
           <div className="pt-4 border-t border-slate-200 flex-shrink-0 space-y-3">
             {errorMsg && (
               <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold rounded-xl flex items-center gap-2">

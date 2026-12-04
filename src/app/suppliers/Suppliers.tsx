@@ -68,10 +68,11 @@ export default function Suppliers({ onNavigate }: SuppliersProps) {
       .catch(err => console.warn('Failed to calculate vendor reliability:', err));
   }, [allSuppliers.length, allPurchases.length]);
 
-  // Aggregate purchases per supplier
+  // Aggregate purchases per supplier (excluding cancelled invoices)
   const supplierPurchaseStats = useMemo(() => {
     const stats: Record<string, { totalValue: number; count: number }> = {};
     allPurchases.forEach(p => {
+      if (p.status === 'CANCELLED') return;
       if (!stats[p.supplierId]) {
         stats[p.supplierId] = { totalValue: 0, count: 0 };
       }
@@ -116,9 +117,10 @@ export default function Suppliers({ onNavigate }: SuppliersProps) {
 
   // KPIs
   const activeCount = allSuppliers.filter(s => s.status === 'ACTIVE').length;
-  const totalPurchasesValue = allPurchases.reduce((acc, p) => acc + (p.total || 0), 0);
-  const payablePurchasesValue = allPurchases
-    .filter(p => p.status === 'DRAFT' || p.status === 'CONFIRMED')
+  const validPurchases = allPurchases.filter(p => p.status !== 'CANCELLED');
+  const totalPurchasesValue = validPurchases.reduce((acc, p) => acc + (p.total || 0), 0);
+  const payablePurchasesValue = validPurchases
+    .filter(p => p.status === 'PAYABLE' || p.status === 'DRAFT' || p.status === 'CONFIRMED')
     .reduce((acc, p) => acc + (p.total || 0), 0);
   const avgReliability = Object.values(reliabilityMap).length > 0
     ? Math.round(Object.values(reliabilityMap).reduce((a, b) => a + b.reliabilityScore, 0) / Object.values(reliabilityMap).length)

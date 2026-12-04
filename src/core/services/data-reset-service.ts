@@ -7,18 +7,89 @@ import { AuditEngine } from '../audit-engine';
 import { SyncEngine } from '../sync-engine';
 import { CloudAuthService } from './cloud-auth-service';
 import { PerformanceTracker } from './performance-tracker';
+import { assertOwnerSession } from '../utils/security-guard';
 import type { StockMovement } from '../types';
 
 export interface DataResetResult {
   success: boolean;
   count: number;
   message: string;
+  cloudErrors?: string[];
 }
 
 export class DataResetService {
-  private static assertOwner(role?: string) {
-    if (role !== 'OWNER') {
-      throw new Error('Akses ditolak: Operasi reset dan penghapusan massal hanya diizinkan untuk peran OWNER.');
+  private static async assertOwner(userId?: string) {
+    return assertOwnerSession(
+      userId,
+      'Akses ditolak: Operasi reset dan penghapusan massal hanya diizinkan untuk peran OWNER terverifikasi.'
+    );
+  }
+
+  private static async safeCloudOp(
+    op: () => Promise<any>,
+    cloudErrors: string[],
+    label: string
+  ): Promise<void> {
+    try {
+      await op();
+    } catch (err: any) {
+      const msg = `${label}: ${err?.message || String(err)}`;
+      console.warn('Cloud operation warning:', msg);
+      cloudErrors.push(msg);
+    }
+  }
+
+  private static calculateDerivedStockFromMovements(movements: StockMovement[]): number {
+    let derived = 0;
+    for (const m of movements) {
+      const rawBase = m.baseQty ?? m.qty ?? (m.quantity !== undefined ? Math.abs(m.quantity) : 0);
+      const base = isNaN(rawBase) ? 0 : Math.abs(rawBase);
+      const mType = (m.movementType || '').toUpperCase();
+
+      if ([
+        'OPENING_BALANCE',
+        'PURCHASE_IN',
+        'SALE_RETURN_IN',
+        'BUNDLE_RETURN_COMPONENT_IN',
+        'STOCK_OPNAME_IN',
+        'ADJUSTMENT_IN',
+        'VOID_REVERSAL_IN',
+        'IN',
+      ].includes(mType)) {
+        derived += base;
+      } else if ([
+        'SALE_OUT',
+        'SALE',
+        'BUNDLE_COMPONENT_OUT',
+        'STOCK_OPNAME_OUT',
+        'DAMAGED_OUT',
+        'LOST_OUT',
+        'EXPIRED_OUT',
+        'FISH_DEAD_OUT',
+        'ADJUSTMENT_OUT',
+        'VOID_REVERSAL_OUT',
+        'SUPPLIER_RETURN_OUT',
+        'OUT',
+      ].includes(mType)) {
+        derived -= base;
+      }
+    }
+    return Number(derived.toFixed(4));
+  }
+
+  private static async reconcileAllStocks(cloudErrors: string[]): Promise<void> {
+    const products = await db.products.toArray();
+    const now = new Date().toISOString();
+    for (const p of products) {
+      if (p.productType === 'BUNDLE') continue;
+      const movements = await db.stockMovements.where('productId').equals(p.productId).toArray();
+      const nextStock = this.calculateDerivedStockFromMovements(movements);
+      await db.products.update(p.productId, { stock: nextStock, updatedAt: now });
+      await this.safeCloudOp(
+        () => cloudUpdateDoc('products', p.productId, { stock: nextStock, updatedAt: now }),
+        cloudErrors,
+        `products/${p.productId}`
+      );
     }
   }
 
@@ -26,78 +97,80 @@ export class DataResetService {
   // 1. SHIFT MANAGEMENT
   // ==========================================
 
-  /**
-   * Delete specific shifts by their IDs.
-   */
   static async deleteShifts(
     shiftIds: string[],
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
     if (!shiftIds || shiftIds.length === 0) {
       return { success: true, count: 0, message: 'Tidak ada shift yang dipilih.' };
     }
 
+    const cloudErrors: string[] = [];
     let deletedCount = 0;
     for (const shiftId of shiftIds) {
       await db.shifts.delete(shiftId);
-      await cloudDeleteDoc('shifts', shiftId).catch((err) =>
-        console.warn(`Cloud delete error shift ${shiftId}:`, err)
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('shifts', shiftId),
+        cloudErrors,
+        `shifts/${shiftId}`
       );
       deletedCount++;
     }
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'BULK_DELETE_SHIFTS',
       module: 'SHIFT_MANAGEMENT',
-      after: { shiftIds, count: deletedCount }
+      after: { shiftIds, count: deletedCount, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count: deletedCount,
-      message: `Berhasil menghapus ${deletedCount} riwayat shift.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Berhasil menghapus ${deletedCount} riwayat shift.${cloudErrors.length > 0 ? ` (${cloudErrors.length} kegagalan antrian cloud)` : ''}`,
     };
   }
 
-  /**
-   * Reset all shift history (clean state for official launch).
-   */
   static async resetAllShifts(
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
 
     const allShifts = await db.shifts.toArray();
     const count = allShifts.length;
+    const cloudErrors: string[] = [];
 
     for (const shift of allShifts) {
       await db.shifts.delete(shift.shiftId);
-      await cloudDeleteDoc('shifts', shift.shiftId).catch((err) =>
-        console.warn(`Cloud delete error shift ${shift.shiftId}:`, err)
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('shifts', shift.shiftId),
+        cloudErrors,
+        `shifts/${shift.shiftId}`
       );
     }
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'RESET_ALL_SHIFTS',
       module: 'SHIFT_MANAGEMENT',
-      after: { count }
+      after: { count, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count,
-      message: `Seluruh riwayat shift (${count} data) berhasil di-reset bersih.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Seluruh riwayat shift (${count} data) berhasil di-reset bersih.`,
     };
   }
 
@@ -105,24 +178,22 @@ export class DataResetService {
   // 2. TRANSACTION / SALES HISTORY
   // ==========================================
 
-  /**
-   * Delete specific sales transactions by their IDs.
-   * Also cleans up any receivables linked to these test transactions.
-   */
   static async deleteTransactions(
     transactionIds: string[],
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
     if (!transactionIds || transactionIds.length === 0) {
       return { success: true, count: 0, message: 'Tidak ada transaksi yang dipilih.' };
     }
 
+    const cloudErrors: string[] = [];
     let deletedCount = 0;
+
     for (const txId of transactionIds) {
-      // 1. Delete associated receivables and payments
+      // 1. Delete associated receivables, payments, and payment finance events
       const linkedReceivables = await db.receivables
         .filter((r) => r.transactionId === txId)
         .toArray();
@@ -134,52 +205,111 @@ export class DataResetService {
 
         for (const p of payments) {
           await db.receivablePayments.delete(p.paymentId);
-          await cloudDeleteDoc('receivablePayments', p.paymentId).catch(() => {});
+          await this.safeCloudOp(
+            () => cloudDeleteDoc('receivablePayments', p.paymentId),
+            cloudErrors,
+            `receivablePayments/${p.paymentId}`
+          );
+        }
+
+        const recFinEvents = await db.financeEvents
+          .filter((fe) => fe.referenceId === rec.receivableId)
+          .toArray();
+        for (const fe of recFinEvents) {
+          await db.financeEvents.delete(fe.financeEventId);
+          await this.safeCloudOp(
+            () => cloudDeleteDoc('financeEvents', fe.financeEventId),
+            cloudErrors,
+            `financeEvents/${fe.financeEventId}`
+          );
         }
 
         await db.receivables.delete(rec.receivableId);
-        await cloudDeleteDoc('receivables', rec.receivableId).catch(() => {});
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('receivables', rec.receivableId),
+          cloudErrors,
+          `receivables/${rec.receivableId}`
+        );
       }
 
-      // 2. Delete transaction from local Dexie & Cloud
+      // 2. Clean associated stock movements, finance events, and loyalty events
+      const movements = await db.stockMovements
+        .filter((m) => m.transactionId === txId || m.referenceId === txId)
+        .toArray();
+      for (const m of movements) {
+        await db.stockMovements.delete(m.stockMovementId);
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('stockMovements', m.stockMovementId),
+          cloudErrors,
+          `stockMovements/${m.stockMovementId}`
+        );
+      }
+
+      const finEvents = await db.financeEvents
+        .filter((fe) => fe.referenceId === txId)
+        .toArray();
+      for (const fe of finEvents) {
+        await db.financeEvents.delete(fe.financeEventId);
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('financeEvents', fe.financeEventId),
+          cloudErrors,
+          `financeEvents/${fe.financeEventId}`
+        );
+      }
+
+      const loyaltyEvents = await db.loyaltyEvents
+        .filter((le) => le.referenceId === txId)
+        .toArray();
+      for (const le of loyaltyEvents) {
+        await db.loyaltyEvents.delete(le.loyaltyEventId);
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('loyaltyEvents', le.loyaltyEventId),
+          cloudErrors,
+          `loyaltyEvents/${le.loyaltyEventId}`
+        );
+      }
+
+      // 3. Delete transaction from local Dexie & Cloud
       await db.transactions.delete(txId);
-      await cloudDeleteDoc('transactions', txId).catch((err) =>
-        console.warn(`Cloud delete error tx ${txId}:`, err)
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('transactions', txId),
+        cloudErrors,
+        `transactions/${txId}`
       );
       deletedCount++;
     }
 
+    await this.reconcileAllStocks(cloudErrors);
+
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'BULK_DELETE_TRANSACTIONS',
       module: 'SALES_TRANSACTIONS',
-      after: { transactionIds, count: deletedCount }
+      after: { transactionIds, count: deletedCount, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count: deletedCount,
-      message: `Berhasil menghapus ${deletedCount} riwayat transaksi penjualan.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Berhasil menghapus ${deletedCount} riwayat transaksi penjualan & merekonsiliasi stok.`,
     };
   }
 
-  /**
-   * Reset all sales transactions (clean state for official launch).
-   */
   static async resetAllTransactions(
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
 
     const allTxs = await db.transactions.toArray();
     const count = allTxs.length;
+    const cloudErrors: string[] = [];
 
     for (const tx of allTxs) {
-      // 1. Clean linked receivables
       const linkedReceivables = await db.receivables
         .filter((r) => r.transactionId === tx.transactionId)
         .toArray();
@@ -191,63 +321,82 @@ export class DataResetService {
 
         for (const p of payments) {
           await db.receivablePayments.delete(p.paymentId);
-          await cloudDeleteDoc('receivablePayments', p.paymentId).catch(() => {});
+          await this.safeCloudOp(
+            () => cloudDeleteDoc('receivablePayments', p.paymentId),
+            cloudErrors,
+            `receivablePayments/${p.paymentId}`
+          );
+        }
+
+        const recFinEvents = await db.financeEvents
+          .filter((fe) => fe.referenceId === rec.receivableId)
+          .toArray();
+        for (const fe of recFinEvents) {
+          await db.financeEvents.delete(fe.financeEventId);
+          await this.safeCloudOp(
+            () => cloudDeleteDoc('financeEvents', fe.financeEventId),
+            cloudErrors,
+            `financeEvents/${fe.financeEventId}`
+          );
         }
 
         await db.receivables.delete(rec.receivableId);
-        await cloudDeleteDoc('receivables', rec.receivableId).catch(() => {});
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('receivables', rec.receivableId),
+          cloudErrors,
+          `receivables/${rec.receivableId}`
+        );
       }
 
-      // 2. Clean associated stock movements (SALE_OUT, SALE_RETURN_IN, etc.)
       const movements = await db.stockMovements
         .filter((m) => m.transactionId === tx.transactionId || m.referenceId === tx.transactionId)
         .toArray();
-      
+
       for (const m of movements) {
         await db.stockMovements.delete(m.stockMovementId);
-        await cloudDeleteDoc('stockMovements', m.stockMovementId).catch(() => {});
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('stockMovements', m.stockMovementId),
+          cloudErrors,
+          `stockMovements/${m.stockMovementId}`
+        );
       }
 
-      // 3. Delete transaction
+      const finEvents = await db.financeEvents
+        .filter((fe) => fe.referenceId === tx.transactionId)
+        .toArray();
+      for (const fe of finEvents) {
+        await db.financeEvents.delete(fe.financeEventId);
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('financeEvents', fe.financeEventId),
+          cloudErrors,
+          `financeEvents/${fe.financeEventId}`
+        );
+      }
+
       await db.transactions.delete(tx.transactionId);
-      await cloudDeleteDoc('transactions', tx.transactionId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('transactions', tx.transactionId),
+        cloudErrors,
+        `transactions/${tx.transactionId}`
+      );
     }
 
-    // 4. Reconcile all product stocks after clearing sales movements
-    const products = await db.products.toArray();
-    for (const p of products) {
-      const movements = await db.stockMovements.where('productId').equals(p.productId).toArray();
-      let derived = 0;
-      for (const m of movements) {
-        // Need to import getMovementDelta or implement locally
-        const rawBase = m.baseQty ?? m.qty ?? (m.quantity !== undefined ? Math.abs(m.quantity) : 0);
-        const base = isNaN(rawBase) ? 0 : Math.abs(rawBase);
-        const mType = (m.movementType || '').toUpperCase();
-        
-        if (['OPENING_BALANCE', 'PURCHASE_IN', 'SALE_RETURN_IN', 'STOCK_OPNAME_IN', 'ADJUSTMENT_IN', 'VOID_REVERSAL_IN', 'IN'].includes(mType)) {
-          derived += base;
-        } else if (['SALE_OUT', 'SALE', 'STOCK_OPNAME_OUT', 'DAMAGED_OUT', 'LOST_OUT', 'EXPIRED_OUT', 'FISH_DEAD_OUT', 'ADJUSTMENT_OUT', 'VOID_REVERSAL_OUT', 'SUPPLIER_RETURN_OUT', 'OUT'].includes(mType)) {
-          derived -= base;
-        }
-      }
-      const nextStock = Number(derived.toFixed(4));
-      const now = new Date().toISOString();
-      await cloudUpdateDoc('products', p.productId, { stock: nextStock, updatedAt: now }).catch(() => {});
-    }
+    await this.reconcileAllStocks(cloudErrors);
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'RESET_ALL_TRANSACTIONS',
       module: 'SALES_TRANSACTIONS',
-      after: { count }
+      after: { count, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count,
-      message: `Seluruh riwayat transaksi penjualan (${count} transaksi) dan mutasi stok terkait berhasil di-reset bersih.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Seluruh riwayat transaksi penjualan (${count} transaksi) dan mutasi stok terkait berhasil di-reset bersih.`,
     };
   }
 
@@ -255,19 +404,16 @@ export class DataResetService {
   // 3. INVENTORY & STOCK HISTORY
   // ==========================================
 
-  /**
-   * Reset all stock levels and clear stock movement history.
-   * Option to keep Opening Balances (baseline stock).
-   */
   static async resetInventoryStock(
     keepOpeningBalance: boolean,
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
 
     const allMovements = await db.stockMovements.toArray();
+    const cloudErrors: string[] = [];
     let deletedCount = 0;
 
     for (const m of allMovements) {
@@ -275,43 +421,30 @@ export class DataResetService {
         continue;
       }
       await db.stockMovements.delete(m.stockMovementId);
-      await cloudDeleteDoc('stockMovements', m.stockMovementId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('stockMovements', m.stockMovementId),
+        cloudErrors,
+        `stockMovements/${m.stockMovementId}`
+      );
       deletedCount++;
     }
 
-    // Reconcile all products
-    const allProducts = await db.products.toArray();
-    for (const p of allProducts) {
-      const movements = await db.stockMovements.where('productId').equals(p.productId).toArray();
-      let derived = 0;
-      for (const m of movements) {
-        const rawBase = m.baseQty ?? m.qty ?? (m.quantity !== undefined ? Math.abs(m.quantity) : 0);
-        const base = isNaN(rawBase) ? 0 : Math.abs(rawBase);
-        const mType = (m.movementType || '').toUpperCase();
-        if (['OPENING_BALANCE', 'PURCHASE_IN', 'SALE_RETURN_IN', 'STOCK_OPNAME_IN', 'ADJUSTMENT_IN', 'VOID_REVERSAL_IN', 'IN'].includes(mType)) {
-          derived += base;
-        } else {
-          derived -= base;
-        }
-      }
-      const nextStock = Number(derived.toFixed(4));
-      const now = new Date().toISOString();
-      await cloudUpdateDoc('products', p.productId, { stock: nextStock, updatedAt: now }).catch(() => {});
-    }
+    await this.reconcileAllStocks(cloudErrors);
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'RESET_INVENTORY_STOCK',
       module: 'INVENTORY',
-      after: { movementsDeleted: deletedCount, keptOpeningBalance: keepOpeningBalance }
+      after: { movementsDeleted: deletedCount, keptOpeningBalance: keepOpeningBalance, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count: deletedCount,
-      message: `Riwayat mutasi stok berhasil dibersihkan (${deletedCount} log dihapus). Stok produk telah direkonsiliasi.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Riwayat mutasi stok berhasil dibersihkan (${deletedCount} log dihapus). Stok produk telah direkonsiliasi.`,
     };
   }
 
@@ -319,69 +452,89 @@ export class DataResetService {
   // 3. CUSTOMER DATABASE
   // ==========================================
 
-  /**
-   * Delete specific customers by their IDs.
-   * Also cleans up linked loyalty events.
-   */
   static async deleteCustomers(
     customerIds: string[],
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
     if (!customerIds || customerIds.length === 0) {
       return { success: true, count: 0, message: 'Tidak ada pelanggan yang dipilih.' };
     }
 
+    // Prevent deleting customers who still have active receivables
+    const activeDebts = await db.receivables
+      .filter((r) => customerIds.includes(r.customerId) && r.remainingAmount > 0 && r.status !== 'VOIDED')
+      .toArray();
+    if (activeDebts.length > 0) {
+      const cust = await db.customers.get(activeDebts[0].customerId);
+      throw new Error(
+        `Tidak dapat menghapus pelanggan "${cust?.name || activeDebts[0].customerId}" karena masih memiliki piutang aktif sebesar Rp ${activeDebts[0].remainingAmount.toLocaleString()}.`
+      );
+    }
+
+    const cloudErrors: string[] = [];
     let deletedCount = 0;
     for (const custId of customerIds) {
-      // 1. Clean linked loyalty events
       const loyaltyEvents = await db.loyaltyEvents
         .filter((l) => l.customerId === custId)
         .toArray();
 
       for (const le of loyaltyEvents) {
         await db.loyaltyEvents.delete(le.loyaltyEventId);
-        await cloudDeleteDoc('loyaltyEvents', le.loyaltyEventId).catch(() => {});
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('loyaltyEvents', le.loyaltyEventId),
+          cloudErrors,
+          `loyaltyEvents/${le.loyaltyEventId}`
+        );
       }
 
-      // 2. Delete customer
       await db.customers.delete(custId);
-      await cloudDeleteDoc('customers', custId).catch((err) =>
-        console.warn(`Cloud delete error customer ${custId}:`, err)
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('customers', custId),
+        cloudErrors,
+        `customers/${custId}`
       );
       deletedCount++;
     }
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'BULK_DELETE_CUSTOMERS',
       module: 'CUSTOMER_DATABASE',
-      after: { customerIds, count: deletedCount }
+      after: { customerIds, count: deletedCount, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count: deletedCount,
-      message: `Berhasil menghapus ${deletedCount} data pelanggan.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Berhasil menghapus ${deletedCount} data pelanggan.`,
     };
   }
 
-  /**
-   * Reset all customers and loyalty points.
-   */
   static async resetAllCustomers(
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
+
+    const activeDebts = await db.receivables
+      .filter((r) => r.remainingAmount > 0 && r.status !== 'VOIDED')
+      .count();
+    if (activeDebts > 0) {
+      throw new Error(
+        `Tidak dapat mereset seluruh pelanggan karena masih ada ${activeDebts} tagihan piutang aktif yang belum lunas.`
+      );
+    }
 
     const allCustomers = await db.customers.toArray();
     const count = allCustomers.length;
+    const cloudErrors: string[] = [];
 
     for (const cust of allCustomers) {
       const loyaltyEvents = await db.loyaltyEvents
@@ -390,26 +543,35 @@ export class DataResetService {
 
       for (const le of loyaltyEvents) {
         await db.loyaltyEvents.delete(le.loyaltyEventId);
-        await cloudDeleteDoc('loyaltyEvents', le.loyaltyEventId).catch(() => {});
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('loyaltyEvents', le.loyaltyEventId),
+          cloudErrors,
+          `loyaltyEvents/${le.loyaltyEventId}`
+        );
       }
 
       await db.customers.delete(cust.customerId);
-      await cloudDeleteDoc('customers', cust.customerId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('customers', cust.customerId),
+        cloudErrors,
+        `customers/${cust.customerId}`
+      );
     }
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'RESET_ALL_CUSTOMERS',
       module: 'CUSTOMER_DATABASE',
-      after: { count }
+      after: { count, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count,
-      message: `Seluruh database pelanggan (${count} pelanggan) berhasil di-reset bersih.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Seluruh database pelanggan (${count} pelanggan) berhasil di-reset bersih.`,
     };
   }
 
@@ -417,55 +579,56 @@ export class DataResetService {
   // 4. FISH MANAGEMENT (DEATH LOGS & PROCUREMENTS)
   // ==========================================
 
-  /**
-   * Delete specific fish death log movements.
-   */
   static async deleteFishDeathLogs(
     movementIds: string[],
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
     if (!movementIds || movementIds.length === 0) {
       return { success: true, count: 0, message: 'Tidak ada log kematian ikan yang dipilih.' };
     }
 
+    const cloudErrors: string[] = [];
     let deletedCount = 0;
     for (const id of movementIds) {
       await db.stockMovements.delete(id);
-      await cloudDeleteDoc('stockMovements', id).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('stockMovements', id),
+        cloudErrors,
+        `stockMovements/${id}`
+      );
       deletedCount++;
     }
 
+    await this.reconcileAllStocks(cloudErrors);
+
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'BULK_DELETE_FISH_DEATH_LOGS',
       module: 'FISH_MANAGEMENT',
-      after: { movementIds, count: deletedCount }
+      after: { movementIds, count: deletedCount, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count: deletedCount,
-      message: `Berhasil menghapus ${deletedCount} catatan kematian ikan.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Berhasil menghapus ${deletedCount} catatan kematian ikan.`,
     };
   }
 
-  /**
-   * Reset all fish mortality logs and procurement cycle history.
-   * Note: This cleans historical loss records and procurement graphs without deleting fish SKU masters.
-   */
   static async resetFishHistory(
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
+    const cloudErrors: string[] = [];
 
-    // 1. Delete all fish mortality stock movements
     const deathMovements = await db.stockMovements
       .filter(
         (m) =>
@@ -476,31 +639,43 @@ export class DataResetService {
 
     for (const m of deathMovements) {
       await db.stockMovements.delete(m.stockMovementId);
-      await cloudDeleteDoc('stockMovements', m.stockMovementId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('stockMovements', m.stockMovementId),
+        cloudErrors,
+        `stockMovements/${m.stockMovementId}`
+      );
     }
 
-    // 2. Reset fish procurement cycles in settings (Local + Cloud)
-    await cloudSetDoc('settings', 'fish_procurement_cycles', {
-      id: 'fish_procurement_cycles',
-      data: []
-    }).catch(() => {});
+    await this.safeCloudOp(
+      () =>
+        cloudSetDoc('settings', 'fish_procurement_cycles', {
+          id: 'fish_procurement_cycles',
+          data: [],
+        }),
+      cloudErrors,
+      'settings/fish_procurement_cycles'
+    );
+
+    await this.reconcileAllStocks(cloudErrors);
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'RESET_FISH_HISTORY',
       module: 'FISH_MANAGEMENT',
       after: {
         deletedDeathLogsCount: deathMovements.length,
-        cyclesReset: true
-      }
+        cyclesReset: true,
+        cloudErrorsCount: cloudErrors.length,
+      },
     });
 
     return {
       success: true,
       count: deathMovements.length,
-      message: `Riwayat kematian ikan (${deathMovements.length} log) dan siklus pengadaan WAC berhasil di-reset.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Riwayat kematian ikan (${deathMovements.length} log) dan siklus pengadaan WAC berhasil di-reset.`,
     };
   }
 
@@ -508,74 +683,80 @@ export class DataResetService {
   // 5. FINANCE LEDGER
   // ==========================================
 
-  /**
-   * Delete specific finance events by their IDs.
-   */
   static async deleteFinanceEvents(
     eventIds: string[],
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
     if (!eventIds || eventIds.length === 0) {
       return { success: true, count: 0, message: 'Tidak ada entri buku kas yang dipilih.' };
     }
 
+    const cloudErrors: string[] = [];
     let deletedCount = 0;
     for (const eventId of eventIds) {
       await db.financeEvents.delete(eventId);
-      await cloudDeleteDoc('financeEvents', eventId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('financeEvents', eventId),
+        cloudErrors,
+        `financeEvents/${eventId}`
+      );
       deletedCount++;
     }
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'BULK_DELETE_FINANCE_EVENTS',
       module: 'FINANCE_LEDGER',
-      after: { eventIds, count: deletedCount }
+      after: { eventIds, count: deletedCount, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count: deletedCount,
-      message: `Berhasil menghapus ${deletedCount} catatan buku kas.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Berhasil menghapus ${deletedCount} catatan buku kas.`,
     };
   }
 
-  /**
-   * Reset all finance events (buku kas) to zero state.
-   */
   static async resetFinanceLedger(
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
 
     const allEvents = await db.financeEvents.toArray();
     const count = allEvents.length;
+    const cloudErrors: string[] = [];
 
     for (const evt of allEvents) {
       await db.financeEvents.delete(evt.financeEventId);
-      await cloudDeleteDoc('financeEvents', evt.financeEventId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('financeEvents', evt.financeEventId),
+        cloudErrors,
+        `financeEvents/${evt.financeEventId}`
+      );
     }
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'RESET_FINANCE_LEDGER',
       module: 'FINANCE_LEDGER',
-      after: { count }
+      after: { count, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count,
-      message: `Seluruh buku kas (${count} transaksi finansial) berhasil di-reset bersih ke saldo awal.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Seluruh buku kas (${count} transaksi finansial) berhasil di-reset bersih ke saldo awal.`,
     };
   }
 
@@ -583,79 +764,84 @@ export class DataResetService {
   // 6. ORDER SCHEDULE & TO-DO LIST
   // ==========================================
 
-  /**
-   * Delete specific scheduled prep orders by their IDs.
-   */
   static async deletePrepOrders(
     orderIds: string[],
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
     if (!orderIds || orderIds.length === 0) {
       return { success: true, count: 0, message: 'Tidak ada jadwal pesanan yang dipilih.' };
     }
 
+    const cloudErrors: string[] = [];
     let deletedCount = 0;
     for (const orderId of orderIds) {
       await db.prepOrders.delete(orderId);
-      await cloudDeleteDoc('prepOrders', orderId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('prepOrders', orderId),
+        cloudErrors,
+        `prepOrders/${orderId}`
+      );
       deletedCount++;
     }
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'BULK_DELETE_PREP_ORDERS',
       module: 'SCHEDULE_TO_DO',
-      after: { orderIds, count: deletedCount }
+      after: { orderIds, count: deletedCount, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count: deletedCount,
-      message: `Berhasil menghapus ${deletedCount} jadwal pesanan.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Berhasil menghapus ${deletedCount} jadwal pesanan.`,
     };
   }
 
-  /**
-   * Reset all prep orders / to-do list (clean slate for official launch).
-   */
   static async resetAllPrepOrders(
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
 
     const allOrders = await db.prepOrders.toArray();
     const count = allOrders.length;
+    const cloudErrors: string[] = [];
 
     for (const order of allOrders) {
       await db.prepOrders.delete(order.orderId);
-      await cloudDeleteDoc('prepOrders', order.orderId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('prepOrders', order.orderId),
+        cloudErrors,
+        `prepOrders/${order.orderId}`
+      );
     }
 
-    // Mark as seeded so initial sample orders are not recreated after reset
     if (typeof window !== 'undefined') {
       localStorage.setItem('riama_prep_orders_seeded_v1', 'true');
     }
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'RESET_ALL_PREP_ORDERS',
       module: 'SCHEDULE_TO_DO',
-      after: { count }
+      after: { count, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count,
-      message: `Seluruh jadwal pesanan & to-do (${count} data) berhasil di-reset bersih untuk peluncuran resmi.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Seluruh jadwal pesanan & to-do (${count} data) berhasil di-reset bersih untuk peluncuran resmi.`,
     };
   }
 
@@ -663,130 +849,158 @@ export class DataResetService {
   // 7. PURCHASES & FAKTUR PEMBELIAN
   // ==========================================
 
-  /**
-   * Delete specific purchases by their IDs.
-   * Also cleans up linked payLater bills/installments.
-   */
   static async deletePurchases(
     purchaseIds: string[],
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
     if (!purchaseIds || purchaseIds.length === 0) {
       return { success: true, count: 0, message: 'Tidak ada faktur pembelian yang dipilih.' };
     }
 
+    const cloudErrors: string[] = [];
     let deletedCount = 0;
+
     for (const pId of purchaseIds) {
-      // Clean linked payLater bills
-      const bills = await db.payLaterBills.filter(b => b.purchaseId === pId).toArray();
+      const bills = await db.payLaterBills.filter((b) => b.purchaseId === pId).toArray();
       for (const b of bills) {
-        const insts = await db.payLaterInstallments.filter(i => i.billId === b.billId).toArray();
+        const insts = await db.payLaterInstallments.filter((i) => i.billId === b.billId).toArray();
         for (const inst of insts) {
           await db.payLaterInstallments.delete(inst.installmentId);
-          await cloudDeleteDoc('payLaterInstallments', inst.installmentId).catch(() => {});
+          await this.safeCloudOp(
+            () => cloudDeleteDoc('payLaterInstallments', inst.installmentId),
+            cloudErrors,
+            `payLaterInstallments/${inst.installmentId}`
+          );
         }
         await db.payLaterBills.delete(b.billId);
-        await cloudDeleteDoc('payLaterBills', b.billId).catch(() => {});
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('payLaterBills', b.billId),
+          cloudErrors,
+          `payLaterBills/${b.billId}`
+        );
+      }
+
+      const movements = await db.stockMovements
+        .filter((m) => m.referenceId === pId || m.transactionId === pId)
+        .toArray();
+      for (const m of movements) {
+        await db.stockMovements.delete(m.stockMovementId);
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('stockMovements', m.stockMovementId),
+          cloudErrors,
+          `stockMovements/${m.stockMovementId}`
+        );
       }
 
       await db.purchases.delete(pId);
-      await cloudDeleteDoc('purchases', pId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('purchases', pId),
+        cloudErrors,
+        `purchases/${pId}`
+      );
       deletedCount++;
     }
 
+    await this.reconcileAllStocks(cloudErrors);
+
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'BULK_DELETE_PURCHASES',
       module: 'PURCHASES',
-      after: { purchaseIds, count: deletedCount }
+      after: { purchaseIds, count: deletedCount, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count: deletedCount,
-      message: `Berhasil menghapus ${deletedCount} faktur pembelian.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Berhasil menghapus ${deletedCount} faktur pembelian.`,
     };
   }
 
-  /**
-   * Reset all purchases (clean slate for official launch).
-   */
   static async resetAllPurchases(
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
 
     const allPurchases = await db.purchases.toArray();
     const count = allPurchases.length;
+    const cloudErrors: string[] = [];
 
     for (const p of allPurchases) {
-      // 1. Clean linked payLater bills
-      const bills = await db.payLaterBills.filter(b => b.purchaseId === p.purchaseId).toArray();
+      const bills = await db.payLaterBills.filter((b) => b.purchaseId === p.purchaseId).toArray();
       for (const b of bills) {
-        const insts = await db.payLaterInstallments.filter(i => i.billId === b.billId).toArray();
+        const insts = await db.payLaterInstallments.filter((i) => i.billId === b.billId).toArray();
         for (const inst of insts) {
           await db.payLaterInstallments.delete(inst.installmentId);
-          await cloudDeleteDoc('payLaterInstallments', inst.installmentId).catch(() => {});
+          await this.safeCloudOp(
+            () => cloudDeleteDoc('payLaterInstallments', inst.installmentId),
+            cloudErrors,
+            `payLaterInstallments/${inst.installmentId}`
+          );
         }
         await db.payLaterBills.delete(b.billId);
-        await cloudDeleteDoc('payLaterBills', b.billId).catch(() => {});
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('payLaterBills', b.billId),
+          cloudErrors,
+          `payLaterBills/${b.billId}`
+        );
       }
 
-      // 2. Clean associated stock movements (PURCHASE_IN, etc.)
       const movements = await db.stockMovements
         .filter((m) => m.referenceId === p.purchaseId || m.transactionId === p.purchaseId)
         .toArray();
-      
+
       for (const m of movements) {
         await db.stockMovements.delete(m.stockMovementId);
-        await cloudDeleteDoc('stockMovements', m.stockMovementId).catch(() => {});
+        await this.safeCloudOp(
+          () => cloudDeleteDoc('stockMovements', m.stockMovementId),
+          cloudErrors,
+          `stockMovements/${m.stockMovementId}`
+        );
       }
 
-      // 3. Delete purchase
       await db.purchases.delete(p.purchaseId);
-      await cloudDeleteDoc('purchases', p.purchaseId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('purchases', p.purchaseId),
+        cloudErrors,
+        `purchases/${p.purchaseId}`
+      );
     }
 
-    // 4. Reconcile all product stocks after clearing purchase movements
-    const allProds = await db.products.toArray();
-    for (const prod of allProds) {
-      const movements = await db.stockMovements.where('productId').equals(prod.productId).toArray();
-      let derived = 0;
-      for (const m of movements) {
-        const rawBase = m.baseQty ?? m.qty ?? (m.quantity !== undefined ? Math.abs(m.quantity) : 0);
-        const base = isNaN(rawBase) ? 0 : Math.abs(rawBase);
-        const mType = (m.movementType || '').toUpperCase();
-        if (['OPENING_BALANCE', 'PURCHASE_IN', 'SALE_RETURN_IN', 'STOCK_OPNAME_IN', 'ADJUSTMENT_IN', 'VOID_REVERSAL_IN', 'IN'].includes(mType)) {
-          derived += base;
-        } else {
-          derived -= base;
-        }
-      }
-      const nextStock = Number(derived.toFixed(4));
-      const now = new Date().toISOString();
-      await cloudUpdateDoc('products', prod.productId, { stock: nextStock, updatedAt: now }).catch(() => {});
+    const allReturns = await db.supplierReturns.toArray();
+    for (const sr of allReturns) {
+      await db.supplierReturns.delete(sr.returnId);
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('supplierReturns', sr.returnId),
+        cloudErrors,
+        `supplierReturns/${sr.returnId}`
+      );
     }
+
+    await this.reconcileAllStocks(cloudErrors);
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'RESET_ALL_PURCHASES',
       module: 'PURCHASES',
-      after: { count }
+      after: { count, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count,
-      message: `Seluruh riwayat pembelian (${count} faktur) dan mutasi stok terkait berhasil di-reset bersih.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Seluruh riwayat pembelian (${count} faktur) dan mutasi stok terkait berhasil di-reset bersih.`,
     };
   }
 
@@ -794,37 +1008,40 @@ export class DataResetService {
   // 8. STOCK OPNAME HISTORY
   // ==========================================
 
-  /**
-   * Reset all stock opname records.
-   */
   static async resetAllStockOpnames(
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
 
     const allOpnames = await db.stockOpnames.toArray();
     const count = allOpnames.length;
+    const cloudErrors: string[] = [];
 
     for (const op of allOpnames) {
       await db.stockOpnames.delete(op.opnameId);
-      await cloudDeleteDoc('stockOpnames', op.opnameId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('stockOpnames', op.opnameId),
+        cloudErrors,
+        `stockOpnames/${op.opnameId}`
+      );
     }
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'RESET_ALL_STOCK_OPNAMES',
       module: 'INVENTORY',
-      after: { count }
+      after: { count, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count,
-      message: `Seluruh riwayat stock opname (${count} data) berhasil di-reset bersih.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Seluruh riwayat stock opname (${count} data) berhasil di-reset bersih.`,
     };
   }
 
@@ -832,74 +1049,80 @@ export class DataResetService {
   // 9. DIGITAL SERVICES
   // ==========================================
 
-  /**
-   * Delete specific digital service transactions by their IDs.
-   */
   static async deleteDigitalServices(
     serviceIds: string[],
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
     if (!serviceIds || serviceIds.length === 0) {
       return { success: true, count: 0, message: 'Tidak ada transaksi digital yang dipilih.' };
     }
 
+    const cloudErrors: string[] = [];
     let deletedCount = 0;
     for (const sId of serviceIds) {
       await db.digitalServices.delete(sId);
-      await cloudDeleteDoc('digitalServices', sId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('digitalServices', sId),
+        cloudErrors,
+        `digitalServices/${sId}`
+      );
       deletedCount++;
     }
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'BULK_DELETE_DIGITAL_SERVICES',
       module: 'DIGITAL_SERVICES',
-      after: { serviceIds, count: deletedCount }
+      after: { serviceIds, count: deletedCount, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count: deletedCount,
-      message: `Berhasil menghapus ${deletedCount} transaksi layanan digital.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Berhasil menghapus ${deletedCount} transaksi layanan digital.`,
     };
   }
 
-  /**
-   * Reset all digital service records.
-   */
   static async resetAllDigitalServices(
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
 
     const allServices = await db.digitalServices.toArray();
     const count = allServices.length;
+    const cloudErrors: string[] = [];
 
     for (const s of allServices) {
       await db.digitalServices.delete(s.serviceId);
-      await cloudDeleteDoc('digitalServices', s.serviceId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('digitalServices', s.serviceId),
+        cloudErrors,
+        `digitalServices/${s.serviceId}`
+      );
     }
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'RESET_ALL_DIGITAL_SERVICES',
       module: 'DIGITAL_SERVICES',
-      after: { count }
+      after: { count, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count,
-      message: `Seluruh riwayat layanan digital (${count} transaksi) berhasil di-reset bersih.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Seluruh riwayat layanan digital (${count} transaksi) berhasil di-reset bersih.`,
     };
   }
 
@@ -907,55 +1130,72 @@ export class DataResetService {
   // 10. CONSIGNMENT (TITIPAN BARANG)
   // ==========================================
 
-  /**
-   * Reset all consignment history (settlements and arrivals).
-   */
   static async resetConsignmentHistory(
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
+    const cloudErrors: string[] = [];
 
     const settlements = await db.consignmentSettlements.toArray();
     for (const s of settlements) {
       await db.consignmentSettlements.delete(s.id);
-      await cloudDeleteDoc('consignmentSettlements', s.id).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('consignmentSettlements', s.id),
+        cloudErrors,
+        `consignmentSettlements/${s.id}`
+      );
     }
 
     const arrivals = await db.consignmentArrivals.toArray();
     for (const a of arrivals) {
       await db.consignmentArrivals.delete(a.id);
-      await cloudDeleteDoc('consignmentArrivals', a.id).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('consignmentArrivals', a.id),
+        cloudErrors,
+        `consignmentArrivals/${a.id}`
+      );
     }
 
-    // Reset totalSold on all items (Local + Cloud)
     const allItems = await db.consignmentItems.toArray();
     const resetTime = new Date().toISOString();
     for (const item of allItems) {
-      await cloudUpdateDoc('consignmentItems', item.id, {
+      await db.consignmentItems.update(item.id, {
         totalSold: 0,
-        lastSettlementAt: null,
-        updatedAt: resetTime
-      }).catch(() => {});
+        lastSettlementAt: undefined,
+        updatedAt: resetTime,
+      });
+      await this.safeCloudOp(
+        () =>
+          cloudUpdateDoc('consignmentItems', item.id, {
+            totalSold: 0,
+            lastSettlementAt: null,
+            updatedAt: resetTime,
+          }),
+        cloudErrors,
+        `consignmentItems/${item.id}`
+      );
     }
 
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'RESET_CONSIGNMENT_HISTORY',
       module: 'CONSIGNMENT',
-      after: { 
-        settlementsDeleted: settlements.length, 
-        arrivalsDeleted: arrivals.length 
-      }
+      after: {
+        settlementsDeleted: settlements.length,
+        arrivalsDeleted: arrivals.length,
+        cloudErrorsCount: cloudErrors.length,
+      },
     });
 
     return {
       success: true,
       count: settlements.length + arrivals.length,
-      message: `Riwayat konsinyasi (${settlements.length} setoran & ${arrivals.length} stok masuk) berhasil di-reset.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Riwayat konsinyasi (${settlements.length} setoran & ${arrivals.length} stok masuk) berhasil di-reset.`,
     };
   }
 
@@ -963,38 +1203,40 @@ export class DataResetService {
   // 11. AUDIT LOGS
   // ==========================================
 
-  /**
-   * Reset all audit logs.
-   */
   static async resetAuditLogs(
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1'
   ): Promise<DataResetResult> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
 
     const allLogs = await db.auditLogs.toArray();
     const count = allLogs.length;
+    const cloudErrors: string[] = [];
 
     for (const log of allLogs) {
       await db.auditLogs.delete(log.auditId);
-      await cloudDeleteDoc('auditLogs', log.auditId).catch(() => {});
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('auditLogs', log.auditId),
+        cloudErrors,
+        `auditLogs/${log.auditId}`
+      );
     }
 
-    // Log the reset action itself as the only remaining log
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'RESET_AUDIT_LOGS',
       module: 'SYSTEM',
-      after: { count }
+      after: { count, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count,
-      message: `Seluruh log audit (${count} data) berhasil dibersihkan.`
+      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+      message: `Seluruh log audit (${count} data) berhasil dibersihkan.`,
     };
   }
 
@@ -1002,16 +1244,9 @@ export class DataResetService {
   // 12. GLOBAL LAUNCH RESET (KEEP INVENTORY/PRODUCTS & PAYROLL)
   // ==========================================
 
-  /**
-   * Reset ALL operational/example data across BOTH Local IndexedDB and Cloud Firestore,
-   * while strictly preserving:
-   * - Inventory Management & Products (products, productCosts, bundles + clean OPENING_BALANCE stock baselines)
-   * - Penggajian Karyawan (payrolls, bonusCategories)
-   * - User login accounts, payment methods, and store configuration settings
-   */
   static async resetAllExceptInventoryAndPayroll(
     userId: string,
-    role: string,
+    _role: string,
     deviceId: string = 'device-1',
     onProgress?: (statusText: string) => void
   ): Promise<DataResetResult & {
@@ -1021,7 +1256,7 @@ export class DataResetService {
     preservedPayrolls: number;
     rebaselinedStockMovements: number;
   }> {
-    this.assertOwner(role);
+    const actor = await this.assertOwner(userId);
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       throw new Error(
@@ -1030,22 +1265,50 @@ export class DataResetService {
     }
 
     if (!auth.currentUser) {
-      await CloudAuthService.ensureAuthenticated('OWNER', userId).catch(() => null);
+      const cloudUser = await CloudAuthService.ensureAuthenticated().catch(() => null);
+      if (!cloudUser) {
+        throw new Error(
+          'Akun Google Cloud belum terhubung. Hubungkan akun Google Owner di Pengaturan sebelum melakukan reset global Cloud Firestore.'
+        );
+      }
     }
+
+    const PRESERVED_COLLECTIONS = new Set([
+      'products',
+      'productCosts',
+      'bundles',
+      'payrolls',
+      'bonusCategories',
+      'users',
+      'paymentMethods',
+      'settings',
+    ]);
 
     SyncEngine.stop();
 
-    try {
-      onProgress?.('Membersihkan antrian sinkronisasi...');
-      await db.syncQueue.clear();
+    const cloudErrors: string[] = [];
 
-      // Snapshot preserved Inventory & Payroll data before clearing operational ledgers
+    try {
+      onProgress?.('Menyinkronkan perubahan Inventory & Payroll yang tertunda sebelum reset...');
+      await SyncEngine.processQueue().catch((err) => {
+        console.warn('Pre-reset queue flush notice:', err);
+      });
+
+      // Preserve any remaining queued changes for non-wiped collections
+      const queueItems = await db.syncQueue.toArray();
+      const nonPreservedQueueIds = queueItems
+        .filter((q) => !PRESERVED_COLLECTIONS.has(q.entityType))
+        .map((q) => q.queueId!)
+        .filter(Boolean);
+      if (nonPreservedQueueIds.length > 0) {
+        await db.syncQueue.bulkDelete(nonPreservedQueueIds);
+      }
+
       const preservedProductsList = await db.products.toArray();
       const preservedCosts = await db.productCosts.toArray();
       const costMap = new Map(preservedCosts.map((c) => [c.productId, c.hpp]));
       const preservedPayrollsCount = await db.payrolls.count();
 
-      // 1. Wipe all non-inventory, non-payroll collections directly in Cloud Firestore
       const CLOUD_COLLECTIONS_TO_WIPE = [
         'transactions',
         'TRANSACTION',
@@ -1058,6 +1321,7 @@ export class DataResetService {
         'loyaltyEvents',
         'suppliers',
         'purchases',
+        'supplierReturns',
         'payLaterBills',
         'payLaterInstallments',
         'financeEvents',
@@ -1071,7 +1335,7 @@ export class DataResetService {
         'notifications',
         'auditLogs',
         'stockMovements',
-        '_health'
+        '_health',
       ];
 
       let cloudDeleted = 0;
@@ -1079,26 +1343,36 @@ export class DataResetService {
 
       for (const colName of CLOUD_COLLECTIONS_TO_WIPE) {
         onProgress?.(`Menghapus koleksi Cloud: ${colName}...`);
-        const snap = await getDocs(collection(firestoreDb, colName));
-        if (!snap.empty) {
-          const docs = snap.docs;
-          for (let i = 0; i < docs.length; i += BATCH_LIMIT) {
-            const chunk = docs.slice(i, i + BATCH_LIMIT);
-            const batch = writeBatch(firestoreDb);
-            for (const d of chunk) {
-              batch.delete(d.ref);
+        try {
+          const snap = await getDocs(collection(firestoreDb, colName));
+          if (!snap.empty) {
+            const docs = snap.docs;
+            for (let i = 0; i < docs.length; i += BATCH_LIMIT) {
+              const chunk = docs.slice(i, i + BATCH_LIMIT);
+              const batch = writeBatch(firestoreDb);
+              for (const d of chunk) {
+                batch.delete(d.ref);
+              }
+              await batch.commit();
+              cloudDeleted += chunk.length;
             }
-            await batch.commit();
-            cloudDeleted += chunk.length;
           }
+        } catch (err: any) {
+          cloudErrors.push(`wipe/${colName}: ${err?.message || String(err)}`);
         }
       }
 
-      // Clean sample-tracking settings docs in Firestore
-      await deleteDoc(doc(firestoreDb, 'settings', 'fish_procurement_cycles')).catch(() => {});
-      await deleteDoc(doc(firestoreDb, 'settings', 'minimal_fish_seeded')).catch(() => {});
+      await this.safeCloudOp(
+        () => deleteDoc(doc(firestoreDb, 'settings', 'fish_procurement_cycles')),
+        cloudErrors,
+        'settings/fish_procurement_cycles'
+      );
+      await this.safeCloudOp(
+        () => deleteDoc(doc(firestoreDb, 'settings', 'minimal_fish_seeded')),
+        cloudErrors,
+        'settings/minimal_fish_seeded'
+      );
 
-      // 2. Wipe all corresponding local IndexedDB tables
       onProgress?.('Membersihkan database lokal perangkat...');
       const LOCAL_TABLES_TO_CLEAR = [
         'transactions',
@@ -1109,6 +1383,7 @@ export class DataResetService {
         'loyaltyEvents',
         'suppliers',
         'purchases',
+        'supplierReturns',
         'payLaterBills',
         'payLaterInstallments',
         'financeEvents',
@@ -1121,7 +1396,7 @@ export class DataResetService {
         'conflicts',
         'notifications',
         'auditLogs',
-        'stockMovements'
+        'stockMovements',
       ] as const;
 
       let localDeleted = 0;
@@ -1133,7 +1408,6 @@ export class DataResetService {
 
       await db.settings.bulkDelete(['fish_procurement_cycles', 'minimal_fish_seeded']).catch(() => {});
 
-      // 3. Re-baseline stockMovements for preserved non-zero-stock products so derived stock stays exact
       onProgress?.('Menjaga konsistensi stok awal Inventory Management...');
       const now = new Date().toISOString();
       const baselineMovements: StockMovement[] = [];
@@ -1159,14 +1433,14 @@ export class DataResetService {
           clientTimestamp: now,
           serverTimestamp: null,
           deviceId,
-          userId,
+          userId: actor.userId,
           reason: 'Stok Awal (Dipertahankan saat Reset Sistem)',
           costSnapshot: hppSnapshot,
           createdAt: now,
           quantity: stockVal,
           type: isPositive ? 'IN' : 'OUT',
           referenceType: 'STOCK_ADJUSTMENT',
-          timestamp: now
+          timestamp: now,
         });
       }
 
@@ -1184,18 +1458,15 @@ export class DataResetService {
         }
       }
 
-      // 4. Clear cached diagnostic/seeder localStorage entries
       PerformanceTracker.clearMetrics();
       if (typeof window !== 'undefined') {
         localStorage.removeItem('last_auto_backup');
         localStorage.removeItem('riama_prep_orders_seeded_v1');
       }
 
-      // 5. Clear syncQueue again so no residual ops survive, then log clean reset audit
-      await db.syncQueue.clear();
       await AuditEngine.log({
-        userId,
-        role,
+        userId: actor.userId,
+        role: actor.role,
         deviceId,
         action: 'RESET_ALL_EXCEPT_INVENTORY_AND_PAYROLL',
         module: 'SYSTEM',
@@ -1204,8 +1475,9 @@ export class DataResetService {
           cloudDeleted,
           preservedProducts: preservedProductsList.length,
           preservedPayrolls: preservedPayrollsCount,
-          rebaselinedStockMovements: baselineMovements.length
-        }
+          rebaselinedStockMovements: baselineMovements.length,
+          cloudErrorsCount: cloudErrors.length,
+        },
       });
 
       return {
@@ -1216,11 +1488,11 @@ export class DataResetService {
         preservedProducts: preservedProductsList.length,
         preservedPayrolls: preservedPayrollsCount,
         rebaselinedStockMovements: baselineMovements.length,
-        message: `Reset selesai! ${localDeleted} data lokal & ${cloudDeleted} dokumen Cloud dihapus. ${preservedProductsList.length} Produk Inventory & ${preservedPayrollsCount} data Penggajian Karyawan tetap aman.`
+        cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
+        message: `Reset selesai! ${localDeleted} data lokal & ${cloudDeleted} dokumen Cloud dihapus. ${preservedProductsList.length} Produk Inventory & ${preservedPayrollsCount} data Penggajian Karyawan tetap aman.${cloudErrors.length > 0 ? ` (${cloudErrors.length} koleksi/dokumen gagal dibersihkan di cloud)` : ''}`,
       };
     } finally {
       SyncEngine.start();
     }
   }
 }
-

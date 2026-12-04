@@ -39,6 +39,7 @@ import {
 } from 'lucide-react';
 import { ReceivableService } from '@/core/services/receivable-service';
 import ConfirmModal from '@/app/components/ConfirmModal';
+import { getLocalDateString } from '@/core/utils/date-helper';
 
 interface StaffDebtManagerProps {
   onOpenPaymentModal: (receivable: Receivable) => void;
@@ -46,6 +47,7 @@ interface StaffDebtManagerProps {
 
 export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) {
   const { currentUser } = useAuthStore();
+  const isOwner = currentUser?.role === 'OWNER';
   const { addToast } = useToastStore();
   const deviceId = useDeviceId();
 
@@ -79,7 +81,7 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
   const [formDueDate, setFormDueDate] = useState<string>(() => {
     const d = new Date();
     d.setDate(d.getDate() + 30);
-    return format(d, 'yyyy-MM-dd');
+    return getLocalDateString(d);
   });
   const [formNotes, setFormNotes] = useState('');
   const [formOwnerPin, setFormOwnerPin] = useState('');
@@ -144,16 +146,25 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
          customer.notes?.includes('Kasbon'))
       );
 
-      const isShiftReceivable = r.transactionId.startsWith('SHIFT-') || r.transactionId.startsWith('KASBON-');
+      const isShiftReceivable =
+        Boolean(r.isStaffDebt) ||
+        r.sourceType === 'SHIFT_DISCREPANCY' ||
+        r.sourceType === 'DIRECT_CASH_ADVANCE' ||
+        r.transactionId.startsWith('SHIFT-') ||
+        r.transactionId.startsWith('KASBON-');
 
-      if (isStaffCustomer || isShiftReceivable) {
+      if ((isStaffCustomer || isShiftReceivable) && r.status !== 'VOIDED') {
         let matchedShift: CashierShift | undefined = undefined;
         let matchedUser: User | undefined = undefined;
 
-        // Try to match shift by staffReceivableId or transactionId
+        // Try to match shift by staffReceivableId, shiftId, or transactionId
         if (activeShifts) {
           for (const s of activeShifts) {
-            if (s.staffReceivableId === r.receivableId || (s.shiftId && r.transactionId.includes(s.shiftId.slice(-8).toUpperCase()))) {
+            if (
+              (r.shiftId && s.shiftId === r.shiftId) ||
+              s.staffReceivableId === r.receivableId ||
+              (s.shiftId && r.transactionId.includes(s.shiftId.slice(-8).toUpperCase()))
+            ) {
               matchedShift = s;
               matchedUser = userMap.get(s.userId);
               break;
@@ -171,7 +182,10 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
           }
         }
 
-        const isDiscrepancy = Boolean(matchedShift || r.transactionId.startsWith('SHIFT-'));
+        const isDiscrepancy =
+          r.sourceType === 'SHIFT_DISCREPANCY' ||
+          Boolean(matchedShift) ||
+          r.transactionId.startsWith('SHIFT-');
 
         const enrichedCustomer: Customer = customer || {
           customerId: r.customerId,
@@ -412,6 +426,10 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
 
   // Handle open create modal from an unassigned shift
   const handleAssignShiftDiscrepancy = (shift: any) => {
+    if (!isOwner) {
+      addToast('Hanya Owner yang berwenang membebankan selisih shift ke kasir.', 'error');
+      return;
+    }
     setPrefilledShift(shift);
     setFormSourceType('SHIFT_DISCREPANCY');
     setFormCashierId(shift.userId);
@@ -424,6 +442,10 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
   };
 
   const handleOpenGeneralCreateModal = () => {
+    if (!isOwner) {
+      addToast('Hanya Owner yang berwenang mencatat kasbon kasir.', 'error');
+      return;
+    }
     setPrefilledShift(null);
     setFormSourceType('DIRECT_CASH_ADVANCE');
     setFormCashierId(cashierUsers[0]?.userId || '');
@@ -438,6 +460,10 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
   const handleSubmitCreateKasbon = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUser) return;
+    if (!isOwner) {
+      setFormError('Akses ditolak: Hanya Owner yang berwenang mencatat kasbon kasir.');
+      return;
+    }
     setFormError('');
 
     if (!formCashierId) {
@@ -644,13 +670,15 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
                   </p>
                 )}
 
-                <button
-                  type="button"
-                  onClick={() => handleAssignShiftDiscrepancy(s)}
-                  className="w-full mt-1 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-xs flex items-center justify-center gap-1 transition-all"
-                >
-                  <Plus size={12} /> Bebankan ke Kasir Ini
-                </button>
+                {isOwner && (
+                  <button
+                    type="button"
+                    onClick={() => handleAssignShiftDiscrepancy(s)}
+                    className="w-full mt-1 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shadow-xs flex items-center justify-center gap-1 transition-all"
+                  >
+                    <Plus size={12} /> Bebankan ke Kasir Ini
+                  </button>
+                )}
               </div>
             ))}
           </div>
@@ -737,14 +765,16 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
           </div>
         </div>
 
-        {/* Create Kasbon Action Button */}
-        <button
-          onClick={handleOpenGeneralCreateModal}
-          className="w-full md:w-auto px-4 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-2xl text-xs font-black uppercase tracking-wider shadow-md shadow-rose-200 transition-all flex items-center justify-center gap-2 cursor-pointer"
-        >
-          <Plus size={16} />
-          <span>Catat Kasbon / Bebankan Selisih</span>
-        </button>
+        {/* Create Kasbon Action Button (Owner Only) */}
+        {isOwner && (
+          <button
+            onClick={handleOpenGeneralCreateModal}
+            className="w-full md:w-auto px-4 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-2xl text-xs font-black uppercase tracking-wider shadow-md shadow-rose-200 transition-all flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <Plus size={16} />
+            <span>Catat Kasbon / Bebankan Selisih</span>
+          </button>
+        )}
       </div>
 
       {/* Staff Debt Table */}
@@ -852,7 +882,7 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
 
                       <td className="py-4 px-6 text-center">
                         <div className="flex items-center justify-center gap-1.5">
-                          {!isPaid && (
+                          {!isPaid && isOwner && (
                             <button
                               type="button"
                               onClick={() => {
@@ -1549,7 +1579,7 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
                 )}
               </div>
 
-              {selectedStaffDebt.remainingAmount > 0 && (
+              {selectedStaffDebt.remainingAmount > 0 && isOwner && (
                 <button
                   type="button"
                   onClick={() => {

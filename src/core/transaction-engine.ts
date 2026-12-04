@@ -1,41 +1,230 @@
 import { v4 as uuidv4 } from 'uuid';
 import { db } from './database';
-import { cloudSetDoc, cloudUpdateDoc, cloudDeleteDoc } from './firestore-realtime';
-import type { 
-  Transaction, 
-  TransactionItem, 
-  StockMovement, 
+import { cloudSetDoc, cloudUpdateDoc } from './firestore-realtime';
+import type {
+  Transaction,
+  TransactionItem,
+  StockMovement,
   FinanceEvent,
-  SyncQueueItem,
   Receivable,
-  Customer,
   Product,
-  MoneyStorageId
+  MoneyStorageId,
+  StockMovementType,
+  BusinessConflict,
 } from './types';
 import { addDays } from 'date-fns';
 import { AuditEngine } from './audit-engine';
 import { LoyaltyEngine } from './loyalty-engine';
-import { StockService } from './services/stock-service';
+import { StockService, getMovementDelta, isMovementIn } from './services/stock-service';
 import { ProductService } from './services/product-service';
 import { BundleService } from './services/bundle-service';
 import { StoreStatusService } from './services/store-status-service';
 import { FinanceService } from './services/finance-service';
 import { PerformanceTracker } from './services/performance-tracker';
 import { calculateGajianDueDate } from './utils/gajian-tempo';
+import { assertSessionRole, assertOwnerSession } from './utils/security-guard';
+import { getLocalDateString } from './utils/date-helper';
+
+interface PendingMovementAudit {
+  stockMovementId: string;
+  userId: string;
+  role: string;
+  deviceId: string;
+  productId: string;
+  productName: string;
+  movementType: StockMovementType;
+  qty: number;
+  unit: string;
+  baseQty: number;
+  delta: number;
+  newDerivedStock: number;
+  reason: string;
+}
+
+interface PendingShortageConflict {
+  productId: string;
+  productName: string;
+  currentStock: number;
+  userId: string;
+  deviceId: string;
+  referenceId: string;
+  reason: string;
+}
 
 export class TransactionEngine {
+  /**
+   * Computes derived stock purely from local Dexie stockMovements (transaction-safe).
+   * Call `StockService.getDerivedStock(pid)` before starting `db.transaction` to pre-warm cloud movements.
+   */
+  private static async computeDexieDerivedStock(productId: string, fallbackProduct?: Product): Promise<number> {
+    const movements = await db.stockMovements.where('productId').equals(productId).toArray();
+    const seenIds = new Set<string>();
+    const uniqueMovements: StockMovement[] = [];
+    for (const m of movements) {
+      const key =
+        m.stockMovementId ||
+        `${m.referenceId}_${m.movementType}_${m.clientTimestamp || m.timestamp || ''}`;
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      uniqueMovements.push(m);
+    }
+
+    if (uniqueMovements.length === 0) {
+      const product = fallbackProduct || (await db.products.get(productId));
+      const cachedStock = Number(product?.stock || 0);
+      if (product && product.productType !== 'BUNDLE' && cachedStock > 0) {
+        return Number(cachedStock.toFixed(4));
+      }
+      return 0;
+    }
+
+    let derived = 0;
+    for (const m of uniqueMovements) {
+      if (m.movementType) {
+        derived += getMovementDelta(m);
+      } else if (m.quantity !== undefined) {
+        derived += m.quantity;
+      }
+    }
+    return Number(derived.toFixed(4));
+  }
+
+  /**
+   * Writes a StockMovement and updates derived Product.stock purely via Dexie + syncQueue
+   * so it executes safely inside `db.transaction`. Collects audit data for post-commit logging.
+   */
+  private static async writeStockMovementInTx(params: {
+    product: Product;
+    movementType: StockMovementType;
+    qty: number;
+    unit: string;
+    baseQty: number;
+    referenceId: string;
+    transactionId: string;
+    segmentId: string;
+    reason: string;
+    costSnapshot?: number;
+    userId: string;
+    role: string;
+    deviceId: string;
+    timestamp: string;
+    pendingAudits: PendingMovementAudit[];
+  }): Promise<number> {
+    const { product } = params;
+    const unit = (params.unit || product.baseUnit || 'PCS').trim().toUpperCase();
+    const baseQty = Math.abs(params.baseQty);
+    const movementDelta = getMovementDelta({ movementType: params.movementType, baseQty });
+    const isDirectionIn = isMovementIn(params.movementType);
+
+    let resolvedCost = params.costSnapshot;
+    if (resolvedCost === undefined) {
+      const costDoc = await db.productCosts.get(product.productId);
+      resolvedCost = costDoc?.hpp ?? product.hpp ?? 0;
+    }
+
+    const stockMovementId = uuidv4();
+    const movement: StockMovement = {
+      stockMovementId,
+      productId: product.productId,
+      referenceId: params.referenceId,
+      transactionId: params.transactionId,
+      movementType: params.movementType,
+      qty: Math.abs(params.qty),
+      unit,
+      baseQty,
+      segmentId: params.segmentId,
+      clientTimestamp: params.timestamp,
+      serverTimestamp: null,
+      deviceId: params.deviceId,
+      userId: params.userId,
+      reason: params.reason,
+      costSnapshot: resolvedCost,
+      createdAt: params.timestamp,
+      quantity: movementDelta,
+      type: isDirectionIn ? 'IN' : 'OUT',
+      referenceType: 'TRANSACTION',
+      timestamp: params.timestamp,
+    };
+
+    await cloudSetDoc('stockMovements', stockMovementId, movement);
+    const derivedStock = await this.computeDexieDerivedStock(product.productId, product);
+    await cloudUpdateDoc('products', product.productId, {
+      stock: derivedStock,
+      updatedAt: params.timestamp,
+    });
+
+    params.pendingAudits.push({
+      stockMovementId,
+      userId: params.userId,
+      role: params.role,
+      deviceId: params.deviceId,
+      productId: product.productId,
+      productName: product.name,
+      movementType: params.movementType,
+      qty: Math.abs(params.qty),
+      unit,
+      baseQty,
+      delta: movementDelta,
+      newDerivedStock: derivedStock,
+      reason: params.reason,
+    });
+
+    return derivedStock;
+  }
+
+  private static async writeShortageConflictInTx(params: PendingShortageConflict): Promise<void> {
+    const isExcessive = Math.abs(params.currentStock) >= 10;
+    const conflictId = `conf_stock_${uuidv4().slice(0, 8)}`;
+    const timestamp = new Date().toISOString();
+
+    const conflict: BusinessConflict = {
+      conflictId,
+      type: 'STOCK_PENDING_REVIEW',
+      entityType: 'products',
+      entityId: params.productId,
+      deviceId: params.deviceId,
+      userId: params.userId,
+      timestamp,
+      details: {
+        productName: params.productName,
+        currentDerivedStock: params.currentStock,
+        referenceId: params.referenceId,
+        reason: params.reason,
+        isExcessive,
+        requiresOwnerApproval: isExcessive,
+      },
+      status: 'PENDING',
+    };
+
+    await cloudSetDoc('conflicts', conflictId, conflict);
+    const notifId = `NOTIF_SHORTAGE_${params.productId}_${Date.now()}`;
+    await cloudSetDoc('notifications', notifId, {
+      notificationId: notifId,
+      severity: isExcessive ? 'URGENT' : 'WARNING',
+      referenceId: conflictId,
+      message: `Review Stok! Produk ${params.productName} memiliki shortage stok (${params.currentStock}). ${
+        isExcessive
+          ? 'Shortage berlebih memerlukan audit dan persetujuan Owner.'
+          : 'Segera lakukan opname atau penerimaan barang.'
+      }`,
+      isRead: false,
+      createdAt: timestamp,
+    });
+  }
+
   static async createSale(params: {
     cashierId: string;
     deviceId: string;
     shiftId: string;
     customerId?: string;
     items: TransactionItem[];
-    discount: number; 
+    discount: number;
     paymentMethodId: string;
     moneyStorageId: MoneyStorageId;
     type: 'SALE' | 'GAJIAN';
     allowInsufficientStock?: boolean;
     allowStoreClosedOverride?: boolean;
+    overrideAuthorizedBy?: string;
     partialPayment?: {
       paidCashAmount: number;
       remainingDebtAmount: number;
@@ -44,25 +233,148 @@ export class TransactionEngine {
     gajianDueDate?: string;
   }): Promise<string> {
     const startTime = performance.now();
-    // Check Store Status (Requirement 8)
-    // "Ketika TUTUP: Kasir tidak dapat membuat transaksi normal baru. Owner dapat melakukan tindakan tertentu sesuai permission."
-    const isStoreOpen = await StoreStatusService.isStoreOpen();
-    if (!isStoreOpen && !params.allowStoreClosedOverride) {
-      const cashierUser = await db.users.get(params.cashierId);
-      const isOwner = cashierUser?.role === 'OWNER';
-      if (!isOwner) {
-        throw new Error('STORE_CLOSED: Toko sedang TUTUP. Kasir tidak dapat membuat transaksi baru. Hubungi Owner untuk membuka toko.');
+
+    // 1. Server-style RBAC & Session verification
+    const actor = await assertSessionRole(['OWNER', 'MANAGER', 'KASIR'], params.cashierId);
+
+    let hasOwnerOverride = actor.role === 'OWNER';
+    if (!hasOwnerOverride && params.overrideAuthorizedBy) {
+      const overrideUser = await db.users.get(params.overrideAuthorizedBy);
+      if (overrideUser && overrideUser.status === 'ACTIVE' && overrideUser.role === 'OWNER') {
+        hasOwnerOverride = true;
       }
     }
-    const transactionId = uuidv4();
-    const timestamp = new Date().toISOString();
-    
-    // Validate items and resolve bundle HPP/component snapshots at finalization
+
+    // 2. Store Status Check (Kasir cannot sell when TUTUP)
+    const isStoreOpen = await StoreStatusService.isStoreOpen();
+    if (!isStoreOpen && actor.role !== 'OWNER') {
+      throw new Error(
+        'STORE_CLOSED: Toko sedang TUTUP. Kasir tidak dapat membuat transaksi baru. Hubungi Owner untuk membuka toko.'
+      );
+    }
+
+    // 3. Validate Shift State
+    if (params.shiftId === 'OWNER-DIRECT') {
+      if (actor.role !== 'OWNER') {
+        throw new Error('Hanya Owner yang dapat memproses transaksi tanpa sesi shift kasir.');
+      }
+    } else {
+      const shift = await db.shifts.get(params.shiftId);
+      if (!shift || shift.status !== 'OPEN') {
+        throw new Error('Shift kasir tidak valid atau sudah ditutup. Silakan buka sesi shift baru terlebih dahulu.');
+      }
+    }
+
+    // 4. Block Checkout during Active Stock Opname
+    const activeOpname = await db.stockOpnames
+      .filter((o) => o.status === 'DRAFT' || o.status === 'FINALIZING')
+      .first();
+    if (activeOpname) {
+      throw new Error(
+        `Transaksi ditolak: Sedang ada proses Stock Opname aktif (${activeOpname.opnameId.slice(-6).toUpperCase()}). Selesaikan opname terlebih dahulu agar stok tetap akurat.`
+      );
+    }
+
+    // 5. Cart & Discount Validation
+    if (!params.items || params.items.length === 0) {
+      throw new Error('Keranjang belanja kosong. Tambahkan minimal 1 produk.');
+    }
+
     for (const item of params.items) {
+      if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
+        throw new Error(`Kuantitas tidak valid untuk produk "${item.nameSnapshot}".`);
+      }
+      if (!Number.isFinite(item.unitPrice) || item.unitPrice < 0 || !Number.isFinite(item.subtotal) || item.subtotal < 0) {
+        throw new Error(`Harga tidak valid untuk produk "${item.nameSnapshot}".`);
+      }
+    }
+
+    const discount = Number(params.discount || 0);
+    if (!Number.isFinite(discount) || discount < 0) {
+      throw new Error('Nominal diskon tidak boleh negatif.');
+    }
+
+    const subtotal = params.items.reduce((acc, item) => acc + item.subtotal, 0);
+    if (discount > subtotal) {
+      throw new Error(`Diskon (Rp ${discount.toLocaleString()}) tidak boleh melebihi subtotal belanja (Rp ${subtotal.toLocaleString()}).`);
+    }
+    const total = subtotal - discount;
+
+    // 6. Customer, Partial Payment & Credit Limit Validation
+    if (params.type === 'GAJIAN' || params.partialPayment) {
+      if (!params.customerId) {
+        throw new Error('Pelanggan wajib dipilih untuk transaksi Gajian / Pembayaran Sebagian (Piutang).');
+      }
+      const customer = await db.customers.get(params.customerId);
+      if (!customer || customer.status !== 'ACTIVE') {
+        throw new Error('Data pelanggan tidak ditemukan atau sudah tidak aktif.');
+      }
+
+      if (params.partialPayment) {
+        const paidCash = Number(params.partialPayment.paidCashAmount);
+        const remDebt = Number(params.partialPayment.remainingDebtAmount);
+        if (!Number.isFinite(paidCash) || paidCash < 0 || !Number.isFinite(remDebt) || remDebt <= 0) {
+          throw new Error('Nominal pembayaran tunai sebagian (DP) dan sisa piutang tidak valid.');
+        }
+        if (Math.abs(paidCash + remDebt - total) > 1) {
+          throw new Error('Jumlah pembayaran DP ditambah sisa piutang harus sama dengan total transaksi.');
+        }
+      }
+
+      const activeDebts = await db.receivables
+        .where('customerId')
+        .equals(customer.customerId)
+        .filter((r) => r.remainingAmount > 0 && r.status !== 'VOIDED')
+        .toArray();
+      const currentDebt = activeDebts.reduce((s, r) => s + Number(r.remainingAmount || 0), 0);
+      const addedDebt = params.partialPayment ? params.partialPayment.remainingDebtAmount : total;
+
+      if ((customer.creditLimit <= 0 || currentDebt + addedDebt > customer.creditLimit) && !hasOwnerOverride) {
+        throw new Error(
+          `Limit kredit pelanggan "${customer.name}" (Limit: Rp ${customer.creditLimit.toLocaleString()}, Hutang saat ini: Rp ${currentDebt.toLocaleString()}) tidak mencukupi. Diperlukan otorisasi Owner.`
+        );
+      }
+    }
+
+    // 7. Pre-warm Cloud stockMovements before entering Dexie transaction
+    const productIdsToWarm = new Set<string>();
+    for (const item of params.items) {
+      if (item.isConsignment) continue;
+      const p = await db.products.get(item.productId);
+      if (!p) continue;
+      if (p.productType === 'BUNDLE') {
+        const bundle = await db.bundles.get(item.productId);
+        if (bundle) {
+          for (const c of bundle.components) {
+            const cid = c.componentProductId || c.productId;
+            if (cid) productIdsToWarm.add(cid);
+          }
+        }
+      } else {
+        productIdsToWarm.add(p.productId);
+      }
+    }
+    for (const pid of productIdsToWarm) {
+      await StockService.getDerivedStock(pid);
+    }
+
+    // 8. Validate items, consignment stock, bundles, and snapshot HPP
+    const effectiveAllowShortage = Boolean(params.allowInsufficientStock) && (hasOwnerOverride || actor.role === 'MANAGER');
+    const resolvedItems: TransactionItem[] = params.items.map((item) => ({ ...item }));
+
+    for (const item of resolvedItems) {
       if (item.isConsignment) {
         const ci = await db.consignmentItems.get(item.productId);
         if (!ci) {
           throw new Error(`Barang titipan dengan ID ${item.productId} tidak ditemukan.`);
+        }
+        if (ci.status !== 'ACTIVE') {
+          throw new Error(`Barang titipan "${ci.name}" sudah tidak aktif.`);
+        }
+        if (ci.currentStock < item.quantity && !effectiveAllowShortage) {
+          throw new Error(
+            `Stok titipan "${ci.name}" tidak mencukupi (Sisa: ${ci.currentStock}, Diminta: ${item.quantity}).`
+          );
         }
         item.hppSnapshot = ci.costPrice;
         item.isConsignment = true;
@@ -70,13 +382,18 @@ export class TransactionEngine {
       }
 
       const product = await db.products.get(item.productId);
-      if (!product) continue;
+      if (!product) {
+        throw new Error(`Produk "${item.nameSnapshot}" tidak ditemukan di database.`);
+      }
+      if (product.status !== 'ACTIVE') {
+        throw new Error(`Produk "${product.name}" berstatus NONAKTIF dan tidak dapat dijual.`);
+      }
 
       if (product.productType === 'BUNDLE') {
         const bundleValidation = await BundleService.validateBundleForSale(
           item.productId,
           item.quantity,
-          !!params.allowInsufficientStock
+          effectiveAllowShortage
         );
         if (!bundleValidation.valid) {
           throw new Error(bundleValidation.error || `Validasi paket ${product.name} gagal.`);
@@ -88,10 +405,7 @@ export class TransactionEngine {
           item.quantity
         );
       } else {
-        const stockValidation = await StockService.validateSaleItems(
-          [item],
-          !!params.allowInsufficientStock
-        );
+        const stockValidation = await StockService.validateSaleItems([item], effectiveAllowShortage);
         if (!stockValidation.valid) {
           throw new Error(stockValidation.error || 'Stok tidak mencukupi untuk item penjualan.');
         }
@@ -100,9 +414,10 @@ export class TransactionEngine {
         item.hppSnapshot = ProductService.calculateUnitHpp(product, item.unit, baseHpp);
       }
     }
-    
-    const subtotal = params.items.reduce((acc, item) => acc + item.subtotal, 0);
-    const total = subtotal - params.discount;
+
+    const transactionId = uuidv4();
+    const timestamp = new Date().toISOString();
+    const localDate = getLocalDateString(new Date(timestamp));
 
     const transaction: Transaction = {
       transactionId,
@@ -110,234 +425,310 @@ export class TransactionEngine {
       type: params.type,
       status: 'COMPLETED',
       customerId: params.customerId,
-      cashierId: params.cashierId,
+      cashierId: actor.userId,
       deviceId: params.deviceId,
       shiftId: params.shiftId,
-      items: params.items,
+      items: resolvedItems,
       subtotal,
-      discount: params.discount,
+      discount,
       total,
       paymentMethodId: params.paymentMethodId,
       moneyStorageId: params.moneyStorageId,
-      loyaltyPointsEarned: 0, // Calculated below
+      loyaltyPointsEarned: 0,
       clientTimestamp: timestamp,
-      paidAmount: params.partialPayment ? params.partialPayment.paidCashAmount : total,
-      remainingDebtAmount: params.partialPayment ? params.partialPayment.remainingDebtAmount : (params.type === 'GAJIAN' ? total : 0),
+      paidAmount: params.partialPayment ? params.partialPayment.paidCashAmount : (params.type === 'GAJIAN' ? 0 : total),
+      remainingDebtAmount: params.partialPayment
+        ? params.partialPayment.remainingDebtAmount
+        : params.type === 'GAJIAN'
+        ? total
+        : 0,
     };
 
-    // 1. Calculate Loyalty Points based on transaction total
+    // Pre-calculate loyalty points before entering transaction (reads settings)
     if ((params.type === 'SALE' || params.type === 'GAJIAN') && params.customerId) {
       transaction.loyaltyPointsEarned = await LoyaltyEngine.calculatePoints(transaction);
     }
 
-    // 3. Persist Transaction
-    await cloudSetDoc('transactions', transactionId, transaction);
+    const pendingMovementAudits: PendingMovementAudit[] = [];
 
-    // 4. Handle Stock Movements & Audit
-    for (const item of params.items) {
-      if (item.isConsignment) {
-        // Handle Consignment Item Sale
-        const ci = await db.consignmentItems.get(item.productId);
-        if (ci) {
-          const updatedStock = Math.max(0, ci.currentStock - item.quantity);
-          const updatedSold = (ci.totalSold || 0) + item.quantity;
-          await cloudUpdateDoc('consignmentItems', ci.id, {
-            currentStock: updatedStock,
-            totalSold: updatedSold,
-            updatedAt: new Date().toISOString()
-          });
-          
-          // We can also record a stock movement for audit, but consignment usually tracks separately.
-          // For now, we follow the primary source of truth which is consignmentItems.
-        }
-        continue;
-      }
-
-      const product = await db.products.get(item.productId);
-      if (!product) continue;
-
-      if (product.productType === 'BUNDLE' && item.bundleComponentsSnapshot) {
-        // Bundle does NOT have physical stock itself.
-        // Selling bundle reduces component stock!
-        for (const comp of item.bundleComponentsSnapshot) {
-          const compProduct = await db.products.get(comp.componentProductId);
-          await StockService.recordMovement({
-            productId: comp.componentProductId,
-            movementType: 'BUNDLE_COMPONENT_OUT',
-            qty: comp.totalQty,
-            unit: comp.unit,
-            baseQty: comp.totalQty,
-            referenceId: transactionId,
-            transactionId,
-            segmentId: compProduct?.productType === 'FISH' ? 'IKAN' : 'WARUNG',
-            reason: `Komponen Paket ${product.name} (${item.quantity}x)`,
-            costSnapshot: comp.wacSnapshot,
-            userId: params.cashierId,
-            deviceId: params.deviceId,
-            timestamp
-          });
-
-          // Check if shortage occurred with Owner override
-          const compStock = await StockService.getDerivedStock(comp.componentProductId);
-          if (compStock < 0) {
-            await StockService.flagStockShortageConflict({
-              productId: comp.componentProductId,
-              productName: comp.nameSnapshot,
-              currentStock: compStock,
-              userId: params.cashierId,
-              deviceId: params.deviceId,
-              referenceId: transactionId,
-              reason: `Penjualan paket ${product.name} dengan Owner Override menyebabkan shortage komponen ${comp.nameSnapshot} (${compStock} ${comp.unit}).`
+    // 9. Atomic Dexie Transaction for all financial, stock, receivable & loyalty records
+    await db.transaction(
+      'rw',
+      [
+        db.transactions,
+        db.stockMovements,
+        db.products,
+        db.productCosts,
+        db.consignmentItems,
+        db.receivables,
+        db.receivablePayments,
+        db.financeEvents,
+        db.loyaltyEvents,
+        db.customers,
+        db.conflicts,
+        db.notifications,
+        db.syncQueue,
+      ],
+      async () => {
+        // Re-verify stock atomically inside tx
+        for (const item of resolvedItems) {
+          if (item.isConsignment) {
+            const ci = await db.consignmentItems.get(item.productId);
+            if (!ci || ci.status !== 'ACTIVE') {
+              throw new Error(`Barang titipan "${item.nameSnapshot}" tidak aktif atau tidak ditemukan.`);
+            }
+            if (ci.currentStock < item.quantity) {
+              throw new Error(`Stok titipan "${ci.name}" tidak mencukupi (Sisa: ${ci.currentStock}).`);
+            }
+            await cloudUpdateDoc('consignmentItems', ci.id, {
+              currentStock: Number((ci.currentStock - item.quantity).toFixed(4)),
+              totalSold: Number(((ci.totalSold || 0) + item.quantity).toFixed(4)),
+              updatedAt: timestamp,
             });
+            continue;
+          }
+
+          const product = await db.products.get(item.productId);
+          if (!product) continue;
+
+          if (product.productType === 'BUNDLE' && item.bundleComponentsSnapshot) {
+            for (const comp of item.bundleComponentsSnapshot) {
+              const compProduct = await db.products.get(comp.componentProductId);
+              if (!compProduct) continue;
+
+              const compDerivedBefore = await this.computeDexieDerivedStock(comp.componentProductId, compProduct);
+              if (compDerivedBefore < comp.totalQty && !effectiveAllowShortage) {
+                throw new Error(
+                  `Stok komponen paket "${comp.nameSnapshot}" tidak mencukupi (Sisa: ${compDerivedBefore}, Diminta: ${comp.totalQty}).`
+                );
+              }
+
+              const compStock = await this.writeStockMovementInTx({
+                product: compProduct,
+                movementType: 'BUNDLE_COMPONENT_OUT',
+                qty: comp.totalQty,
+                unit: comp.unit,
+                baseQty: comp.totalQty,
+                referenceId: transactionId,
+                transactionId,
+                segmentId:
+                  compProduct.productType === 'FRUIT'
+                    ? 'BUAH'
+                    : compProduct.productType === 'FISH'
+                    ? 'IKAN'
+                    : 'WARUNG',
+                reason: `Komponen Paket ${product.name} (${item.quantity}x)`,
+                costSnapshot: comp.wacSnapshot,
+                userId: actor.userId,
+                role: actor.role,
+                deviceId: params.deviceId,
+                timestamp,
+                pendingAudits: pendingMovementAudits,
+              });
+
+              if (compStock < 0) {
+                await this.writeShortageConflictInTx({
+                  productId: comp.componentProductId,
+                  productName: comp.nameSnapshot,
+                  currentStock: compStock,
+                  userId: actor.userId,
+                  deviceId: params.deviceId,
+                  referenceId: transactionId,
+                  reason: `Penjualan paket ${product.name} dengan Owner Override menyebabkan shortage komponen ${comp.nameSnapshot} (${compStock} ${comp.unit}).`,
+                });
+              }
+            }
+          } else {
+            const { baseQty } = ProductService.convertToBaseUnit(product, item.quantity, item.unit);
+            const derivedBefore = await this.computeDexieDerivedStock(product.productId, product);
+            if (derivedBefore < baseQty && !effectiveAllowShortage) {
+              throw new Error(
+                `Stok "${product.name}" tidak mencukupi (Sisa: ${derivedBefore} ${product.baseUnit}, Diminta: ${baseQty} ${product.baseUnit}).`
+              );
+            }
+
+            const costDoc = await db.productCosts.get(product.productId);
+            const derivedStock = await this.writeStockMovementInTx({
+              product,
+              movementType: 'SALE_OUT',
+              qty: item.quantity,
+              unit: item.unit,
+              baseQty,
+              referenceId: transactionId,
+              transactionId,
+              segmentId:
+                product.productType === 'FRUIT' || params.moneyStorageId === 'BUAH'
+                  ? 'BUAH'
+                  : params.moneyStorageId === 'IKAN'
+                  ? 'IKAN'
+                  : 'WARUNG',
+              reason: 'SALE_OUT',
+              costSnapshot: costDoc?.hpp ?? product.hpp,
+              userId: actor.userId,
+              role: actor.role,
+              deviceId: params.deviceId,
+              timestamp,
+              pendingAudits: pendingMovementAudits,
+            });
+
+            if (derivedStock < 0) {
+              await this.writeShortageConflictInTx({
+                productId: product.productId,
+                productName: product.name,
+                currentStock: derivedStock,
+                userId: actor.userId,
+                deviceId: params.deviceId,
+                referenceId: transactionId,
+                reason: `Penjualan kasir (${transaction.receiptNumber}) menyebabkan stok negatif: ${derivedStock} ${product.baseUnit}`,
+              });
+            }
           }
         }
-      } else {
-        // Physical product: auto-convert display unit (e.g. BUNGKUS) to base unit (e.g. BATANG)
-        const { baseQty } = ProductService.convertToBaseUnit(product, item.quantity, item.unit);
 
-        // Record Stock Movement via StockService (derives stock balance, never direct edit)
-        await StockService.recordMovement({
-          productId: item.productId,
-          movementType: 'SALE_OUT',
-          qty: item.quantity,
-          unit: item.unit,
-          baseQty,
-          referenceId: transactionId,
-          transactionId,
-          segmentId: (product.productType === 'FRUIT' || params.moneyStorageId === 'BUAH') ? 'BUAH' : (params.moneyStorageId === 'IKAN' ? 'IKAN' : 'WARUNG'),
-          reason: 'SALE_OUT',
-          costSnapshot: (await db.productCosts.get(item.productId))?.hpp ?? product.hpp,
-          userId: params.cashierId,
-          deviceId: params.deviceId,
-          timestamp
-        });
+        // Finance & Receivables
+        if (params.partialPayment && params.customerId) {
+          const customer = await db.customers.get(params.customerId);
+          const receivableId = uuidv4();
+          const dueDate =
+            params.partialPayment.dueDate ||
+            addDays(new Date(), customer?.defaultDueDateDays || 30).toISOString();
 
-        // Check if override resulted in negative stock shortage -> flag for review
-        const derivedStock = await StockService.getDerivedStock(item.productId);
-        if (derivedStock < 0) {
-          await StockService.flagStockShortageConflict({
-            productId: item.productId,
-            productName: product.name,
-            currentStock: derivedStock,
-            userId: params.cashierId,
-            deviceId: params.deviceId,
+          const receivable: Receivable = {
+            receivableId,
+            transactionId,
+            customerId: params.customerId,
+            totalAmount: total,
+            paidAmount: params.partialPayment.paidCashAmount,
+            remainingAmount: params.partialPayment.remainingDebtAmount,
+            dueDate,
+            status: params.partialPayment.paidCashAmount > 0 ? 'PARTIAL' : 'OPEN',
+            sourceType: 'POS_SALE',
+            shiftId: params.shiftId,
+            createdAt: timestamp,
+          };
+          await cloudSetDoc('receivables', receivableId, receivable);
+          transaction.receivableId = receivableId;
+
+          let dpFinanceEventId: string | undefined;
+          if (params.partialPayment.paidCashAmount > 0) {
+            dpFinanceEventId = uuidv4();
+            const financeEvent: FinanceEvent = {
+              financeEventId: dpFinanceEventId,
+              amount: params.partialPayment.paidCashAmount,
+              storageId: params.moneyStorageId,
+              direction: 'IN',
+              referenceId: transactionId,
+              referenceType: 'TRANSACTION',
+              description: `Pembayaran sebagian tunai (DP) Nota #${transaction.receiptNumber} - Pelanggan: ${
+                customer?.name || 'Pelanggan'
+              } (Sisa Piutang: Rp ${params.partialPayment.remainingDebtAmount.toLocaleString()})`,
+              userId: actor.userId,
+              deviceId: params.deviceId,
+              shiftId: params.shiftId,
+              timestamp,
+            };
+            await cloudSetDoc('financeEvents', dpFinanceEventId, financeEvent);
+
+            const paymentId = uuidv4();
+            await cloudSetDoc('receivablePayments', paymentId, {
+              paymentId,
+              receivableId,
+              amount: params.partialPayment.paidCashAmount,
+              paymentMethodId: params.paymentMethodId,
+              moneyStorageId: params.moneyStorageId,
+              userId: actor.userId,
+              deviceId: params.deviceId,
+              shiftId: params.shiftId,
+              financeEventId: dpFinanceEventId,
+              timestamp,
+              paymentDate: localDate,
+              notes: `Pembayaran tunai awal (DP) saat transaksi POS #${transaction.receiptNumber}`,
+            });
+          }
+        } else if (params.type === 'GAJIAN' && params.customerId) {
+          const customer = await db.customers.get(params.customerId);
+          const receivableId = uuidv4();
+          const dueDate =
+            params.gajianDueDate ||
+            calculateGajianDueDate(
+              customer?.gajianTempoType || 'TANGGAL_6_7',
+              customer?.gajianDate || 7,
+              new Date(timestamp)
+            ).toISOString();
+
+          const receivable: Receivable = {
+            receivableId,
+            transactionId,
+            customerId: params.customerId,
+            totalAmount: total,
+            paidAmount: 0,
+            remainingAmount: total,
+            dueDate,
+            status: 'OPEN',
+            sourceType: 'GAJIAN',
+            shiftId: params.shiftId,
+            createdAt: timestamp,
+          };
+          await cloudSetDoc('receivables', receivableId, receivable);
+          transaction.receivableId = receivableId;
+        } else if (total > 0) {
+          const financeEventId = uuidv4();
+          const financeEvent: FinanceEvent = {
+            financeEventId,
+            amount: total,
+            storageId: params.moneyStorageId,
+            direction: 'IN',
             referenceId: transactionId,
-            reason: `Penjualan kasir (${transaction.receiptNumber}) menyebabkan stok negatif: ${derivedStock} ${product.baseUnit}`
-          });
+            referenceType: 'TRANSACTION',
+            description: `Penjualan POS #${transaction.receiptNumber} (${params.paymentMethodId})`,
+            userId: actor.userId,
+            deviceId: params.deviceId,
+            shiftId: params.shiftId,
+            timestamp,
+          };
+          await cloudSetDoc('financeEvents', financeEventId, financeEvent);
+        }
+
+        await cloudSetDoc('transactions', transactionId, transaction);
+
+        if (transaction.loyaltyPointsEarned > 0 && params.customerId) {
+          await LoyaltyEngine.recordEarnEvent(params.customerId, transaction.loyaltyPointsEarned, transactionId);
         }
       }
+    );
+
+    // 10. Post-commit Audit Logs (uses crypto.subtle, outside Dexie tx)
+    for (const a of pendingMovementAudits) {
+      await AuditEngine.log({
+        userId: a.userId,
+        role: a.role,
+        deviceId: a.deviceId,
+        action: `STOCK_MOVEMENT_${a.movementType}`,
+        module: 'INVENTORY',
+        referenceId: a.stockMovementId,
+        after: {
+          productId: a.productId,
+          productName: a.productName,
+          movementType: a.movementType,
+          qty: a.qty,
+          unit: a.unit,
+          baseQty: a.baseQty,
+          delta: a.delta,
+          newDerivedStock: a.newDerivedStock,
+          reason: a.reason,
+        },
+      });
     }
 
-    // 5. Handle Finance & Receivables (PRD 14, 27)
-    if (params.partialPayment && params.customerId) {
-      // PARTIAL CASH PAYMENT + SISA PIUTANG (DP / Bayar Sebagian)
-      const customer = await db.customers.get(params.customerId);
-      const receivableId = uuidv4();
-      const dueDate = params.partialPayment.dueDate || addDays(new Date(), customer?.defaultDueDateDays || 30).toISOString();
-
-      const receivable: Receivable = {
-        receivableId,
-        transactionId,
-        customerId: params.customerId,
-        totalAmount: total,
-        paidAmount: params.partialPayment.paidCashAmount,
-        remainingAmount: params.partialPayment.remainingDebtAmount,
-        dueDate,
-        status: 'PARTIAL',
-        createdAt: timestamp
-      };
-      await cloudSetDoc('receivables', receivableId, receivable);
-
-      // Log the initial DP payment record
-      const paymentId = uuidv4();
-      const payment = {
-        paymentId,
-        receivableId,
-        amount: params.partialPayment.paidCashAmount,
-        paymentMethodId: params.paymentMethodId,
-        moneyStorageId: params.moneyStorageId,
-        userId: params.cashierId,
-        timestamp,
-        paymentDate: timestamp.slice(0, 10),
-        notes: `Pembayaran tunai awal (DP) saat transaksi POS #${transaction.receiptNumber}`
-      };
-      await cloudSetDoc('receivablePayments', paymentId, payment);
-
-      // Finance event for the physical cash actually received
-      if (params.partialPayment.paidCashAmount > 0) {
-        const financeEventId = uuidv4();
-        const financeEvent: FinanceEvent = {
-          financeEventId,
-          amount: params.partialPayment.paidCashAmount,
-          storageId: params.moneyStorageId,
-          direction: 'IN',
-          referenceId: transactionId,
-          referenceType: 'TRANSACTION',
-          description: `Pembayaran sebagian tunai (DP) Nota #${transaction.receiptNumber} - Pelanggan: ${customer?.name || 'Pelanggan'} (Sisa Piutang: Rp ${params.partialPayment.remainingDebtAmount.toLocaleString()})`,
-          userId: params.cashierId,
-          deviceId: params.deviceId,
-          timestamp
-        };
-        await cloudSetDoc('financeEvents', financeEventId, financeEvent);
-      }
-
-      await cloudUpdateDoc('transactions', transactionId, { receivableId });
-    } else if (params.type === 'GAJIAN' && params.customerId) {
-      const customer = await db.customers.get(params.customerId);
-      const receivableId = uuidv4();
-      const dueDate = params.gajianDueDate || calculateGajianDueDate(
-        customer?.gajianTempoType || 'TANGGAL_6_7',
-        customer?.gajianDate || 7,
-        new Date(timestamp)
-      ).toISOString();
-      
-      const receivable: Receivable = {
-        receivableId,
-        transactionId,
-        customerId: params.customerId,
-        totalAmount: total,
-        paidAmount: 0,
-        remainingAmount: total,
-        dueDate,
-        status: 'OPEN',
-        createdAt: timestamp
-      };
-      await cloudSetDoc('receivables', receivableId, receivable);
-      await cloudUpdateDoc('transactions', transactionId, { receivableId });
-    } else {
-      const financeEventId = uuidv4();
-      const financeEvent: FinanceEvent = {
-        financeEventId,
-        amount: total,
-        storageId: params.moneyStorageId,
-        direction: 'IN',
-        referenceId: transactionId,
-        referenceType: 'TRANSACTION',
-        userId: params.cashierId,
-        deviceId: params.deviceId,
-        timestamp
-      };
-      await cloudSetDoc('financeEvents', financeEventId, financeEvent);
-    }
-
-    // 6. Update Customer Loyalty & Audit
-    if (transaction.loyaltyPointsEarned > 0 && params.customerId) {
-      await LoyaltyEngine.recordEarnEvent(params.customerId, transaction.loyaltyPointsEarned, transactionId);
-    }
-
-    // 7. FINAL LOGGING
     await AuditEngine.log({
-      userId: params.cashierId,
-      role: 'KASIR', 
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'CREATE_TRANSACTION',
       module: 'POS',
       referenceId: transactionId,
-      after: transaction
+      after: transaction,
     });
-
-    // Already persisted above
-    // await cloudSetDoc('transactions', transactionId, transaction);
 
     const durationMs = Math.round(performance.now() - startTime);
     PerformanceTracker.recordTransactionMetric({
@@ -345,17 +736,15 @@ export class TransactionEngine {
       receiptNumber: transaction.receiptNumber,
       type: params.type,
       durationMs,
-      itemCount: params.items.reduce((sum, item) => sum + (item.quantity || 1), 0),
-      timestamp
+      itemCount: resolvedItems.reduce((sum, item) => sum + (item.quantity || 1), 0),
+      timestamp,
     });
 
     return transactionId;
   }
 
   /**
-   * Mengubah / mengoreksi transaksi tunai yang sudah terlanjur selesai menjadi pembayaran sebagian,
-   * di mana uang fisik yang benar-benar diterima disesuaikan ke kas laci, dan sisanya dicatat otomatis
-   * sebagai piutang (utang pelanggan).
+   * Mengubah / mengoreksi transaksi tunai yang sudah terlanjur selesai menjadi pembayaran sebagian (OWNER ONLY).
    */
   static async convertToPartialPaymentWithReceivable(params: {
     transactionId: string;
@@ -367,117 +756,142 @@ export class TransactionEngine {
     role: string;
     deviceId: string;
   }): Promise<{ receivableId: string; remainingDebt: number; receiptNumber: string }> {
+    const actor = await assertOwnerSession(
+      params.userId,
+      'Akses ditolak: Hanya Owner yang dapat mengoreksi transaksi menjadi piutang.'
+    );
+
     const tx = await db.transactions.get(params.transactionId);
     if (!tx) {
       throw new Error('Data transaksi tidak ditemukan.');
     }
-
-    if (params.actualPaidAmount < 0) {
-      throw new Error('Nominal uang yang diterima tidak boleh minus (negatif).');
+    if (tx.status !== 'COMPLETED' || tx.type === 'RETURN' || tx.type === 'VOID') {
+      throw new Error('Hanya transaksi penjualan berstatus COMPLETED yang dapat dikonversi ke piutang.');
     }
-
+    if (!Number.isFinite(params.actualPaidAmount) || params.actualPaidAmount < 0) {
+      throw new Error('Nominal uang yang diterima tidak valid.');
+    }
     if (params.actualPaidAmount >= tx.total) {
-      throw new Error(`Nominal uang yang diterima (Rp ${params.actualPaidAmount.toLocaleString()}) harus lebih kecil dari total belanja (Rp ${tx.total.toLocaleString()}) untuk mencatat sisa utang.`);
+      throw new Error(
+        `Nominal uang yang diterima (Rp ${params.actualPaidAmount.toLocaleString()}) harus lebih kecil dari total belanja (Rp ${tx.total.toLocaleString()}) untuk mencatat sisa utang.`
+      );
     }
-
     if (tx.receivableId) {
       throw new Error('Transaksi ini sudah terhubung dengan catatan piutang.');
     }
 
     const customer = await db.customers.get(params.customerId);
-    if (!customer) {
-      throw new Error('Data pelanggan wajib dipilih untuk pencatatan piutang.');
+    if (!customer || customer.status !== 'ACTIVE') {
+      throw new Error('Data pelanggan aktif wajib dipilih untuk pencatatan piutang.');
     }
 
     const remainingDebt = tx.total - params.actualPaidAmount;
     const receivableId = uuidv4();
     const timestamp = new Date().toISOString();
     const dueDate = params.dueDate || addDays(new Date(), customer.defaultDueDateDays || 30).toISOString();
+    const localDate = getLocalDateString(new Date(timestamp));
 
-    // 1. Catat Receivable
-    const receivable: Receivable = {
-      receivableId,
-      transactionId: tx.transactionId,
-      customerId: params.customerId,
-      totalAmount: tx.total,
-      paidAmount: params.actualPaidAmount,
-      remainingAmount: remainingDebt,
-      dueDate,
-      status: params.actualPaidAmount > 0 ? 'PARTIAL' : 'OPEN',
-      createdAt: timestamp
-    };
-    await cloudSetDoc('receivables', receivableId, receivable);
+    await db.transaction(
+      'rw',
+      [db.receivables, db.receivablePayments, db.financeEvents, db.transactions, db.syncQueue],
+      async () => {
+        const receivable: Receivable = {
+          receivableId,
+          transactionId: tx.transactionId,
+          customerId: params.customerId,
+          totalAmount: tx.total,
+          paidAmount: params.actualPaidAmount,
+          remainingAmount: remainingDebt,
+          dueDate,
+          status: params.actualPaidAmount > 0 ? 'PARTIAL' : 'OPEN',
+          sourceType: 'POS_SALE',
+          shiftId: tx.shiftId,
+          createdAt: timestamp,
+        };
+        await cloudSetDoc('receivables', receivableId, receivable);
 
-    // 2. Catat bukti pembayaran DP / cicilan awal
-    if (params.actualPaidAmount > 0) {
-      const paymentId = uuidv4();
-      await cloudSetDoc('receivablePayments', paymentId, {
-        paymentId,
-        receivableId,
-        amount: params.actualPaidAmount,
-        paymentMethodId: tx.paymentMethodId || 'CASH',
-        moneyStorageId: tx.moneyStorageId || 'WARUNG',
-        userId: params.userId,
-        timestamp,
-        paymentDate: timestamp.slice(0, 10),
-        notes: `Pembayaran awal saat transaksi #${tx.receiptNumber} (Disahkan penyesuaian piutang)`
-      });
-    }
+        const existingEvents = await db.financeEvents
+          .where('referenceId')
+          .equals(tx.transactionId)
+          .filter((fe) => fe.referenceType === 'TRANSACTION' && fe.direction === 'IN')
+          .toArray();
 
-    // 3. Sesuaikan Finance Event
-    const existingEvents = await db.financeEvents
-      .where('referenceId')
-      .equals(tx.transactionId)
-      .toArray();
+        let linkedFinanceEventId: string | undefined;
 
-    if (existingEvents.length > 0) {
-      const firstEvt = existingEvents[0];
-      await cloudUpdateDoc('financeEvents', firstEvt.financeEventId, {
-        amount: params.actualPaidAmount,
-        description: `Penyesuaian Tunai Diterima: Rp ${params.actualPaidAmount.toLocaleString()} (Nota #${tx.receiptNumber}, Sisa Rp ${remainingDebt.toLocaleString()} jadi Piutang ${customer.name})`
-      });
-    } else {
-      const financeEventId = uuidv4();
-      await cloudSetDoc('financeEvents', financeEventId, {
-        financeEventId,
-        amount: params.actualPaidAmount,
-        storageId: tx.moneyStorageId || 'WARUNG',
-        direction: 'IN',
-        referenceId: tx.transactionId,
-        referenceType: 'TRANSACTION',
-        description: `Penyesuaian Tunai Diterima Nota #${tx.receiptNumber} (${customer.name})`,
-        userId: params.userId,
-        deviceId: params.deviceId,
-        timestamp
-      });
-    }
+        if (existingEvents.length > 0) {
+          const firstEvt = existingEvents[0];
+          linkedFinanceEventId = firstEvt.financeEventId;
+          await cloudUpdateDoc('financeEvents', firstEvt.financeEventId, {
+            amount: params.actualPaidAmount,
+            description: `Penyesuaian Tunai Diterima: Rp ${params.actualPaidAmount.toLocaleString()} (Nota #${tx.receiptNumber}, Sisa Rp ${remainingDebt.toLocaleString()} jadi Piutang ${customer.name})`,
+          });
+        } else if (params.actualPaidAmount > 0) {
+          linkedFinanceEventId = uuidv4();
+          await cloudSetDoc('financeEvents', linkedFinanceEventId, {
+            financeEventId: linkedFinanceEventId,
+            amount: params.actualPaidAmount,
+            storageId: tx.moneyStorageId || 'WARUNG',
+            direction: 'IN',
+            referenceId: tx.transactionId,
+            referenceType: 'TRANSACTION',
+            description: `Penyesuaian Tunai Diterima Nota #${tx.receiptNumber} (${customer.name})`,
+            userId: actor.userId,
+            deviceId: params.deviceId,
+            shiftId: tx.shiftId,
+            timestamp,
+          });
+        }
 
-    // 4. Update data transaksi
-    await cloudUpdateDoc('transactions', tx.transactionId, {
-      customerId: params.customerId,
-      paidAmount: params.actualPaidAmount,
-      remainingDebtAmount: remainingDebt,
-      receivableId
-    });
+        if (params.actualPaidAmount > 0) {
+          const paymentId = uuidv4();
+          await cloudSetDoc('receivablePayments', paymentId, {
+            paymentId,
+            receivableId,
+            amount: params.actualPaidAmount,
+            paymentMethodId: tx.paymentMethodId || 'CASH',
+            moneyStorageId: tx.moneyStorageId || 'WARUNG',
+            userId: actor.userId,
+            deviceId: params.deviceId,
+            shiftId: tx.shiftId,
+            financeEventId: linkedFinanceEventId,
+            timestamp,
+            paymentDate: localDate,
+            notes: `Pembayaran awal saat transaksi #${tx.receiptNumber} (Disahkan penyesuaian piutang)`,
+          });
+        }
 
-    // 5. Audit Log
+        await cloudUpdateDoc('transactions', tx.transactionId, {
+          customerId: params.customerId,
+          paidAmount: params.actualPaidAmount,
+          remainingDebtAmount: remainingDebt,
+          receivableId,
+        });
+      }
+    );
+
     await AuditEngine.log({
-      userId: params.userId,
-      role: params.role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'CONVERT_TO_PARTIAL_RECEIVABLE',
       module: 'POS_TRANSACTIONS',
       referenceId: tx.transactionId,
       before: {
         total: tx.total,
-        customerId: tx.customerId
-      }
+        customerId: tx.customerId,
+      },
+      after: {
+        receivableId,
+        paidAmount: params.actualPaidAmount,
+        remainingDebt,
+        customerId: params.customerId,
+      },
     });
 
     return {
       receivableId,
       remainingDebt,
-      receiptNumber: tx.receiptNumber
+      receiptNumber: tx.receiptNumber,
     };
   }
 
@@ -488,187 +902,281 @@ export class TransactionEngine {
     actionType: 'VOID' | 'RETURN' | 'REFUND';
     reason: string;
   }): Promise<void> {
+    const actor = await assertSessionRole(['OWNER', 'MANAGER'], params.userId, 'Akses ditolak: Hanya Owner atau Manager yang dapat membatalkan (Void/Return) transaksi.');
+
     const transaction = await db.transactions.get(params.transactionId);
     if (!transaction) throw new Error('Transaksi tidak ditemukan.');
     if (transaction.status === 'VOIDED' || transaction.status === 'CANCELLED') {
       throw new Error('Transaksi sudah dibatalkan sebelumnya.');
     }
+    if (transaction.type === 'RETURN' || transaction.type === 'VOID') {
+      throw new Error('Transaksi retur/void tidak dapat di-void ulang.');
+    }
 
-    const timestamp = new Date().toISOString();
-
-    // 1. Update Transaction Status
-    const newStatus = params.actionType === 'VOID' ? 'VOIDED' : 'CANCELLED';
-    await cloudUpdateDoc('transactions', params.transactionId, {
-      status: newStatus,
-      serverTimestamp: timestamp
-    });
-
-    // 2. Reverse Stock Movements
+    // Pre-warm stock movements for items
     for (const item of transaction.items) {
-      if (item.isConsignment) {
-        const ci = await db.consignmentItems.get(item.productId);
-        if (ci) {
-          await cloudUpdateDoc('consignmentItems', ci.id, {
-            currentStock: (ci.currentStock || 0) + item.quantity,
-            totalSold: Math.max(0, (ci.totalSold || 0) - item.quantity),
-            updatedAt: timestamp
-          });
-        }
-        continue;
-      }
-
+      if (item.isConsignment) continue;
       if (item.isBundle && item.bundleComponentsSnapshot?.length) {
-        // Return/void whole bundle - reverses each component movement
-        const compReversalType = params.actionType === 'VOID' ? 'VOID_REVERSAL_IN' : 'BUNDLE_RETURN_COMPONENT_IN';
         for (const comp of item.bundleComponentsSnapshot) {
-          const compProduct = await db.products.get(comp.componentProductId);
-          await StockService.recordMovement({
-            productId: comp.componentProductId,
-            movementType: compReversalType,
-            qty: comp.totalQty,
-            unit: comp.unit,
-            baseQty: comp.totalQty,
-            referenceId: params.transactionId,
-            transactionId: params.transactionId,
-            segmentId: compProduct?.productType === 'FRUIT' ? 'BUAH' : compProduct?.productType === 'FISH' ? 'IKAN' : 'WARUNG',
-            reason: params.reason || (params.actionType === 'VOID' ? `Batal Transaksi (Void) Komponen Paket ${item.nameSnapshot}` : `Retur Komponen Paket: ${item.nameSnapshot}`),
-            costSnapshot: comp.wacSnapshot,
-            userId: params.userId,
-            deviceId: transaction.deviceId,
-            timestamp
-          });
+          await StockService.getDerivedStock(comp.componentProductId);
         }
       } else {
-        const product = await db.products.get(item.productId);
-        if (!product) continue;
-
-        const { baseQty } = ProductService.convertToBaseUnit(product, item.quantity, item.unit);
-
-        const reversalType = params.actionType === 'VOID' ? 'VOID_REVERSAL_IN' : 'SALE_RETURN_IN';
-        await StockService.recordMovement({
-          productId: item.productId,
-          movementType: reversalType,
-          qty: item.quantity,
-          unit: item.unit,
-          baseQty,
-          referenceId: params.transactionId,
-          transactionId: params.transactionId,
-          segmentId: (product.productType === 'FRUIT' || transaction.moneyStorageId === 'BUAH') ? 'BUAH' : (transaction.moneyStorageId === 'IKAN' ? 'IKAN' : 'WARUNG'),
-          reason: params.reason || (params.actionType === 'VOID' ? 'VOID_REVERSAL_IN' : 'SALE_RETURN_IN'),
-          costSnapshot: item.hppSnapshot ?? product.hpp,
-          userId: params.userId,
-          deviceId: transaction.deviceId,
-          timestamp
-        });
+        await StockService.getDerivedStock(item.productId);
       }
     }
 
-    // 3. Reverse Finance Event if was normal SALE (not GAJIAN)
-    if (transaction.type !== 'GAJIAN') {
-      const reverseFinance: FinanceEvent = {
-        financeEventId: uuidv4(),
-        amount: transaction.total,
-        storageId: transaction.moneyStorageId,
-        direction: 'OUT',
-        referenceId: params.transactionId,
-        referenceType: params.actionType === 'VOID' ? 'VOID' : 'RETURN',
-        description: `${params.actionType} Transaksi #${transaction.receiptNumber} (${transaction.paymentMethodId}) • ${params.reason}`,
-        userId: params.userId,
-        deviceId: transaction.deviceId,
-        timestamp
-      };
-      await db.financeEvents.add(reverseFinance);
-      await cloudSetDoc('financeEvents', reverseFinance.financeEventId, reverseFinance);
-    }
+    const activeShift = await db.shifts
+      .filter((s) => s.status === 'OPEN' && s.userId === actor.userId)
+      .first();
+    const voidShiftId = activeShift ? activeShift.shiftId : transaction.shiftId;
 
-    // 4. If was GAJIAN, cancel receivable and refund any already-paid installments per their original storageId
-    if (transaction.type === 'GAJIAN') {
-      const receivable = await db.receivables.where('transactionId').equals(params.transactionId).first();
-      if (receivable) {
-        if (receivable.paidAmount > 0) {
-          const pastPayments = await db.receivablePayments
-            .where('receivableId')
-            .equals(receivable.receivableId)
-            .toArray();
+    const timestamp = new Date().toISOString();
+    const newStatus = params.actionType === 'VOID' ? 'VOIDED' : 'CANCELLED';
+    const pendingMovementAudits: PendingMovementAudit[] = [];
 
-          if (pastPayments.length > 0) {
-            for (const payment of pastPayments) {
-              if (payment.amount <= 0) continue;
-              const refundPaidFinance: FinanceEvent = {
-                financeEventId: uuidv4(),
-                amount: payment.amount,
-                storageId: (payment.moneyStorageId as 'WARUNG' | 'IKAN' | 'UANG_DIGITAL') || transaction.moneyStorageId || 'WARUNG',
-                direction: 'OUT',
-                referenceId: receivable.receivableId,
-                referenceType: params.actionType === 'VOID' ? 'VOID' : 'RETURN',
-                description: `Pengembalian Cicilan Piutang (${params.actionType} #${transaction.receiptNumber}) [${payment.paymentMethodId}]`,
-                userId: params.userId,
+    await db.transaction(
+      'rw',
+      [
+        db.transactions,
+        db.stockMovements,
+        db.products,
+        db.productCosts,
+        db.consignmentItems,
+        db.receivables,
+        db.receivablePayments,
+        db.financeEvents,
+        db.loyaltyEvents,
+        db.customers,
+        db.syncQueue,
+      ],
+      async () => {
+        await cloudUpdateDoc('transactions', params.transactionId, {
+          status: newStatus,
+          serverTimestamp: timestamp,
+          voidReason: params.reason,
+          voidActionType: params.actionType,
+        });
+
+        // Reverse Stock Movements
+        for (const item of transaction.items) {
+          if (item.isConsignment) {
+            const ci = await db.consignmentItems.get(item.productId);
+            if (ci) {
+              await cloudUpdateDoc('consignmentItems', ci.id, {
+                currentStock: Number(((ci.currentStock || 0) + item.quantity).toFixed(4)),
+                totalSold: Math.max(0, Number(((ci.totalSold || 0) - item.quantity).toFixed(4))),
+                updatedAt: timestamp,
+              });
+            }
+            continue;
+          }
+
+          if (item.isBundle && item.bundleComponentsSnapshot?.length) {
+            const compReversalType =
+              params.actionType === 'VOID' ? 'VOID_REVERSAL_IN' : 'BUNDLE_RETURN_COMPONENT_IN';
+            for (const comp of item.bundleComponentsSnapshot) {
+              const compProduct = await db.products.get(comp.componentProductId);
+              if (!compProduct) continue;
+
+              const baseQty = ProductService.convertToBaseUnit(compProduct, comp.totalQty, comp.unit).baseQty;
+              await this.writeStockMovementInTx({
+                product: compProduct,
+                movementType: compReversalType,
+                qty: comp.totalQty,
+                unit: comp.unit,
+                baseQty,
+                referenceId: params.transactionId,
+                transactionId: params.transactionId,
+                segmentId:
+                  compProduct.productType === 'FRUIT'
+                    ? 'BUAH'
+                    : compProduct.productType === 'FISH'
+                    ? 'IKAN'
+                    : 'WARUNG',
+                reason:
+                  params.reason ||
+                  (params.actionType === 'VOID'
+                    ? `Batal Transaksi (Void) Komponen Paket ${item.nameSnapshot}`
+                    : `Retur Komponen Paket: ${item.nameSnapshot}`),
+                costSnapshot: comp.wacSnapshot,
+                userId: actor.userId,
+                role: actor.role,
                 deviceId: transaction.deviceId,
-                timestamp
-              };
-              await db.financeEvents.add(refundPaidFinance);
-              await cloudSetDoc('financeEvents', refundPaidFinance.financeEventId, refundPaidFinance);
+                timestamp,
+                pendingAudits: pendingMovementAudits,
+              });
             }
           } else {
-            const refundPaidFinance: FinanceEvent = {
-              financeEventId: uuidv4(),
-              amount: receivable.paidAmount,
-              storageId: transaction.moneyStorageId || 'WARUNG',
-              direction: 'OUT',
-              referenceId: receivable.receivableId,
-              referenceType: params.actionType === 'VOID' ? 'VOID' : 'RETURN',
-              description: `Pengembalian Cicilan Piutang (${params.actionType} #${transaction.receiptNumber})`,
-              userId: params.userId,
+            const product = await db.products.get(item.productId);
+            if (!product) continue;
+
+            const { baseQty } = ProductService.convertToBaseUnit(product, item.quantity, item.unit);
+            const reversalType = params.actionType === 'VOID' ? 'VOID_REVERSAL_IN' : 'SALE_RETURN_IN';
+            await this.writeStockMovementInTx({
+              product,
+              movementType: reversalType,
+              qty: item.quantity,
+              unit: item.unit,
+              baseQty,
+              referenceId: params.transactionId,
+              transactionId: params.transactionId,
+              segmentId:
+                product.productType === 'FRUIT' || transaction.moneyStorageId === 'BUAH'
+                  ? 'BUAH'
+                  : transaction.moneyStorageId === 'IKAN'
+                  ? 'IKAN'
+                  : 'WARUNG',
+              reason: params.reason || reversalType,
+              costSnapshot: item.hppSnapshot ?? product.hpp,
+              userId: actor.userId,
+              role: actor.role,
               deviceId: transaction.deviceId,
-              timestamp
-            };
-            await db.financeEvents.add(refundPaidFinance);
-            await cloudSetDoc('financeEvents', refundPaidFinance.financeEventId, refundPaidFinance);
+              timestamp,
+              pendingAudits: pendingMovementAudits,
+            });
           }
         }
 
-        const updatedReceivable: Receivable = {
-          ...receivable,
-          status: 'VOIDED',
-          remainingAmount: 0
-        };
-        await cloudSetDoc('receivables', receivable.receivableId, updatedReceivable);
+        // Lookup linked Receivable (for GAJIAN, partial-payment SALE, or converted transactions)
+        let receivable = transaction.receivableId
+          ? await db.receivables.get(transaction.receivableId)
+          : undefined;
+        if (!receivable) {
+          receivable = await db.receivables.where('transactionId').equals(params.transactionId).first();
+        }
+
+        // Compute net actual cash collected per storageId so partial DP / GAJIAN / partial QuickRefunds never over-refund
+        const netCollectedByStorage = new Map<MoneyStorageId, number>();
+
+        const txInEvents = await db.financeEvents
+          .where('referenceId')
+          .equals(params.transactionId)
+          .filter((fe) => fe.referenceType === 'TRANSACTION' && fe.direction === 'IN' && !fe.isNonCash)
+          .toArray();
+        for (const fe of txInEvents) {
+          netCollectedByStorage.set(
+            fe.storageId,
+            (netCollectedByStorage.get(fe.storageId) || 0) + Number(fe.amount || 0)
+          );
+        }
+
+        if (receivable) {
+          const recPayEvents = await db.financeEvents
+            .where('referenceId')
+            .equals(receivable.receivableId)
+            .filter((fe) => fe.referenceType === 'RECEIVABLE_PAYMENT' && fe.direction === 'IN' && !fe.isNonCash)
+            .toArray();
+          for (const fe of recPayEvents) {
+            netCollectedByStorage.set(
+              fe.storageId,
+              (netCollectedByStorage.get(fe.storageId) || 0) + Number(fe.amount || 0)
+            );
+          }
+
+          if (receivable.status !== 'VOIDED') {
+            await cloudUpdateDoc('receivables', receivable.receivableId, {
+              status: 'VOIDED',
+              remainingAmount: 0,
+            });
+          }
+        }
+
+        // Subtract any cash refunds already issued via prior QuickRefund RETURN transactions
+        const priorReturns = await db.transactions
+          .filter((t) => t.type === 'RETURN' && t.originalTransactionId === params.transactionId)
+          .toArray();
+        for (const pr of priorReturns) {
+          const prOutEvents = await db.financeEvents
+            .where('referenceId')
+            .equals(pr.transactionId)
+            .filter((fe) => fe.direction === 'OUT' && !fe.isNonCash)
+            .toArray();
+          for (const outEv of prOutEvents) {
+            netCollectedByStorage.set(
+              outEv.storageId,
+              (netCollectedByStorage.get(outEv.storageId) || 0) - Number(outEv.amount || 0)
+            );
+          }
+        }
+
+        // Issue exact cash reversal per storageId
+        for (const [storageId, netCollected] of netCollectedByStorage.entries()) {
+          if (netCollected <= 0) continue;
+          const reverseFinance: FinanceEvent = {
+            financeEventId: uuidv4(),
+            amount: netCollected,
+            storageId,
+            direction: 'OUT',
+            referenceId: params.transactionId,
+            referenceType: params.actionType === 'VOID' ? 'VOID' : 'RETURN',
+            description: `${params.actionType} Transaksi #${transaction.receiptNumber} (${transaction.paymentMethodId}) • ${params.reason}`,
+            userId: actor.userId,
+            deviceId: transaction.deviceId,
+            shiftId: voidShiftId,
+            timestamp,
+          };
+          await cloudSetDoc('financeEvents', reverseFinance.financeEventId, reverseFinance);
+        }
+
+        // Reverse Loyalty Points if earned
+        if (transaction.loyaltyPointsEarned > 0 && transaction.customerId) {
+          await LoyaltyEngine.recordReversalEvent(
+            transaction.customerId,
+            transaction.loyaltyPointsEarned,
+            params.transactionId
+          );
+        }
       }
+    );
+
+    // Post-commit Audit Logs
+    for (const a of pendingMovementAudits) {
+      await AuditEngine.log({
+        userId: a.userId,
+        role: a.role,
+        deviceId: a.deviceId,
+        action: `STOCK_MOVEMENT_${a.movementType}`,
+        module: 'INVENTORY',
+        referenceId: a.stockMovementId,
+        after: {
+          productId: a.productId,
+          productName: a.productName,
+          movementType: a.movementType,
+          qty: a.qty,
+          unit: a.unit,
+          baseQty: a.baseQty,
+          delta: a.delta,
+          newDerivedStock: a.newDerivedStock,
+          reason: a.reason,
+        },
+      });
     }
 
-    // 4b. Reverse Loyalty Points if earned
-    if (transaction.loyaltyPointsEarned > 0 && transaction.customerId) {
-      await LoyaltyEngine.recordReversalEvent(
-        transaction.customerId,
-        transaction.loyaltyPointsEarned,
-        params.transactionId
-      );
-    }
-
-    // 5. Audit Logging
     await AuditEngine.log({
-      userId: params.userId,
-      role: params.role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId: transaction.deviceId,
       action: `${params.actionType}_TRANSACTION`,
       module: 'POS',
       referenceId: params.transactionId,
       reason: params.reason,
-      after: { ...transaction, status: newStatus }
-    });
-
-    await cloudUpdateDoc('transactions', params.transactionId, {
-      status: newStatus
+      after: { ...transaction, status: newStatus },
     });
   }
 
-  static async voidTransaction(transactionId: string, userId: string, deviceId: string, reason: string): Promise<void> {
+  static async voidTransaction(
+    transactionId: string,
+    userId: string,
+    deviceId: string,
+    reason: string
+  ): Promise<void> {
+    const actor = await assertSessionRole(['OWNER', 'MANAGER'], userId, 'Akses ditolak: Hanya Owner atau Manager yang dapat melakukan VOID transaksi.');
     await this.processReturnOrVoid({
       transactionId,
-      userId,
-      role: 'KASIR', // Default as it's from POS
+      userId: actor.userId,
+      role: actor.role,
       actionType: 'VOID',
-      reason
+      reason,
     });
   }
 
@@ -696,49 +1204,102 @@ export class TransactionEngine {
     notes?: string;
   }): Promise<Transaction> {
     const startTime = performance.now();
+    const actor = await assertSessionRole(['OWNER', 'MANAGER', 'KASIR'], params.staffId);
+
+    if (actor.role !== 'OWNER' && actor.role !== 'MANAGER' && !params.authorizedBy?.trim()) {
+      throw new Error('Otorisasi Owner/Manager wajib diisi sebelum memproses Quick Refund.');
+    }
+
     const originalTx = await db.transactions.get(params.originalTransactionId);
     if (!originalTx) {
       throw new Error('Transaksi asal tidak ditemukan.');
     }
-    if (params.itemsToReturn.length === 0) {
+    if (
+      originalTx.status === 'VOIDED' ||
+      originalTx.status === 'CANCELLED' ||
+      originalTx.type === 'RETURN' ||
+      originalTx.type === 'VOID'
+    ) {
+      throw new Error('Transaksi asal sudah dibatalkan atau merupakan nota retur.');
+    }
+    if (!params.itemsToReturn || params.itemsToReturn.length === 0) {
       throw new Error('Pilih minimal satu barang untuk diretur.');
     }
-    if (params.refundAmount <= 0) {
+    if (!Number.isFinite(params.refundAmount) || params.refundAmount <= 0) {
       throw new Error('Nominal pengembalian dana harus lebih besar dari Rp 0.');
     }
 
-    // 0. Cumulative Return Validation (Prevent returning more than remaining unreturned quantity)
+    // 0. Cumulative Return & Proportional Discount Validation
     let pastReturns: Transaction[] = [];
     try {
       pastReturns = await db.transactions
         .where('originalTransactionId')
         .equals(originalTx.transactionId)
-        .filter(tx => tx.type === 'RETURN')
+        .filter((tx) => tx.type === 'RETURN')
         .toArray();
     } catch {
       pastReturns = await db.transactions
-        .filter(tx => tx.type === 'RETURN' && (tx.originalTransactionId === originalTx.transactionId || tx.originalReceiptNumber === originalTx.receiptNumber))
+        .filter(
+          (tx) =>
+            tx.type === 'RETURN' &&
+            (tx.originalTransactionId === originalTx.transactionId ||
+              tx.originalReceiptNumber === originalTx.receiptNumber)
+        )
         .toArray();
     }
 
     const alreadyReturnedMap = new Map<string, number>();
+    let priorReturnedAmount = 0;
     for (const pr of pastReturns) {
+      priorReturnedAmount += Number(pr.total || 0);
       for (const item of pr.items) {
         const current = alreadyReturnedMap.get(item.productId) || 0;
         alreadyReturnedMap.set(item.productId, current + (item.quantity || 0));
       }
     }
 
+    let selectedGrossRefund = 0;
     for (const retItem of params.itemsToReturn) {
-      const origItem = originalTx.items.find(i => i.productId === retItem.productId);
-      if (origItem) {
-        const alreadyReturned = alreadyReturnedMap.get(retItem.productId) || 0;
-        const maxAvailable = Math.max(0, origItem.quantity - alreadyReturned);
-        if (retItem.quantity > maxAvailable + 0.001) {
-          throw new Error(
-            `Kuantitas retur untuk "${retItem.nameSnapshot}" (${retItem.quantity}) melebihi sisa yang dapat diretur (${maxAvailable} ${retItem.unit}).`
-          );
+      if (!Number.isFinite(retItem.quantity) || retItem.quantity <= 0) {
+        throw new Error(`Kuantitas retur tidak valid untuk "${retItem.nameSnapshot}".`);
+      }
+      const origItem = originalTx.items.find((i) => i.productId === retItem.productId);
+      if (!origItem) {
+        throw new Error(`Barang "${retItem.nameSnapshot}" tidak ditemukan pada transaksi asal.`);
+      }
+      const alreadyReturned = alreadyReturnedMap.get(retItem.productId) || 0;
+      const maxAvailable = Math.max(0, origItem.quantity - alreadyReturned);
+      if (retItem.quantity > maxAvailable + 0.001) {
+        throw new Error(
+          `Kuantitas retur untuk "${retItem.nameSnapshot}" (${retItem.quantity}) melebihi sisa yang dapat diretur (${maxAvailable} ${retItem.unit}).`
+        );
+      }
+      selectedGrossRefund += retItem.quantity * origItem.unitPrice;
+    }
+
+    const remainingTxRefundable = Math.max(0, Number(originalTx.total || 0) - priorReturnedAmount);
+    const origSubtotal = Number(originalTx.subtotal || 0);
+    const discountRatio =
+      origSubtotal > 0 ? Math.max(0, Math.min(1, Number(originalTx.total || 0) / origSubtotal)) : 1;
+    const maxProportionalRefund = Math.min(
+      remainingTxRefundable,
+      Math.round(selectedGrossRefund * discountRatio)
+    );
+
+    if (params.refundAmount > maxProportionalRefund + 1) {
+      throw new Error(
+        `Nominal pengembalian (Rp ${params.refundAmount.toLocaleString()}) melebihi nilai bersih proporsional setelah diskon / sisa transaksi (Maks: Rp ${maxProportionalRefund.toLocaleString()}).`
+      );
+    }
+
+    // Pre-warm stock movements
+    for (const item of params.itemsToReturn) {
+      if (item.isBundle && item.bundleComponentsSnapshot?.length) {
+        for (const comp of item.bundleComponentsSnapshot) {
+          await StockService.getDerivedStock(comp.componentProductId);
         }
+      } else {
+        await StockService.getDerivedStock(item.productId);
       }
     }
 
@@ -747,168 +1308,33 @@ export class TransactionEngine {
     const shortCode = Date.now().toString().slice(-4);
     const returnReceiptNumber = `RET-${originalTx.receiptNumber.replace(/^INV-/, '')}-${shortCode}`;
 
-    // Resolve active shift for on-duty cashier
     const activeShift = await db.shifts
-      .filter(s => s.status === 'OPEN' && (!params.staffId || s.userId === params.staffId))
+      .filter((s) => s.status === 'OPEN' && s.userId === actor.userId)
       .first();
     const returnShiftId = activeShift ? activeShift.shiftId : originalTx.shiftId;
 
-    // 1. Process Stock Movements
-    for (const item of params.itemsToReturn) {
-      if (item.quantity <= 0) continue;
+    const pendingMovementAudits: PendingMovementAudit[] = [];
 
-      if (item.isBundle && item.bundleComponentsSnapshot?.length) {
-        for (const comp of item.bundleComponentsSnapshot) {
-          const compProduct = await db.products.get(comp.componentProductId);
-          const compSegmentId = compProduct?.productType === 'FISH' ? 'IKAN' : 'WARUNG';
-          const totalCompQty = comp.qtyPerBundle ? comp.qtyPerBundle * item.quantity : comp.totalQty;
-
-          if (item.restock) {
-            await StockService.recordMovement({
-              productId: comp.componentProductId,
-              movementType: 'BUNDLE_RETURN_COMPONENT_IN',
-              qty: totalCompQty,
-              unit: comp.unit,
-              baseQty: totalCompQty,
-              referenceId: returnTxId,
-              transactionId: returnTxId,
-              segmentId: compSegmentId,
-              reason: `Retur Paket (${params.reason}): ${item.nameSnapshot}`,
-              costSnapshot: comp.wacSnapshot,
-              userId: params.staffId,
-              deviceId: originalTx.deviceId,
-              timestamp
-            });
-          } else {
-            await StockService.recordMovement({
-              productId: comp.componentProductId,
-              movementType: 'DAMAGED_OUT',
-              qty: totalCompQty,
-              unit: comp.unit,
-              baseQty: totalCompQty,
-              referenceId: returnTxId,
-              transactionId: returnTxId,
-              segmentId: compSegmentId,
-              reason: `Barang Rusak Cacat (${params.reason}): ${comp.nameSnapshot}`,
-              costSnapshot: comp.wacSnapshot,
-              userId: params.staffId,
-              deviceId: originalTx.deviceId,
-              timestamp
-            });
-          }
-        }
-      } else {
-        const product = await db.products.get(item.productId);
-        const baseQty = product 
-          ? ProductService.convertToBaseUnit(product, item.quantity, item.unit).baseQty 
-          : item.quantity;
-
-        const segmentId = originalTx.moneyStorageId === 'IKAN' ? 'IKAN' : 'WARUNG';
-        if (item.restock) {
-          await StockService.recordMovement({
-            productId: item.productId,
-            movementType: 'SALE_RETURN_IN',
-            qty: item.quantity,
-            unit: item.unit,
-            baseQty,
-            referenceId: returnTxId,
-            transactionId: returnTxId,
-            segmentId,
-            reason: `Quick Refund (${params.reason}): ${item.nameSnapshot}`,
-            costSnapshot: product?.hpp ?? 0,
-            userId: params.staffId,
-            deviceId: originalTx.deviceId,
-            timestamp
-          });
-        } else {
-          await StockService.recordMovement({
-            productId: item.productId,
-            movementType: 'DAMAGED_OUT',
-            qty: item.quantity,
-            unit: item.unit,
-            baseQty,
-            referenceId: returnTxId,
-            transactionId: returnTxId,
-            segmentId,
-            reason: `Barang Rusak Tidak Direstock (${params.reason}): ${item.nameSnapshot}`,
-            costSnapshot: product?.hpp ?? 0,
-            userId: params.staffId,
-            deviceId: originalTx.deviceId,
-            timestamp
-          });
-        }
-      }
-    }
-
-    // 2. Finance Outflow & Receivable (Piutang) Deduction
-    let deductedFromReceivable = 0;
-    let actualCashRefund = params.refundAmount;
-
-    // Check if original transaction had an open/partial receivable (Gajian tempo)
-    const linkedReceivable = await db.receivables
-      .where('transactionId')
-      .equals(originalTx.transactionId)
-      .first();
-
-    if (linkedReceivable && linkedReceivable.remainingAmount > 0) {
-      // Deduct from remaining unpaid balance first so store does not leak physical cash
-      deductedFromReceivable = Math.min(params.refundAmount, linkedReceivable.remainingAmount);
-      actualCashRefund = params.refundAmount - deductedFromReceivable;
-
-      const newRemaining = Math.max(0, linkedReceivable.remainingAmount - deductedFromReceivable);
-      const newStatus = newRemaining === 0 ? 'PAID' : 'PARTIAL';
-
-      await cloudUpdateDoc('receivables', linkedReceivable.receivableId, {
-        remainingAmount: newRemaining,
-        status: newStatus
-      });
-    }
-
-    // Only record physical money-out if cash actually left the drawer
-    if (actualCashRefund > 0) {
-      const refundFinance: FinanceEvent = {
-        financeEventId: uuidv4(),
-        amount: actualCashRefund,
-        storageId: params.refundStorageId,
-        direction: 'OUT',
-        referenceId: returnTxId,
-        referenceType: 'RETURN',
-        description: `Pengembalian Uang (Quick Refund) Nota #${returnReceiptNumber} dari #${originalTx.receiptNumber} (${params.refundPaymentMethod}) • ${params.reason}${deductedFromReceivable > 0 ? ` [Potong Piutang: Rp ${deductedFromReceivable.toLocaleString()}]` : ''}`,
-        userId: params.staffId,
-        deviceId: originalTx.deviceId,
-        timestamp
+    const returnItems: TransactionItem[] = params.itemsToReturn.map((i) => {
+      const origItem = originalTx.items.find((o) => o.productId === i.productId);
+      const effectiveUnitPrice = origItem ? Math.round(origItem.unitPrice * discountRatio) : i.unitPrice;
+      const effectiveSubtotal = Math.round(i.quantity * effectiveUnitPrice);
+      return {
+        productId: i.productId,
+        nameSnapshot: i.nameSnapshot,
+        barcodeSnapshot: origItem?.barcodeSnapshot || '',
+        quantity: i.quantity,
+        unit: i.unit,
+        unitPrice: effectiveUnitPrice,
+        priceSource: 'NORMAL',
+        discount: 0,
+        netPrice: effectiveUnitPrice,
+        subtotal: effectiveSubtotal,
+        hppSnapshot: origItem?.hppSnapshot,
+        isBundle: i.isBundle,
+        bundleComponentsSnapshot: i.bundleComponentsSnapshot,
       };
-      await cloudSetDoc('financeEvents', refundFinance.financeEventId, refundFinance);
-    }
-
-    // 3. Proportional Loyalty Reversal
-    if (originalTx.loyaltyPointsEarned > 0 && originalTx.customerId) {
-      const ratio = Math.min(1, params.refundAmount / Math.max(1, originalTx.total));
-      const pointsToReverse = Math.round(originalTx.loyaltyPointsEarned * ratio);
-      if (pointsToReverse > 0) {
-        await LoyaltyEngine.recordReversalEvent(
-          originalTx.customerId,
-          pointsToReverse,
-          returnTxId
-        ).catch(err => console.warn('Loyalty reversal error:', err));
-      }
-    }
-
-    // 4. Return Transaction Record
-    const returnItems: TransactionItem[] = params.itemsToReturn.map(i => ({
-      productId: i.productId,
-      nameSnapshot: i.nameSnapshot,
-      barcodeSnapshot: '',
-      quantity: i.quantity,
-      unit: i.unit,
-      unitPrice: i.unitPrice,
-      priceSource: 'NORMAL',
-      discount: 0,
-      netPrice: i.unitPrice,
-      subtotal: i.subtotal,
-      isBundle: i.isBundle,
-      bundleComponentsSnapshot: i.bundleComponentsSnapshot
-    }));
+    });
 
     const returnTx: Transaction = {
       transactionId: returnTxId,
@@ -916,7 +1342,7 @@ export class TransactionEngine {
       type: 'RETURN',
       status: 'COMPLETED',
       customerId: originalTx.customerId,
-      cashierId: params.staffId,
+      cashierId: actor.userId,
       deviceId: originalTx.deviceId,
       shiftId: returnShiftId,
       items: returnItems,
@@ -931,43 +1357,222 @@ export class TransactionEngine {
       originalReceiptNumber: originalTx.receiptNumber,
       returnReason: params.reason,
       authorizedBy: params.authorizedBy,
-      isRestocked: params.itemsToReturn.some(i => i.restock)
+      isRestocked: params.itemsToReturn.some((i) => i.restock),
     };
 
-    await cloudSetDoc('transactions', returnTxId, returnTx);
+    await db.transaction(
+      'rw',
+      [
+        db.transactions,
+        db.stockMovements,
+        db.products,
+        db.productCosts,
+        db.consignmentItems,
+        db.receivables,
+        db.financeEvents,
+        db.loyaltyEvents,
+        db.customers,
+        db.syncQueue,
+      ],
+      async () => {
+        // 1. Stock Movements
+        for (const item of params.itemsToReturn) {
+          if (item.quantity <= 0) continue;
 
-    // 5. Update original transaction state
-    const isFullRefund = params.refundAmount >= originalTx.total;
-    const updateOriginal: Partial<Transaction> = {
-      voidReason: `Ada pengembalian dana: ${returnReceiptNumber} (${params.reason})`,
-      voidActionType: 'REFUND',
-      approvalStatus: 'APPROVED'
-    };
-    if (isFullRefund) {
-      updateOriginal.status = 'VOIDED';
+          if (item.isBundle && item.bundleComponentsSnapshot?.length) {
+            for (const comp of item.bundleComponentsSnapshot) {
+              const compProduct = await db.products.get(comp.componentProductId);
+              if (!compProduct) continue;
+
+              const compSegmentId =
+                compProduct.productType === 'FRUIT'
+                  ? 'BUAH'
+                  : compProduct.productType === 'FISH'
+                  ? 'IKAN'
+                  : 'WARUNG';
+              const totalCompQty = comp.qtyPerBundle
+                ? comp.qtyPerBundle * item.quantity
+                : comp.totalQty;
+              const baseQty = ProductService.convertToBaseUnit(compProduct, totalCompQty, comp.unit).baseQty;
+
+              await this.writeStockMovementInTx({
+                product: compProduct,
+                movementType: item.restock ? 'BUNDLE_RETURN_COMPONENT_IN' : 'DAMAGED_OUT',
+                qty: totalCompQty,
+                unit: comp.unit,
+                baseQty,
+                referenceId: returnTxId,
+                transactionId: returnTxId,
+                segmentId: compSegmentId,
+                reason: item.restock
+                  ? `Retur Paket (${params.reason}): ${item.nameSnapshot}`
+                  : `Barang Rusak Cacat (${params.reason}): ${comp.nameSnapshot}`,
+                costSnapshot: comp.wacSnapshot,
+                userId: actor.userId,
+                role: actor.role,
+                deviceId: originalTx.deviceId,
+                timestamp,
+                pendingAudits: pendingMovementAudits,
+              });
+            }
+          } else {
+            const product = await db.products.get(item.productId);
+            if (!product) continue;
+
+            const baseQty = ProductService.convertToBaseUnit(product, item.quantity, item.unit).baseQty;
+            const segmentId =
+              product.productType === 'FRUIT' || originalTx.moneyStorageId === 'BUAH'
+                ? 'BUAH'
+                : originalTx.moneyStorageId === 'IKAN'
+                ? 'IKAN'
+                : 'WARUNG';
+
+            await this.writeStockMovementInTx({
+              product,
+              movementType: item.restock ? 'SALE_RETURN_IN' : 'DAMAGED_OUT',
+              qty: item.quantity,
+              unit: item.unit,
+              baseQty,
+              referenceId: returnTxId,
+              transactionId: returnTxId,
+              segmentId,
+              reason: item.restock
+                ? `Quick Refund (${params.reason}): ${item.nameSnapshot}`
+                : `Barang Rusak Tidak Direstock (${params.reason}): ${item.nameSnapshot}`,
+              costSnapshot: product.hpp ?? 0,
+              userId: actor.userId,
+              role: actor.role,
+              deviceId: originalTx.deviceId,
+              timestamp,
+              pendingAudits: pendingMovementAudits,
+            });
+          }
+        }
+
+        // 2. Finance Outflow & Receivable Deduction
+        let deductedFromReceivable = 0;
+        let actualCashRefund = params.refundAmount;
+
+        let linkedReceivable = originalTx.receivableId
+          ? await db.receivables.get(originalTx.receivableId)
+          : undefined;
+        if (!linkedReceivable) {
+          linkedReceivable = await db.receivables
+            .where('transactionId')
+            .equals(originalTx.transactionId)
+            .first();
+        }
+
+        if (linkedReceivable && linkedReceivable.remainingAmount > 0 && linkedReceivable.status !== 'VOIDED') {
+          deductedFromReceivable = Math.min(params.refundAmount, linkedReceivable.remainingAmount);
+          actualCashRefund = params.refundAmount - deductedFromReceivable;
+
+          const newRemaining = Math.max(0, linkedReceivable.remainingAmount - deductedFromReceivable);
+          const newStatus =
+            newRemaining === 0
+              ? 'PAID'
+              : linkedReceivable.paidAmount > 0
+              ? 'PARTIAL'
+              : linkedReceivable.status;
+
+          await cloudUpdateDoc('receivables', linkedReceivable.receivableId, {
+            remainingAmount: newRemaining,
+            status: newStatus,
+          });
+        }
+
+        if (actualCashRefund > 0) {
+          const refundFinance: FinanceEvent = {
+            financeEventId: uuidv4(),
+            amount: actualCashRefund,
+            storageId: params.refundStorageId,
+            direction: 'OUT',
+            referenceId: returnTxId,
+            referenceType: 'RETURN',
+            description: `Pengembalian Uang (Quick Refund) Nota #${returnReceiptNumber} dari #${originalTx.receiptNumber} (${params.refundPaymentMethod}) • ${params.reason}${
+              deductedFromReceivable > 0
+                ? ` [Potong Piutang: Rp ${deductedFromReceivable.toLocaleString()}]`
+                : ''
+            }`,
+            userId: actor.userId,
+            deviceId: originalTx.deviceId,
+            shiftId: returnShiftId,
+            timestamp,
+          };
+          await cloudSetDoc('financeEvents', refundFinance.financeEventId, refundFinance);
+        }
+
+        // 3. Proportional Loyalty Reversal
+        if (originalTx.loyaltyPointsEarned > 0 && originalTx.customerId) {
+          const ratio = Math.min(1, params.refundAmount / Math.max(1, originalTx.total));
+          const pointsToReverse = Math.round(originalTx.loyaltyPointsEarned * ratio);
+          if (pointsToReverse > 0) {
+            await LoyaltyEngine.recordReversalEvent(
+              originalTx.customerId,
+              pointsToReverse,
+              returnTxId
+            );
+          }
+        }
+
+        // 4. Persist Return Transaction
+        await cloudSetDoc('transactions', returnTxId, returnTx);
+
+        // 5. Update Original Transaction cumulatively
+        const isCumulativeFullRefund = priorReturnedAmount + params.refundAmount >= originalTx.total - 1;
+        const updateOriginal: Partial<Transaction> = {
+          voidReason: `Ada pengembalian dana: ${returnReceiptNumber} (${params.reason})`,
+          voidActionType: 'REFUND',
+          approvalStatus: 'APPROVED',
+        };
+        if (isCumulativeFullRefund) {
+          updateOriginal.status = 'VOIDED';
+        }
+        await cloudUpdateDoc('transactions', originalTx.transactionId, updateOriginal);
+      }
+    );
+
+    // 6. Post-commit Audit Logging
+    for (const a of pendingMovementAudits) {
+      await AuditEngine.log({
+        userId: a.userId,
+        role: a.role,
+        deviceId: a.deviceId,
+        action: `STOCK_MOVEMENT_${a.movementType}`,
+        module: 'INVENTORY',
+        referenceId: a.stockMovementId,
+        after: {
+          productId: a.productId,
+          productName: a.productName,
+          movementType: a.movementType,
+          qty: a.qty,
+          unit: a.unit,
+          baseQty: a.baseQty,
+          delta: a.delta,
+          newDerivedStock: a.newDerivedStock,
+          reason: a.reason,
+        },
+      });
     }
-    await cloudUpdateDoc('transactions', originalTx.transactionId, updateOriginal);
 
-    // 6. Audit Logging
     await AuditEngine.log({
-      userId: params.staffId,
-      role: params.staffRole,
+      userId: actor.userId,
+      role: actor.role,
       deviceId: originalTx.deviceId,
       action: 'QUICK_REFUND',
       module: 'TRANSACTIONS',
       referenceId: returnTxId,
       reason: `${params.reason} (Otorisasi: ${params.authorizedBy})`,
-      after: returnTx
+      after: returnTx,
     });
 
-    // 7. Track Performance
     PerformanceTracker.recordTransactionMetric({
       transactionId: returnTxId,
       receiptNumber: returnReceiptNumber,
       type: 'VOID',
       durationMs: Math.max(1, Math.round(performance.now() - startTime)),
       itemCount: params.itemsToReturn.length,
-      timestamp
+      timestamp,
     });
 
     return returnTx;
@@ -982,7 +1587,7 @@ export class TransactionEngine {
     receivableId: string;
     amount: number;
     paymentMethodId: string;
-    moneyStorageId: 'WARUNG' | 'IKAN' | 'UANG_DIGITAL';
+    moneyStorageId: MoneyStorageId;
     paymentDate?: string;
     notes?: string;
   }): Promise<{ financeEventId: string; paymentId: string; remainingAmount: number; status: 'PARTIAL' | 'PAID' }> {
@@ -991,8 +1596,7 @@ export class TransactionEngine {
       financeEventId: result.financeEventId,
       paymentId: result.paymentId,
       remainingAmount: result.remainingAmount,
-      status: result.status
+      status: result.status,
     };
   }
-
 }

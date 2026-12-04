@@ -3,6 +3,9 @@ import type { Product, ProductCost, StockMovement } from './types';
 import { AuditEngine } from './audit-engine';
 import { v4 as uuidv4 } from 'uuid';
 import { cloudSetDoc, cloudUpdateDoc } from './firestore-realtime';
+import { StockService } from './services/stock-service';
+import { assertOwnerSession, assertSessionRole } from './utils/security-guard';
+import { useAuthStore } from './auth-store';
 
 export interface WacCalculationParams {
   productId: string;
@@ -66,45 +69,62 @@ export class CostingEngine {
 
     const product = await db.products.get(productId);
     const cost = await db.productCosts.get(productId);
-    
+
     if (!product) throw new Error('Product not found');
-    
-    const currentStock = Math.max(0, product.stock); // Ignore negative stock for HPP calculation
-    const currentHpp = cost?.hpp || product.hpp || 0;
-    
+    if (!Number.isFinite(purchaseQty) || purchaseQty < 0) {
+      throw new Error('Kuantitas pembelian untuk perhitungan WAC tidak valid.');
+    }
+    if (!Number.isFinite(purchasePrice) || purchasePrice < 0) {
+      throw new Error('Harga pembelian untuk perhitungan WAC tidak valid.');
+    }
+    if (!Number.isFinite(discountPerUnit) || discountPerUnit < 0 || !Number.isFinite(additionalCostAllocated) || additionalCostAllocated < 0) {
+      throw new Error('Diskon atau biaya tambahan untuk perhitungan WAC tidak valid.');
+    }
+
+    const derivedStock = await StockService.getDerivedStock(productId);
+    const currentStock = Math.max(0, Number.isFinite(derivedStock) ? derivedStock : Number(product.stock || 0));
+    const currentHpp = cost?.hpp ?? product.hpp ?? 0;
+
     // Effective Purchase Cost accounts for discount and capitalized additional cost
     const effectiveUnitPrice = Math.max(0, purchasePrice - discountPerUnit);
     const effectivePurchaseCost = (purchaseQty * effectiveUnitPrice) + additionalCostAllocated;
 
     if (currentStock === 0) {
-      const unitCost = purchaseQty > 0 ? Math.round(effectivePurchaseCost / purchaseQty) : effectiveUnitPrice;
-      return unitCost;
+      const unitCost = purchaseQty > 0 ? Math.round(effectivePurchaseCost / purchaseQty) : Math.round(effectiveUnitPrice);
+      return Number.isFinite(unitCost) && unitCost >= 0 ? unitCost : 0;
     }
-    
+
     const oldStockValue = currentStock * currentHpp;
     const totalNewStock = currentStock + purchaseQty;
-    
+
     if (totalNewStock <= 0) {
-      return effectiveUnitPrice;
+      return Math.round(effectiveUnitPrice);
     }
-    
+
     const newWac = (oldStockValue + effectivePurchaseCost) / totalNewStock;
-    return Math.round(newWac); // Rounding for financial ledger simplicity
+    return Number.isFinite(newWac) && newWac >= 0 ? Math.round(newWac) : Math.round(currentHpp);
   }
 
   /**
    * Updates HPP in database, auto-updates derived conversion rule HPPs (unless manually locked),
    * and synchronizes with product document & Cloud Firestore.
    */
-  static async updateHpp(productId: string, newHpp: number): Promise<void> {
+  static async updateHpp(productId: string, newHpp: number, callerUserId?: string): Promise<void> {
+    if (!Number.isFinite(newHpp) || newHpp < 0) {
+      throw new Error('Nilai HPP baru tidak valid.');
+    }
+    if (useAuthStore.getState().currentUser || callerUserId) {
+      await assertSessionRole(['OWNER', 'MANAGER'], callerUserId);
+    }
+
+    const roundedHpp = Math.round(newHpp);
     const timestamp = new Date().toISOString();
     const costRecord = {
       productId,
-      hpp: newHpp,
+      hpp: roundedHpp,
       updatedAt: timestamp
     };
-    await db.productCosts.put(costRecord);
-    cloudSetDoc('productCosts', productId, costRecord).catch(() => {});
+    await cloudSetDoc('productCosts', productId, costRecord);
 
     const product = await db.products.get(productId);
     let updatedRules = product?.conversionRules;
@@ -114,7 +134,7 @@ export class CostingEngine {
         if (rule.hpp !== undefined || rule.factor > 0) {
           return {
             ...rule,
-            hpp: Math.round(newHpp * (rule.factor || 1)),
+            hpp: Math.round(roundedHpp * (rule.factor || 1)),
             isHppManual: false
           };
         }
@@ -123,14 +143,12 @@ export class CostingEngine {
     }
 
     const updates: Partial<Product> = {
-      hpp: newHpp,
+      hpp: roundedHpp,
       updatedAt: timestamp,
       ...(updatedRules ? { conversionRules: updatedRules } : {})
     };
 
-    // Keep cached product document in sync with the new WAC/HPP
-    await db.products.update(productId, updates);
-    cloudUpdateDoc('products', productId, updates).catch(() => {});
+    await cloudUpdateDoc('products', productId, updates);
   }
 
   /**
@@ -257,15 +275,17 @@ export class CostingEngine {
     role: string;
     deviceId?: string;
   }): Promise<{ oldHpp: number; newHpp: number; auditId: string }> {
-    if (params.role !== 'OWNER') {
-      throw new Error('Hanya Owner yang memiliki wewenang untuk melakukan koreksi/penyesuaian HPP.');
-    }
+    const actor = await assertOwnerSession(
+      params.userId,
+      'Hanya Owner yang memiliki wewenang untuk melakukan koreksi/penyesuaian HPP.'
+    );
 
     if (!params.reason?.trim()) {
       throw new Error('Alasan koreksi HPP wajib diisi untuk kepatuhan audit trail.');
     }
 
-    if (params.newHpp < 0) {
+    const roundedNewHpp = Math.round(Number(params.newHpp));
+    if (!Number.isFinite(roundedNewHpp) || roundedNewHpp < 0) {
       throw new Error('Nilai HPP tidak boleh bernilai negatif.');
     }
 
@@ -276,15 +296,15 @@ export class CostingEngine {
     const oldHpp = costDoc?.hpp ?? product.hpp ?? 0;
 
     // 1. Update HPP
-    await this.updateHpp(params.productId, params.newHpp);
+    await this.updateHpp(params.productId, roundedNewHpp, actor.userId);
 
     const auditRef = `cost_adj_${uuidv4().slice(0, 8)}`;
     const timestamp = new Date().toISOString();
 
     // 2. Audit Log with complete before/after tracking
     const audit = await AuditEngine.log({
-      userId: params.userId,
-      role: 'OWNER',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId || 'device-1',
       action: 'COST_ADJUSTMENT',
       module: 'COSTING',
@@ -298,14 +318,14 @@ export class CostingEngine {
         productId: params.productId,
         productName: product.name,
         oldHpp,
-        newHpp: params.newHpp,
+        newHpp: roundedNewHpp,
         reason: params.reason,
         notes: params.notes || ''
       }
     });
 
-    // 3. Record an entry in stock movement ledger to preserve cost event continuity
-    await db.stockMovements.add({
+    // 3. Record an entry in stock movement ledger and sync to Cloud Firestore
+    const costMovement: StockMovement = {
       stockMovementId: auditRef,
       productId: params.productId,
       referenceId: auditRef,
@@ -313,22 +333,23 @@ export class CostingEngine {
       qty: 0,
       unit: product.baseUnit,
       baseQty: 0,
-      segmentId: product.productType === 'FISH' ? 'IKAN' : 'WARUNG',
+      segmentId: product.productType === 'FRUIT' ? 'BUAH' : product.productType === 'FISH' ? 'IKAN' : 'WARUNG',
       clientTimestamp: timestamp,
       serverTimestamp: null,
       deviceId: params.deviceId || 'device-1',
-      userId: params.userId,
+      userId: actor.userId,
       reason: `Koreksi HPP Resmi: ${params.reason} (${params.notes || 'Penyesuaian Akuntansi'})`,
-      costSnapshot: params.newHpp,
+      costSnapshot: roundedNewHpp,
       createdAt: timestamp,
       quantity: 0,
       type: 'IN',
       timestamp
-    });
+    };
+    await cloudSetDoc('stockMovements', auditRef, costMovement);
 
     return {
       oldHpp,
-      newHpp: params.newHpp,
+      newHpp: roundedNewHpp,
       auditId: audit.auditId
     };
   }

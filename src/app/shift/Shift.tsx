@@ -47,6 +47,12 @@ export default function Shift({ onNavigate }: { onNavigate?: (tab: string) => vo
   const activeShifts = useLiveQuery(() => ShiftService.getActiveShifts(), []);
   const otherDeviceShift = activeShifts?.find(s => s.userId === currentUser?.userId && s.deviceId !== deviceId);
 
+  const users = useLiveQuery(() => db.users.toArray(), [], []);
+  const userMap = React.useMemo(
+    () => Object.fromEntries((users || []).map(u => [u.userId, u.name])),
+    [users]
+  );
+
   const shiftHistory = useLiveQuery(async () => {
     try {
       const all = await db.shifts.toArray();
@@ -90,15 +96,22 @@ export default function Shift({ onNavigate }: { onNavigate?: (tab: string) => vo
 
   const handleOpenShift = async () => {
     if (!currentUser) return;
+    const bills = Number(startingCashBills) || 0;
+    const coins = Number(startingCashCoins) || 0;
+    if (!Number.isFinite(bills) || bills < 0 || !Number.isFinite(coins) || coins < 0) {
+      addToast('Modal uang lembaran dan koin tidak boleh bernilai negatif.', 'error');
+      return;
+    }
+
     setIsLoading(true);
     try {
-      const totalStartingCash = (Number(startingCashBills) || 0) + (Number(startingCashCoins) || 0);
+      const totalStartingCash = bills + coins;
       await ShiftService.openShift({
         userId: currentUser.userId,
         deviceId,
         startingCash: totalStartingCash,
-        startingCashBills: Number(startingCashBills) || 0,
-        startingCashCoins: Number(startingCashCoins) || 0,
+        startingCashBills: bills,
+        startingCashCoins: coins,
         notes: openShiftNotes.trim()
       });
       if (openShiftNotes.trim()) {
@@ -196,6 +209,7 @@ export default function Shift({ onNavigate }: { onNavigate?: (tab: string) => vo
                       <div className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 font-bold text-xs">Rp</div>
                       <input 
                         type="number"
+                        min="0"
                         className="w-full pl-9 pr-3 py-3 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none font-black text-lg tabular-nums"
                         value={startingCashBills ?? ''}
                         onChange={(e) => setStartingCashBills(e.target.value)}
@@ -210,6 +224,7 @@ export default function Shift({ onNavigate }: { onNavigate?: (tab: string) => vo
                       <div className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 font-bold text-xs">Rp</div>
                       <input 
                         type="number"
+                        min="0"
                         className="w-full pl-9 pr-3 py-3 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none font-black text-lg tabular-nums"
                         value={startingCashCoins ?? ''}
                         onChange={(e) => setStartingCashCoins(e.target.value)}
@@ -364,7 +379,7 @@ export default function Shift({ onNavigate }: { onNavigate?: (tab: string) => vo
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-400 font-medium">
-                    Kasir: <strong>{s.userId}</strong> • Terminal: <strong>{s.deviceId}</strong>
+                    Kasir: <strong>{userMap[s.userId] || s.userId}</strong> • Terminal: <strong>{s.deviceId}</strong>
                   </p>
                   {s.discrepancy !== undefined && s.discrepancy !== 0 && (
                     <span className={`text-[10px] font-black px-1.5 py-0.5 rounded ${

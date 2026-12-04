@@ -11,7 +11,7 @@ import {
   ShieldAlert,
   CheckCircle2
 } from 'lucide-react';
-import { differenceInDays } from 'date-fns';
+import { isPastLocalDate } from '@/core/utils/date-helper';
 
 interface OutstandingDebtWidgetProps {
   onNavigate?: (tab: string) => void;
@@ -43,7 +43,12 @@ export function OutstandingDebtWidget({
       };
     }
 
-    const now = new Date();
+    const staffCustomerIds = new Set(
+      (customers || [])
+        .filter(c => c.name?.toLowerCase().startsWith('kasir - ') || c.notes?.includes('Akun Piutang Karyawan'))
+        .map(c => c.customerId)
+    );
+
     let totalOutstanding = 0;
     let totalCollected = 0;
     let totalOriginalAmount = 0;
@@ -54,11 +59,19 @@ export function OutstandingDebtWidget({
     const debtorMap = new Map<string, number>();
 
     receivables.forEach(r => {
+      const isStaff = Boolean(
+        r.isStaffDebt ||
+        staffCustomerIds.has(r.customerId) ||
+        r.transactionId?.startsWith('SHIFT-') ||
+        r.transactionId?.startsWith('KASBON-')
+      );
+      if (isStaff || r.status === 'VOIDED') return;
+
       totalCollected += Number(r.paidAmount || 0);
       totalOriginalAmount += Number(r.totalAmount || 0);
 
       const rem = Number(r.remainingAmount || 0);
-      if (rem > 0 && r.status !== 'PAID' && r.status !== 'VOIDED') {
+      if (rem > 0 && r.status !== 'PAID') {
         totalOutstanding += rem;
         activeInvoicesCount++;
 
@@ -66,9 +79,8 @@ export function OutstandingDebtWidget({
         const currentDebtorAmt = debtorMap.get(r.customerId) || 0;
         debtorMap.set(r.customerId, currentDebtorAmt + rem);
 
-        // Check if overdue
-        const dueDate = new Date(r.dueDate);
-        if (dueDate < now && differenceInDays(now, dueDate) >= 1) {
+        // Check if overdue (local calendar date)
+        if (r.dueDate && isPastLocalDate(r.dueDate)) {
           overdueCount++;
           overdueAmount += rem;
         }

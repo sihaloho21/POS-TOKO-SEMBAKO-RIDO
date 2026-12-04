@@ -5,6 +5,7 @@ import { db } from '@/core/database';
 import { PayrollService } from '@/core/services/payroll-service';
 import { useToastStore } from '@/core/toast-store';
 import type { BonusCategory } from '@/core/types';
+import { useAuthStore } from '@/core/auth-store';
 import { useFirestoreCollection } from '@/core/firestore-realtime';
 
 import ConfirmModal from '@/app/components/ConfirmModal';
@@ -15,6 +16,7 @@ interface BonusCategoryModalProps {
 }
 
 export function BonusCategoryModal({ isOpen, onClose }: BonusCategoryModalProps) {
+  const { currentUser } = useAuthStore();
   const { addToast } = useToastStore();
   const [newCatName, setNewCatName] = useState('');
   const [newCatDesc, setNewCatDesc] = useState('');
@@ -23,15 +25,15 @@ export function BonusCategoryModal({ isOpen, onClose }: BonusCategoryModalProps)
   const [isDeleting, setIsDeleting] = useState(false);
 
   // Realtime Cloud Firestore for Bonus Categories
-  const { data: cloudCategories } = useFirestoreCollection<BonusCategory>('bonusCategories');
+  const { data: cloudCategories, loading: cloudLoading } = useFirestoreCollection<BonusCategory>('bonusCategories');
   const localCategories = useLiveQuery(async () => {
     return await PayrollService.getAllBonusCategories();
   }, []);
 
   const categories = React.useMemo(() => {
-    if (cloudCategories && cloudCategories.length > 0) return cloudCategories;
+    if (!cloudLoading && cloudCategories) return cloudCategories;
     return localCategories || [];
-  }, [cloudCategories, localCategories]);
+  }, [cloudCategories, cloudLoading, localCategories]);
 
   if (!isOpen) return null;
 
@@ -44,11 +46,14 @@ export function BonusCategoryModal({ isOpen, onClose }: BonusCategoryModalProps)
 
     setIsSubmitting(true);
     try {
-      await PayrollService.saveBonusCategory({
-        name: newCatName.trim(),
-        description: newCatDesc.trim(),
-        isActive: true
-      });
+      await PayrollService.saveBonusCategory(
+        {
+          name: newCatName.trim(),
+          description: newCatDesc.trim(),
+          isActive: true
+        },
+        currentUser?.userId
+      );
       setNewCatName('');
       setNewCatDesc('');
       addToast('Kategori bonus baru berhasil ditambahkan', 'success');
@@ -61,10 +66,10 @@ export function BonusCategoryModal({ isOpen, onClose }: BonusCategoryModalProps)
 
   const handleToggleActive = async (cat: BonusCategory) => {
     try {
-      await PayrollService.toggleCategoryActive(cat.id);
+      await PayrollService.toggleCategoryActive(cat.id, currentUser?.userId);
       addToast(`Kategori ${cat.name} ${cat.isActive ? 'dinonaktifkan' : 'diaktifkan'}`, 'info');
     } catch (err: any) {
-      addToast('Gagal mengubah status kategori', 'error');
+      addToast(err?.message || 'Gagal mengubah status kategori', 'error');
     }
   };
 
@@ -72,11 +77,11 @@ export function BonusCategoryModal({ isOpen, onClose }: BonusCategoryModalProps)
     if (!catToDelete) return;
     setIsDeleting(true);
     try {
-      await PayrollService.deleteCategory(catToDelete.id);
+      await PayrollService.deleteCategory(catToDelete.id, currentUser?.userId);
       addToast('Kategori bonus berhasil dihapus', 'success');
       setCatToDelete(null);
     } catch (err: any) {
-      addToast('Gagal menghapus kategori', 'error');
+      addToast(err?.message || 'Gagal menghapus kategori', 'error');
     } finally {
       setIsDeleting(false);
     }

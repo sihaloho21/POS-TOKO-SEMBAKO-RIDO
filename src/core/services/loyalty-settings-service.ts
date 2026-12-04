@@ -2,6 +2,7 @@ import { db } from '../database';
 import type { LoyaltySettingsConfig, MemberTierConfig } from '../types';
 import { AuditEngine } from '../audit-engine';
 import { cloudSetDoc } from '../firestore-realtime';
+import { assertOwnerSession } from '../utils/security-guard';
 
 export const LOYALTY_SETTINGS_ID = 'loyalty';
 
@@ -86,15 +87,62 @@ export class LoyaltySettingsService {
    */
   static async updateSettings(
     newSettings: Partial<LoyaltySettingsConfig>,
-    userId: string
+    userId?: string
   ): Promise<LoyaltySettingsConfig> {
+    const actor = await assertOwnerSession(
+      userId,
+      'Akses ditolak: Hanya Owner yang dapat mengubah pengaturan loyalitas.'
+    );
+
     const current = await this.getSettings();
     const timestamp = new Date().toISOString();
+
+    if (newSettings.pointsPerAmount !== undefined) {
+      const val = Number(newSettings.pointsPerAmount);
+      if (!Number.isFinite(val) || val < 100) {
+        throw new Error('Minimal nominal belanja per 1 poin adalah Rp 100.');
+      }
+    }
+    if (newSettings.pointRedemptionValue !== undefined) {
+      const val = Number(newSettings.pointRedemptionValue);
+      if (!Number.isFinite(val) || val <= 0) {
+        throw new Error('Nilai tukar 1 poin harus lebih besar dari Rp 0.');
+      }
+    }
+    if (newSettings.minRedemptionPoints !== undefined) {
+      const val = Number(newSettings.minRedemptionPoints);
+      if (!Number.isFinite(val) || val < 0) {
+        throw new Error('Minimal poin penukaran tidak boleh bernilai negatif.');
+      }
+    }
 
     // Sort tiers ascending by minThreshold to ensure tiered progression
     let sortedTiers = current.tiers;
     if (newSettings.tiers) {
-      sortedTiers = [...newSettings.tiers].sort((a, b) => a.minThreshold - b.minThreshold);
+      if (newSettings.tiers.length === 0) {
+        throw new Error('Minimal harus ada 1 level tier member.');
+      }
+      sortedTiers = newSettings.tiers
+        .map(t => {
+          const threshold = Number(t.minThreshold);
+          const discount = Number(t.discountPercent || 0);
+          if (!t.name?.trim()) {
+            throw new Error('Nama tier member wajib diisi.');
+          }
+          if (!Number.isFinite(threshold) || threshold < 0) {
+            throw new Error(`Ambang batas tier "${t.name}" tidak boleh negatif.`);
+          }
+          if (!Number.isFinite(discount) || discount < 0 || discount > 100) {
+            throw new Error(`Diskon tier "${t.name}" harus berada antara 0% sampai 100%.`);
+          }
+          return {
+            ...t,
+            name: t.name.trim(),
+            minThreshold: threshold,
+            discountPercent: discount,
+          };
+        })
+        .sort((a, b) => a.minThreshold - b.minThreshold);
     }
 
     const updated: LoyaltySettingsConfig = {
@@ -103,15 +151,15 @@ export class LoyaltySettingsService {
       id: LOYALTY_SETTINGS_ID,
       tiers: sortedTiers,
       updatedAt: timestamp,
-      updatedBy: userId
+      updatedBy: actor.userId
     };
 
     await cloudSetDoc('settings', LOYALTY_SETTINGS_ID, updated);
 
     // Audit log
     await AuditEngine.log({
-      userId,
-      role: 'OWNER',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: 'system',
       action: 'UPDATE_LOYALTY_SETTINGS',
       module: 'SETTINGS',
@@ -126,21 +174,26 @@ export class LoyaltySettingsService {
   /**
    * Reset loyalty settings to factory default
    */
-  static async resetToDefaults(userId: string): Promise<LoyaltySettingsConfig> {
+  static async resetToDefaults(userId?: string): Promise<LoyaltySettingsConfig> {
+    const actor = await assertOwnerSession(
+      userId,
+      'Akses ditolak: Hanya Owner yang dapat mereset pengaturan loyalitas.'
+    );
+
     const current = await this.getSettings();
     const timestamp = new Date().toISOString();
 
     const resetDoc: LoyaltySettingsConfig = {
       ...DEFAULT_LOYALTY_SETTINGS,
       updatedAt: timestamp,
-      updatedBy: userId
+      updatedBy: actor.userId
     };
 
     await cloudSetDoc('settings', LOYALTY_SETTINGS_ID, resetDoc);
 
     await AuditEngine.log({
-      userId,
-      role: 'OWNER',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: 'system',
       action: 'RESET_LOYALTY_SETTINGS',
       module: 'SETTINGS',

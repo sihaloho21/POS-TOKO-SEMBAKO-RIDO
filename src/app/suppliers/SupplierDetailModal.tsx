@@ -56,9 +56,10 @@ export function SupplierDetailModal({
 
   if (!isOpen || !supplier) return null;
 
-  const totalPurchaseValue = purchases?.reduce((acc, p) => acc + (p.total || 0), 0) || 0;
-  const paidCount = purchases?.filter(p => p.status === 'PAID').length || 0;
-  const payableCount = purchases?.filter(p => p.status === 'CONFIRMED' || p.status === 'DRAFT').length || 0;
+  const validPurchases = purchases?.filter(p => p.status !== 'CANCELLED') || [];
+  const totalPurchaseValue = validPurchases.reduce((acc, p) => acc + (p.total || 0), 0);
+  const paidCount = validPurchases.filter(p => p.status === 'PAID').length;
+  const payableCount = validPurchases.filter(p => p.status === 'PAYABLE' || p.status === 'CONFIRMED' || p.status === 'DRAFT').length;
 
   // Clean phone number for WhatsApp
   const cleanPhone = supplier.phone?.replace(/[^0-9]/g, '') || '';

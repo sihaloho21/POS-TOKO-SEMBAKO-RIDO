@@ -1,8 +1,14 @@
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../database';
-import { cloudSetDoc, cloudUpdateDoc, cloudDeleteDoc } from '../firestore-realtime';
-import type { FinanceEvent, ReceivablePayment, MoneyStorageId } from '../types';
+import { cloudSetDoc, cloudUpdateDoc, firestoreDb } from '../firestore-realtime';
+import type { FinanceEvent, Receivable, ReceivablePayment, MoneyStorageId } from '../types';
 import { AuditEngine } from '../audit-engine';
+import { assertOwnerSession, assertSessionRole } from '../utils/security-guard';
+import { getLocalDateString, isFutureLocalDate } from '../utils/date-helper';
+import { doc, getDoc } from 'firebase/firestore';
+
+const VALID_STORAGES: ReadonlyArray<MoneyStorageId> = ['WARUNG', 'IKAN', 'UANG_DIGITAL', 'BUAH'];
+const OWNER_ONLY_LEDGER_TYPES = new Set(['CAPITAL', 'PRIVE', 'INTERNAL_TRANSFER']);
 
 export interface LedgerBalances {
   WARUNG: number;
@@ -57,6 +63,12 @@ export interface AddFinanceTransactionParams {
 }
 
 export class FinanceService {
+  static assertValidStorage(storageId: MoneyStorageId): void {
+    if (!VALID_STORAGES.includes(storageId)) {
+      throw new Error(`Penyimpanan kas tidak valid: ${storageId}`);
+    }
+  }
+
   /**
    * Logs a transaction to the Finance Ledger with the given referenceId (e.g. receivable record),
    * and if receivableId is provided or referenceType === 'RECEIVABLE_PAYMENT', atomically updates
@@ -72,7 +84,15 @@ export class FinanceService {
       Boolean(await db.receivables.get(targetReceivableId));
 
     if (isReceivableRef) {
-      const existingRec = await db.receivables.get(targetReceivableId);
+      let existingRec = await db.receivables.get(targetReceivableId);
+      if (!existingRec && typeof navigator !== 'undefined' && navigator.onLine) {
+        try {
+          const snap = await getDoc(doc(firestoreDb, 'receivables', targetReceivableId));
+          if (snap.exists()) existingRec = snap.data() as Receivable;
+        } catch {
+          // ignore
+        }
+      }
       if (existingRec) {
         return this.recordReceivablePayment({
           cashierId: params.userId,
@@ -100,6 +120,7 @@ export class FinanceService {
       userId: params.userId,
       role: params.role,
       deviceId: params.deviceId,
+      shiftId: params.shiftId,
       timestamp: params.timestamp
     });
 
@@ -117,6 +138,7 @@ export class FinanceService {
   /**
    * Computes current derived ledger balances across all money storages
    * (WARUNG, IKAN, UANG_DIGITAL, BUAH) directly from immutable FinanceEvent entries.
+   * Non-cash events (e.g. POTONG_GAJI accounting markers) do not alter drawer cash balances.
    */
   static async getLedgerBalances(): Promise<LedgerBalances> {
     const allEvents = await db.financeEvents.toArray();
@@ -129,7 +151,9 @@ export class FinanceService {
     };
 
     for (const event of allEvents) {
+      if (event.isNonCash) continue;
       const amount = Number(event.amount || 0);
+      if (!Number.isFinite(amount)) continue;
       if (event.direction === 'IN') {
         balances[event.storageId] = (balances[event.storageId] || 0) + amount;
       } else {
@@ -137,7 +161,11 @@ export class FinanceService {
       }
     }
 
-    balances.TOTAL = (balances.WARUNG || 0) + (balances.IKAN || 0) + (balances.UANG_DIGITAL || 0) + (balances.BUAH || 0);
+    balances.TOTAL =
+      (balances.WARUNG || 0) +
+      (balances.IKAN || 0) +
+      (balances.UANG_DIGITAL || 0) +
+      (balances.BUAH || 0);
     return balances;
   }
 
@@ -154,11 +182,21 @@ export class FinanceService {
     userId: string;
     role?: string;
     deviceId: string;
+    shiftId?: string;
+    isNonCash?: boolean;
     timestamp?: string;
   }): Promise<FinanceEvent> {
-    if (params.amount <= 0) {
+    this.assertValidStorage(params.storageId);
+    if (!Number.isFinite(params.amount) || params.amount <= 0) {
       throw new Error('Nominal transaksi kas harus lebih dari Rp 0');
     }
+
+    const actor = OWNER_ONLY_LEDGER_TYPES.has(params.referenceType)
+      ? await assertOwnerSession(
+          params.userId,
+          `Akses ditolak: Hanya Owner yang dapat mencatat transaksi ${params.referenceType}.`
+        )
+      : await assertSessionRole(['OWNER', 'MANAGER', 'KASIR', 'WAREHOUSE'], params.userId);
 
     const effectiveTimestamp = params.timestamp || new Date().toISOString();
     const financeEventId = uuidv4();
@@ -170,17 +208,20 @@ export class FinanceService {
       referenceId: params.referenceId,
       referenceType: params.referenceType,
       description: params.description,
-      userId: params.userId,
+      userId: actor.userId,
       deviceId: params.deviceId,
+      ...(params.shiftId ? { shiftId: params.shiftId } : {}),
+      ...(params.isNonCash ? { isNonCash: true } : {}),
       timestamp: effectiveTimestamp
     };
 
-    // Use cloudSetDoc to handle local mirror + sync queue atomically
-    await cloudSetDoc('financeEvents', financeEventId, financeEvent);
+    await db.transaction('rw', [db.financeEvents, db.syncQueue], async () => {
+      await cloudSetDoc('financeEvents', financeEventId, financeEvent);
+    });
 
     await AuditEngine.log({
-      userId: params.userId,
-      role: params.role || 'OWNER',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: `FINANCE_LEDGER_${params.direction}`,
       module: 'FINANCE',
@@ -193,18 +234,117 @@ export class FinanceService {
   }
 
   /**
+   * Atomically transfers funds between two storages after verifying source balance and OWNER authorization.
+   */
+  static async transferBetweenStorages(params: {
+    fromStorage: MoneyStorageId;
+    toStorage: MoneyStorageId;
+    amount: number;
+    notes?: string;
+    userId: string;
+    deviceId: string;
+  }): Promise<{ transferRef: string; outEvent: FinanceEvent; inEvent: FinanceEvent }> {
+    this.assertValidStorage(params.fromStorage);
+    this.assertValidStorage(params.toStorage);
+    if (params.fromStorage === params.toStorage) {
+      throw new Error('Kas asal dan kas tujuan tidak boleh sama.');
+    }
+    if (!Number.isFinite(params.amount) || params.amount <= 0) {
+      throw new Error('Nominal transfer harus lebih dari Rp 0.');
+    }
+
+    const actor = await assertOwnerSession(
+      params.userId,
+      'Akses ditolak: Hanya Owner yang berwenang melakukan transfer antar kas.'
+    );
+
+    const balances = await this.getLedgerBalances();
+    const available = balances[params.fromStorage] || 0;
+    if (available < params.amount) {
+      throw new Error(
+        `Saldo ${params.fromStorage.replace('_', ' ')} (Rp ${available.toLocaleString()}) tidak mencukupi untuk transfer Rp ${params.amount.toLocaleString()}.`
+      );
+    }
+
+    const timestamp = new Date().toISOString();
+    const transferRef = `trf_${uuidv4().slice(0, 8)}`;
+    const noteSuffix = params.notes?.trim() ? ` • ${params.notes.trim()}` : '';
+
+    const outEvent: FinanceEvent = {
+      financeEventId: uuidv4(),
+      amount: params.amount,
+      storageId: params.fromStorage,
+      direction: 'OUT',
+      referenceId: transferRef,
+      referenceType: 'INTERNAL_TRANSFER',
+      description: `Transfer Keluar ke ${params.toStorage.replace('_', ' ')}${noteSuffix}`,
+      userId: actor.userId,
+      deviceId: params.deviceId,
+      timestamp
+    };
+
+    const inEvent: FinanceEvent = {
+      financeEventId: uuidv4(),
+      amount: params.amount,
+      storageId: params.toStorage,
+      direction: 'IN',
+      referenceId: transferRef,
+      referenceType: 'INTERNAL_TRANSFER',
+      description: `Transfer Masuk dari ${params.fromStorage.replace('_', ' ')}${noteSuffix}`,
+      userId: actor.userId,
+      deviceId: params.deviceId,
+      timestamp
+    };
+
+    await db.transaction('rw', [db.financeEvents, db.syncQueue], async () => {
+      await cloudSetDoc('financeEvents', outEvent.financeEventId, outEvent);
+      await cloudSetDoc('financeEvents', inEvent.financeEventId, inEvent);
+    });
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: params.deviceId,
+      action: 'FINANCE_INTERNAL_TRANSFER',
+      module: 'FINANCE',
+      referenceId: transferRef,
+      reason: `Transfer Rp ${params.amount.toLocaleString()} (${params.fromStorage} -> ${params.toStorage})`,
+      after: { transferRef, outEvent, inEvent }
+    });
+
+    return { transferRef, outEvent, inEvent };
+  }
+
+  /**
    * Atomically processes a debt/receivable repayment
    */
   static async recordReceivablePayment(
     params: RecordReceivablePaymentParams
   ): Promise<RecordReceivablePaymentResult> {
-    if (!params.amount || Number.isNaN(params.amount) || params.amount <= 0) {
+    this.assertValidStorage(params.moneyStorageId);
+    if (!params.amount || !Number.isFinite(params.amount) || params.amount <= 0) {
       throw new Error('Nominal pembayaran harus lebih dari Rp 0');
     }
 
-    const receivable = await db.receivables.get(params.receivableId);
+    const actor = await assertSessionRole(['OWNER', 'MANAGER', 'KASIR'], params.cashierId);
+
+    let receivable = await db.receivables.get(params.receivableId);
+    if (!receivable && typeof navigator !== 'undefined' && navigator.onLine) {
+      try {
+        const snap = await getDoc(doc(firestoreDb, 'receivables', params.receivableId));
+        if (snap.exists()) {
+          receivable = snap.data() as Receivable;
+          await db.receivables.put(receivable);
+        }
+      } catch {
+        // ignore fallback lookup error
+      }
+    }
     if (!receivable) {
       throw new Error('Data piutang tidak ditemukan');
+    }
+    if (receivable.status === 'VOIDED' || receivable.status === 'PAID' || receivable.remainingAmount <= 0) {
+      throw new Error('Piutang ini sudah lunas atau dibatalkan.');
     }
     if (params.amount > receivable.remainingAmount) {
       throw new Error('Nominal pembayaran melebihi sisa tagihan piutang');
@@ -212,25 +352,42 @@ export class FinanceService {
 
     const now = new Date();
     let effectiveTimestamp = now.toISOString();
+    const todayStr = getLocalDateString(now);
 
     if (params.paymentDate) {
-      const parsedDate = new Date(
-        params.paymentDate.includes('T') ? params.paymentDate : `${params.paymentDate}T00:00:00`
-      );
-      if (!Number.isNaN(parsedDate.getTime())) {
-        const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-        if (parsedDate.getTime() <= todayEnd.getTime()) {
-          const isSameDay =
-            parsedDate.getFullYear() === now.getFullYear() &&
-            parsedDate.getMonth() === now.getMonth() &&
-            parsedDate.getDate() === now.getDate();
-
-          if (!isSameDay) {
-            parsedDate.setHours(now.getHours(), now.getMinutes(), now.getSeconds(), now.getMilliseconds());
-            effectiveTimestamp = parsedDate.toISOString();
-          }
-        }
+      const cleanDateStr = params.paymentDate.trim().slice(0, 10);
+      if (isFutureLocalDate(cleanDateStr)) {
+        throw new Error('Tanggal pembayaran tidak boleh di masa depan.');
       }
+      const createdDateStr = getLocalDateString(receivable.createdAt);
+      if (cleanDateStr < createdDateStr) {
+        throw new Error(`Tanggal pembayaran (${cleanDateStr}) tidak boleh sebelum tanggal nota (${createdDateStr}).`);
+      }
+
+      const parsedDate = new Date(
+        params.paymentDate.includes('T') ? params.paymentDate : `${cleanDateStr}T00:00:00`
+      );
+      if (Number.isNaN(parsedDate.getTime())) {
+        throw new Error('Format tanggal pembayaran tidak valid.');
+      }
+      if (cleanDateStr !== todayStr) {
+        parsedDate.setHours(now.getHours(), now.getMinutes(), now.getSeconds(), now.getMilliseconds());
+        effectiveTimestamp = parsedDate.toISOString();
+      }
+    }
+
+    // Duplicate payment guard within 5 seconds
+    const recentPayments = await db.receivablePayments
+      .where('receivableId')
+      .equals(params.receivableId)
+      .toArray();
+    const duplicate = recentPayments.find(p =>
+      p.amount === params.amount &&
+      p.userId === actor.userId &&
+      Math.abs(now.getTime() - new Date(p.timestamp).getTime()) < 5000
+    );
+    if (duplicate) {
+      throw new Error('Pembayaran ganda terdeteksi. Mohon tunggu beberapa detik sebelum mengirim ulang.');
     }
 
     const customer = await db.customers.get(params.customerId);
@@ -259,8 +416,9 @@ export class FinanceService {
       referenceId: params.receivableId,
       referenceType: 'RECEIVABLE_PAYMENT',
       description: finalDescription,
-      userId: params.cashierId,
+      userId: actor.userId,
       deviceId: params.deviceId,
+      ...(params.shiftId ? { shiftId: params.shiftId } : {}),
       timestamp: effectiveTimestamp
     };
 
@@ -270,9 +428,12 @@ export class FinanceService {
       amount: params.amount,
       paymentMethodId: params.paymentMethodId,
       moneyStorageId: params.moneyStorageId,
-      userId: params.cashierId,
+      userId: actor.userId,
+      deviceId: params.deviceId,
+      ...(params.shiftId ? { shiftId: params.shiftId } : {}),
+      financeEventId,
       timestamp: effectiveTimestamp,
-      paymentDate: params.paymentDate || effectiveTimestamp.slice(0, 10),
+      paymentDate: params.paymentDate?.trim().slice(0, 10) || todayStr,
       notes: params.notes?.trim() || undefined
     };
 
@@ -280,18 +441,30 @@ export class FinanceService {
     const storageBalanceBefore = balancesBefore[params.moneyStorageId] || 0;
     const storageBalanceAfter = storageBalanceBefore + params.amount;
 
-    // Use cloud helpers for atomic operations
-    await cloudSetDoc('financeEvents', financeEventId, financeEvent);
-    await cloudSetDoc('receivablePayments', paymentId, paymentRecord);
-    await cloudUpdateDoc('receivables', params.receivableId, {
-      paidAmount: newPaidAmount,
-      remainingAmount: newRemainingAmount,
-      status: newStatus
-    });
+    await db.transaction(
+      'rw',
+      [db.financeEvents, db.receivablePayments, db.receivables, db.syncQueue],
+      async () => {
+        // Re-check receivable remaining inside transaction for concurrency safety
+        const freshRec = await db.receivables.get(params.receivableId);
+        if (freshRec && params.amount > freshRec.remainingAmount) {
+          throw new Error('Nominal pembayaran melebihi sisa tagihan piutang terkini.');
+        }
+
+        await cloudSetDoc('financeEvents', financeEventId, financeEvent);
+        await cloudSetDoc('receivablePayments', paymentId, paymentRecord);
+        await cloudUpdateDoc('receivables', params.receivableId, {
+          paidAmount: newPaidAmount,
+          remainingAmount: newRemainingAmount,
+          status: newStatus,
+          updatedAt: effectiveTimestamp
+        });
+      }
+    );
 
     await AuditEngine.log({
-      userId: params.cashierId,
-      role: params.role || 'OWNER',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: params.deviceId,
       action: 'SETTLE_RECEIVABLE',
       module: 'RECEIVABLES',
@@ -299,6 +472,7 @@ export class FinanceService {
       reason: finalDescription,
       after: {
         paymentId,
+        financeEventId,
         amount: params.amount,
         paidAmount: newPaidAmount,
         remainingAmount: newRemainingAmount,

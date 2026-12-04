@@ -1,22 +1,37 @@
 import { db } from '../database';
-import { cloudSetDoc, cloudUpdateDoc, cloudDeleteDoc } from '../firestore-realtime';
+import { cloudUpdateDoc, cloudDeleteDoc, firestoreDb } from '../firestore-realtime';
 import { AuditEngine } from '../audit-engine';
-import type { Receivable, ReceivablePayment, FinanceEvent } from '../types';
+import type { Receivable, ReceivablePayment } from '../types';
+import { assertOwnerSession } from '../utils/security-guard';
+import { doc, getDoc } from 'firebase/firestore';
 
 export class ReceivableService {
   /**
    * Updates the due date of a receivable.
    */
   static async updateDueDate(
-    receivableId: string, 
-    newDueDate: string, 
-    reason: string, 
+    receivableId: string,
+    newDueDate: string,
+    reason: string,
     userId: string,
     deviceId: string,
-    role: string
+    _role?: string
   ): Promise<void> {
+    const actor = await assertOwnerSession(
+      userId,
+      'Akses ditolak: Hanya Owner yang diperbolehkan mengubah tanggal jatuh tempo piutang.'
+    );
+
+    const parsedDue = new Date(newDueDate);
+    if (!newDueDate || Number.isNaN(parsedDue.getTime())) {
+      throw new Error('Format tanggal jatuh tempo tidak valid.');
+    }
+
     const receivable = await db.receivables.get(receivableId);
     if (!receivable) throw new Error('Piutang tidak ditemukan');
+    if (receivable.status === 'PAID' || receivable.status === 'VOIDED') {
+      throw new Error('Jatuh tempo tidak dapat diubah pada piutang yang sudah lunas atau dibatalkan.');
+    }
 
     const timestamp = new Date().toISOString();
     const updates = {
@@ -24,13 +39,11 @@ export class ReceivableService {
       updatedAt: timestamp
     };
 
-    // 1. Cloud Firestore update (handles local mirror + sync queue)
     await cloudUpdateDoc('receivables', receivableId, updates);
 
-    // 3. Audit log
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'UPDATE_RECEIVABLE_DUE_DATE',
       module: 'RECEIVABLES',
@@ -42,26 +55,23 @@ export class ReceivableService {
 
   /**
    * Deletes a receivable and all associated payments/finance events.
-   * Restricted to Owner as per user request.
+   * Restricted to verified Owner session.
    */
   static async deleteReceivable(
-    receivableId: string, 
-    userId: string, 
+    receivableId: string,
+    userId: string,
     deviceId: string,
-    role: string
+    _role?: string
   ): Promise<void> {
-    if (role !== 'OWNER') {
-      throw new Error('Hanya Owner yang diperbolehkan menghapus data piutang.');
-    }
+    const actor = await assertOwnerSession(
+      userId,
+      'Hanya Owner yang diperbolehkan menghapus data piutang.'
+    );
 
-    // 1. Try to get receivable from local, fallback to Firestore
     let receivable = await db.receivables.get(receivableId);
-    
-    // If not in local, try to fetch from cloud to get transactionId for voiding
-    if (!receivable) {
+
+    if (!receivable && typeof navigator !== 'undefined' && navigator.onLine) {
       try {
-        const { getDoc, doc } = await import('firebase/firestore');
-        const { db: firestoreDb } = await import('@/firebase/config');
         const docSnap = await getDoc(doc(firestoreDb, 'receivables', receivableId));
         if (docSnap.exists()) {
           receivable = docSnap.data() as Receivable;
@@ -71,46 +81,82 @@ export class ReceivableService {
       }
     }
 
-    // 2. Delete the receivable (handles local mirror + sync queue)
-    await cloudDeleteDoc('receivables', receivableId);
-
-    // 3. Get and delete all associated payments (Cloud & Local)
-    // We try local first, but we should also check cloud if possible.
-    // For now, local is usually in sync due to real-time listeners.
     const payments = await db.receivablePayments
       .where('receivableId')
       .equals(receivableId)
       .toArray();
 
-    for (const payment of payments) {
-      // Find finance events that reference this payment
-      const financeEvents = await db.financeEvents
+    // Collect all finance event IDs tied to this receivable (payments + direct advance expense)
+    const feIdsToDelete = new Set<string>();
+    for (const p of payments) {
+      if (p.financeEventId) feIdsToDelete.add(p.financeEventId);
+      const legacyPaymentFes = await db.financeEvents
         .where('referenceId')
-        .equals(payment.paymentId)
+        .equals(p.paymentId)
         .toArray();
-      
-      for (const fe of financeEvents) {
-        await cloudDeleteDoc('financeEvents', fe.financeEventId);
-      }
-
-      await cloudDeleteDoc('receivablePayments', payment.paymentId);
+      legacyPaymentFes.forEach(fe => feIdsToDelete.add(fe.financeEventId));
     }
 
-    // 4. Update the source transaction if it exists (remove receivableId reference)
-    if (receivable?.transactionId) {
-      const transaction = await db.transactions.get(receivable.transactionId);
-      if (transaction) {
-        await cloudUpdateDoc('transactions', transaction.transactionId, {
-          receivableId: null,
-          status: 'VOIDED' // Mark as voided since the piutang is deleted
-        });
+    const recRefFes = await db.financeEvents
+      .where('referenceId')
+      .equals(receivableId)
+      .toArray();
+    for (const fe of recRefFes) {
+      if (fe.referenceType === 'RECEIVABLE_PAYMENT' || fe.referenceType === 'EXPENSE' || fe.referenceType === 'POTONG_GAJI') {
+        feIdsToDelete.add(fe.financeEventId);
       }
     }
 
-    // 5. Audit log
+    const transaction = receivable?.transactionId
+      ? await db.transactions.get(receivable.transactionId)
+      : undefined;
+
+    const linkedShift = receivable
+      ? await db.shifts
+          .filter(
+            s =>
+              s.staffReceivableId === receivableId ||
+              (Boolean(receivable.shiftId) && s.shiftId === receivable.shiftId)
+          )
+          .first()
+      : undefined;
+
+    await db.transaction(
+      'rw',
+      [db.receivables, db.receivablePayments, db.financeEvents, db.transactions, db.shifts, db.syncQueue],
+      async () => {
+        await cloudDeleteDoc('receivables', receivableId);
+
+        for (const feId of feIdsToDelete) {
+          await cloudDeleteDoc('financeEvents', feId);
+        }
+
+        for (const payment of payments) {
+          await cloudDeleteDoc('receivablePayments', payment.paymentId);
+        }
+
+        if (transaction) {
+          await cloudUpdateDoc('transactions', transaction.transactionId, {
+            receivableId: undefined,
+            status: 'VOIDED'
+          });
+        }
+
+        if (linkedShift) {
+          await cloudUpdateDoc('shifts', linkedShift.shiftId, {
+            discrepancyApprovalStatus: 'PENDING',
+            staffReceivableId: undefined,
+            discrepancyResolvedBy: undefined,
+            discrepancyResolvedAt: undefined,
+            discrepancyResolutionNotes: undefined
+          });
+        }
+      }
+    );
+
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'DELETE_RECEIVABLE',
       module: 'RECEIVABLES',
@@ -121,26 +167,24 @@ export class ReceivableService {
   }
 
   /**
-   * Deletes a single payment record.
+   * Deletes a single payment record and reverses its linked FinanceEvent.
    * Recalculates the receivable balance.
    */
   static async deletePayment(
-    paymentId: string, 
-    userId: string, 
+    paymentId: string,
+    userId: string,
     deviceId: string,
-    role: string
+    _role?: string
   ): Promise<void> {
-    if (role !== 'OWNER') {
-      throw new Error('Hanya Owner yang diperbolehkan menghapus data pembayaran.');
-    }
+    const actor = await assertOwnerSession(
+      userId,
+      'Hanya Owner yang diperbolehkan menghapus data pembayaran.'
+    );
 
     let payment = await db.receivablePayments.get(paymentId);
-    
-    // Cloud fallback for payment
-    if (!payment) {
+
+    if (!payment && typeof navigator !== 'undefined' && navigator.onLine) {
       try {
-        const { getDoc, doc } = await import('firebase/firestore');
-        const { db: firestoreDb } = await import('@/firebase/config');
         const docSnap = await getDoc(doc(firestoreDb, 'receivablePayments', paymentId));
         if (docSnap.exists()) {
           payment = docSnap.data() as ReceivablePayment;
@@ -151,8 +195,6 @@ export class ReceivableService {
     }
 
     if (!payment) {
-      // If still not found, we can't do much about recalculating balance, 
-      // but we should still try to delete from cloud if it exists there
       await cloudDeleteDoc('receivablePayments', paymentId);
       await db.receivablePayments.delete(paymentId);
       return;
@@ -160,57 +202,87 @@ export class ReceivableService {
 
     const receivableId = payment.receivableId;
     let receivable = await db.receivables.get(receivableId);
-
-    // 1. Delete associated finance events
-    const financeEvents = await db.financeEvents
-      .where('referenceId')
-      .equals(paymentId)
-      .toArray();
-    
-    for (const fe of financeEvents) {
-      await cloudDeleteDoc('financeEvents', fe.financeEventId);
-    }
-
-    // 2. Delete the payment record
-    await cloudDeleteDoc('receivablePayments', paymentId);
-
-    // 3. Recalculate receivable balance
-    if (!receivable) {
-      // Cloud fallback for receivable
+    if (!receivable && typeof navigator !== 'undefined' && navigator.onLine) {
       try {
-        const { getDoc, doc } = await import('firebase/firestore');
-        const { db: firestoreDb } = await import('@/firebase/config');
         const docSnap = await getDoc(doc(firestoreDb, 'receivables', receivableId));
         if (docSnap.exists()) {
           receivable = docSnap.data() as Receivable;
         }
-      } catch (err) {}
+      } catch {
+        // ignore
+      }
     }
 
-    if (receivable) {
-      const remainingPayments = await db.receivablePayments
-        .where('receivableId')
+    // Collect linked FinanceEvent IDs reliably
+    const feIdsToDelete = new Set<string>();
+    if (payment.financeEventId) {
+      feIdsToDelete.add(payment.financeEventId);
+    }
+
+    const legacyPaymentFes = await db.financeEvents
+      .where('referenceId')
+      .equals(paymentId)
+      .toArray();
+    legacyPaymentFes.forEach(fe => feIdsToDelete.add(fe.financeEventId));
+
+    // Fallback: FinanceService.recordReceivablePayment stores referenceId = receivableId
+    if (feIdsToDelete.size === 0) {
+      const recFes = await db.financeEvents
+        .where('referenceId')
         .equals(receivableId)
         .toArray();
-      
-      const newPaidAmount = remainingPayments.reduce((sum, p) => sum + p.amount, 0);
-      const newRemainingAmount = receivable.totalAmount - newPaidAmount;
-      const newStatus: 'PAID' | 'PARTIAL' | 'OPEN' = newRemainingAmount <= 0 ? 'PAID' : newPaidAmount > 0 ? 'PARTIAL' : 'OPEN';
-
-      const updates = {
-        paidAmount: newPaidAmount,
-        remainingAmount: newRemainingAmount,
-        status: newStatus,
-        updatedAt: new Date().toISOString()
-      };
-
-      await cloudUpdateDoc('receivables', receivableId, updates);
+      const matchedFe =
+        recFes.find(
+          fe =>
+            (fe.referenceType === 'RECEIVABLE_PAYMENT' || fe.referenceType === 'POTONG_GAJI') &&
+            Math.abs(fe.amount - payment!.amount) < 0.01 &&
+            fe.timestamp === payment!.timestamp
+        ) ||
+        recFes.find(
+          fe =>
+            (fe.referenceType === 'RECEIVABLE_PAYMENT' || fe.referenceType === 'POTONG_GAJI') &&
+            Math.abs(fe.amount - payment!.amount) < 0.01 &&
+            fe.userId === payment!.userId
+        );
+      if (matchedFe) {
+        feIdsToDelete.add(matchedFe.financeEventId);
+      }
     }
 
-    // 4. Audit log
+    await db.transaction(
+      'rw',
+      [db.financeEvents, db.receivablePayments, db.receivables, db.syncQueue],
+      async () => {
+        for (const feId of feIdsToDelete) {
+          await cloudDeleteDoc('financeEvents', feId);
+        }
+
+        await cloudDeleteDoc('receivablePayments', paymentId);
+
+        if (receivable) {
+          const remainingPayments = await db.receivablePayments
+            .where('receivableId')
+            .equals(receivableId)
+            .toArray();
+
+          const newPaidAmount = remainingPayments.reduce((sum, p) => sum + p.amount, 0);
+          const newRemainingAmount = Math.max(0, receivable.totalAmount - newPaidAmount);
+          const newStatus: 'PAID' | 'PARTIAL' | 'OPEN' =
+            newRemainingAmount <= 0 ? 'PAID' : newPaidAmount > 0 ? 'PARTIAL' : 'OPEN';
+
+          await cloudUpdateDoc('receivables', receivableId, {
+            paidAmount: newPaidAmount,
+            remainingAmount: newRemainingAmount,
+            status: newStatus,
+            updatedAt: new Date().toISOString()
+          });
+        }
+      }
+    );
+
     await AuditEngine.log({
-      userId,
-      role,
+      userId: actor.userId,
+      role: actor.role,
       deviceId,
       action: 'DELETE_RECEIVABLE_PAYMENT',
       module: 'RECEIVABLES',

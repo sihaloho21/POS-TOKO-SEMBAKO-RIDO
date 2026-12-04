@@ -29,6 +29,9 @@ import type { Customer } from '@/core/types';
 import { useToastStore } from '@/core/toast-store';
 import { useAuthStore } from '@/core/auth-store';
 import { DataResetService } from '@/core/services/data-reset-service';
+import { cloudDeleteDoc } from '@/core/firestore-realtime';
+import { assertOwnerSession } from '@/core/utils/security-guard';
+import { AuditEngine } from '@/core/audit-engine';
 
 const TIER_BADGE_STYLE: Record<string, { badge: string; bar: string; text: string }> = {
   BRONZE: {
@@ -248,12 +251,17 @@ export default function Customers() {
     if (!deletingCustomer) return;
     setIsDeleting(true);
     try {
+      const actor = await assertOwnerSession(
+        currentUser?.userId,
+        'Akses ditolak: Hanya Owner yang berwenang menghapus data pelanggan.'
+      );
+
       const customerId = deletingCustomer.customerId;
-      // Check if customer has unpaid receivables
+      // Check if customer has unpaid receivables (excluding VOIDED)
       const unpaidReceivables = await db.receivables
         .where('customerId')
         .equals(customerId)
-        .filter(r => r.status !== 'PAID' && (r.remainingAmount || 0) > 0)
+        .filter(r => r.status !== 'PAID' && r.status !== 'VOIDED' && (r.remainingAmount || 0) > 0)
         .count();
 
       if (unpaidReceivables > 0) {
@@ -262,16 +270,15 @@ export default function Customers() {
         return;
       }
 
-      const timestamp = new Date().toISOString();
-      await db.customers.delete(customerId);
-      await db.syncQueue.add({
-        entityType: 'customers',
-        entityId: customerId,
-        action: 'DELETE',
-        payload: { customerId },
-        status: 'PENDING',
-        retryCount: 0,
-        createdAt: timestamp
+      await cloudDeleteDoc('customers', customerId);
+      await AuditEngine.log({
+        userId: actor.userId,
+        role: actor.role,
+        deviceId: 'system',
+        action: 'DELETE_CUSTOMER',
+        module: 'CUSTOMERS',
+        referenceId: customerId,
+        before: deletingCustomer
       });
 
       if (viewingLoyaltyId === customerId) setViewingLoyaltyId(null);
@@ -280,9 +287,9 @@ export default function Customers() {
 
       addToast(`Data pelanggan "${deletingCustomer.name}" berhasil dihapus.`, 'success');
       setDeletingCustomer(null);
-    } catch (error) {
+    } catch (error: any) {
       console.error('Failed to delete customer:', error);
-      addToast('Gagal menghapus data pelanggan.', 'error');
+      addToast(error?.message || 'Gagal menghapus data pelanggan.', 'error');
     } finally {
       setIsDeleting(false);
     }
@@ -486,13 +493,15 @@ export default function Customers() {
                           >
                             <Edit size={18} />
                           </button>
-                          <button 
-                            onClick={() => setDeletingCustomer(customer)}
-                            className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-all"
-                            title="Hapus Pelanggan"
-                          >
-                            <Trash2 size={18} />
-                          </button>
+                          {isOwner && (
+                            <button 
+                              onClick={() => setDeletingCustomer(customer)}
+                              className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-all"
+                              title="Hapus Pelanggan"
+                            >
+                              <Trash2 size={18} />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

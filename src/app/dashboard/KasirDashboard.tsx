@@ -90,6 +90,15 @@ export default function KasirDashboard({ onNavigate }: KasirDashboardProps) {
       .sort((a, b) => new Date(b.clientTimestamp || 0).getTime() - new Date(a.clientTimestamp || 0).getTime());
   }, [allTransactions]);
 
+  // Live closing metrics aligned with ShiftService (handles RETURN, partial payment, drawer expenses, receivable cash)
+  const liveShiftMetrics = useLiveQuery(
+    async () => {
+      if (!currentShift?.shiftId) return null;
+      return ShiftService.getShiftClosingMetrics(currentShift.shiftId);
+    },
+    [currentShift?.shiftId, allTransactions.length]
+  );
+
   // Clock Out Modal State
   const [isClockOutModalOpen, setIsClockOutModalOpen] = useState(false);
   const [actualCashInput, setActualCashInput] = useState('');
@@ -115,24 +124,16 @@ export default function KasirDashboard({ onNavigate }: KasirDashboardProps) {
   }, []);
 
   // Compute shift financial & operational stats
-  const completedTxs = shiftTransactions?.filter(tx => tx.status === 'COMPLETED') || [];
-  const totalCompletedCount = completedTxs.length;
-  const totalSalesVolume = completedTxs.reduce((acc, tx) => acc + tx.total, 0);
-
-  const cashSales = completedTxs
-    .filter(tx => tx.paymentMethodId === 'CASH')
-    .reduce((acc, tx) => acc + tx.total, 0);
-
-  const nonCashSales = completedTxs
-    .filter(tx => tx.paymentMethodId !== 'CASH')
-    .reduce((acc, tx) => acc + tx.total, 0);
-
-  const shiftGajianSales = completedTxs
-    .filter(tx => tx.type === 'GAJIAN')
-    .reduce((acc, tx) => acc + tx.total, 0);
+  const totalCompletedCount = liveShiftMetrics?.transactionCount ?? 0;
+  const totalSalesVolume = liveShiftMetrics?.omzet ?? 0;
+  const cashSales = liveShiftMetrics?.cashSales ?? 0;
+  const nonCashSales = Object.entries(liveShiftMetrics?.paymentBreakdown || {})
+    .filter(([k]) => k !== 'CASH' && k !== 'GAJIAN')
+    .reduce((acc, [, v]) => acc + Number(v || 0), 0);
+  const shiftGajianSales = liveShiftMetrics?.paymentBreakdown?.GAJIAN ?? 0;
 
   const startingCash = currentShift?.startingCash || 0;
-  const expectedDrawerCash = startingCash + cashSales;
+  const expectedDrawerCash = liveShiftMetrics?.expectedCash ?? startingCash;
 
   // Clock Out Discrepancy calculation
   const actualCashNum = Number(actualCashInput) || 0;
@@ -148,25 +149,15 @@ export default function KasirDashboard({ onNavigate }: KasirDashboardProps) {
 
     setIsPrintingSummary(true);
     try {
-      // Query completed transactions in this shift
-      const txs = await db.transactions
-        .where('shiftId')
-        .equals(shift.shiftId)
-        .filter(t => t.status === 'COMPLETED')
-        .toArray();
+      const metrics = await ShiftService.getShiftClosingMetrics(shift.shiftId);
+      const txCount = shift.totalTransactionCount !== undefined ? shift.totalTransactionCount : metrics.transactionCount;
+      const sales = shift.totalSales !== undefined ? shift.totalSales : metrics.omzet;
+      const cash = metrics.cashSales;
+      const nonCash = Object.entries(metrics.paymentBreakdown || {})
+        .filter(([k]) => k !== 'CASH' && k !== 'GAJIAN')
+        .reduce((acc, [, v]) => acc + Number(v || 0), 0);
 
-      const txCount = shift.totalTransactionCount !== undefined ? shift.totalTransactionCount : txs.length;
-      const sales = shift.totalSales !== undefined ? shift.totalSales : txs.reduce((acc, t) => acc + t.total, 0);
-
-      const cash = txs
-        .filter(t => t.paymentMethodId === 'CASH')
-        .reduce((acc, t) => acc + t.total, 0);
-
-      const nonCash = txs
-        .filter(t => t.paymentMethodId !== 'CASH')
-        .reduce((acc, t) => acc + t.total, 0);
-
-      const expected = shift.expectedCash !== undefined ? shift.expectedCash : (shift.startingCash + cash);
+      const expected = shift.expectedCash !== undefined ? shift.expectedCash : metrics.expectedCash;
       const actual = shift.actualCash;
       const disc = actual !== undefined ? actual - expected : undefined;
 
@@ -192,6 +183,7 @@ export default function KasirDashboard({ onNavigate }: KasirDashboardProps) {
       setTimeout(() => setPrintSuccessToast(''), 4000);
     } catch (err: any) {
       console.error('Print summary error:', err);
+      addToast(err?.message || 'Gagal mencetak ringkasan shift.', 'error');
     } finally {
       setIsPrintingSummary(false);
     }
@@ -199,8 +191,13 @@ export default function KasirDashboard({ onNavigate }: KasirDashboardProps) {
 
   const handleConfirmClockOut = async () => {
     if (!currentShift) return;
-    if (!actualCashInput) {
+    if (!actualCashInput.trim()) {
       setClockOutError('Masukkan jumlah uang fisik di laci kasir.');
+      return;
+    }
+    const parsedCash = Number(actualCashInput);
+    if (!Number.isFinite(parsedCash) || parsedCash < 0) {
+      setClockOutError('Jumlah uang fisik di laci tidak boleh negatif.');
       return;
     }
 
@@ -210,9 +207,11 @@ export default function KasirDashboard({ onNavigate }: KasirDashboardProps) {
     try {
       const closedShift = await ShiftService.clockOut({
         shiftId: currentShift.shiftId,
-        actualCash: actualCashNum,
+        callerUserId: currentUser?.userId,
+        actualCash: parsedCash,
         transactionCount: totalCompletedCount,
-        notes: clockOutNotes.trim()
+        notes: clockOutNotes.trim(),
+        currentDeviceId: deviceId
       });
 
       if (closedShift.notes) {

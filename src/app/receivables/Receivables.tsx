@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '@/core/database';
 import { useAuthStore } from '@/core/auth-store';
@@ -14,6 +14,7 @@ import type { Receivable, Customer, Transaction, ReceivablePayment } from '@/cor
 import { RecordPaymentModal } from './RecordPaymentModal';
 import { StaffDebtManager } from './StaffDebtManager';
 import { format, differenceInDays, isPast, parseISO } from 'date-fns';
+import { getLocalDateString } from '@/core/utils/date-helper';
 import {
   CreditCard,
   Search,
@@ -72,11 +73,12 @@ export default function Receivables() {
 
   // Payment Form States (for Bulk Customer FIFO Settlement)
   const [paymentAmount, setPaymentAmount] = useState<number>(0);
-  const [paymentDate, setPaymentDate] = useState<string>(() => format(new Date(), 'yyyy-MM-dd'));
+  const [paymentDate, setPaymentDate] = useState<string>(() => getLocalDateString());
   const [paymentMethodId, setPaymentMethodId] = useState<'CASH' | 'QRIS' | 'TRANSFER'>('CASH');
-  const [moneyStorageId, setMoneyStorageId] = useState<'WARUNG' | 'IKAN' | 'UANG_DIGITAL'>('WARUNG');
+  const [moneyStorageId, setMoneyStorageId] = useState<'WARUNG' | 'IKAN' | 'UANG_DIGITAL' | 'BUAH'>('WARUNG');
   const [paymentNotes, setPaymentNotes] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
 
   // Due Date Edit State
   const [newDueDate, setNewDueDate] = useState('');
@@ -130,7 +132,12 @@ export default function Receivables() {
         .filter(c => c.name.toLowerCase().startsWith('kasir') || c.notes?.includes('Karyawan') || c.notes?.includes('Kasbon'))
         .map(c => c.customerId)
     );
-    return receivables.filter(r => r.remainingAmount > 0 && (staffCustomerIds.has(r.customerId) || r.transactionId.startsWith('SHIFT-') || r.transactionId.startsWith('KASBON-'))).length;
+    return receivables.filter(
+      r =>
+        r.remainingAmount > 0 &&
+        r.status !== 'VOIDED' &&
+        (r.isStaffDebt || staffCustomerIds.has(r.customerId) || r.transactionId.startsWith('SHIFT-') || r.transactionId.startsWith('KASBON-'))
+    ).length;
   }, [receivables, customers]);
 
   // Auto-detect and sync overdue receivables in background
@@ -309,6 +316,10 @@ export default function Receivables() {
   };
 
   const openDueDateModal = (receivable: Receivable) => {
+    if (currentUser?.role !== 'OWNER') {
+      addToast('Hanya Owner yang diizinkan mengubah tanggal jatuh tempo piutang.', 'error');
+      return;
+    }
     setSelectedReceivable(receivable);
     setNewDueDate(receivable.dueDate.slice(0, 10));
     setDueDateReason('');
@@ -318,7 +329,7 @@ export default function Receivables() {
   const openBulkSettleModal = (customer: Customer, totalDebt: number) => {
     setSelectedCustomerForBulk(customer);
     setPaymentAmount(totalDebt);
-    setPaymentDate(format(new Date(), 'yyyy-MM-dd'));
+    setPaymentDate(getLocalDateString());
     setPaymentMethodId('CASH');
     setMoneyStorageId('WARUNG');
     setPaymentNotes('');
@@ -327,7 +338,7 @@ export default function Receivables() {
 
   const handleBulkSettleCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedCustomerForBulk || !currentUser) return;
+    if (!selectedCustomerForBulk || !currentUser || isSubmittingRef.current) return;
 
     const activeInvoices = enrichedReceivables
       .filter(r => r.customerId === selectedCustomerForBulk.customerId && r.remainingAmount > 0 && r.effectiveStatus !== 'VOIDED')
@@ -340,13 +351,14 @@ export default function Receivables() {
       return;
     }
 
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     try {
       // Pre-validate paymentDate against all invoices that will receive an allocation
       let previewRemain = paymentAmount;
       for (const inv of activeInvoices) {
         if (previewRemain <= 0) break;
-        const invCreatedStr = format(new Date(inv.createdAt), 'yyyy-MM-dd');
+        const invCreatedStr = getLocalDateString(inv.createdAt);
         if (paymentDate < invCreatedStr) {
           throw new Error(
             `Tanggal pembayaran (${paymentDate}) tidak boleh sebelum tanggal nota #${inv.receiptNumber} (${invCreatedStr})`
@@ -395,6 +407,7 @@ export default function Receivables() {
     } catch (err: any) {
       addToast(err.message || 'Gagal memproses pelunasan kolektif', 'error');
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -402,6 +415,10 @@ export default function Receivables() {
   const handleUpdateDueDate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedReceivable || !currentUser || !newDueDate) return;
+    if (currentUser.role !== 'OWNER') {
+      addToast('Hanya Owner yang diizinkan mengubah tanggal jatuh tempo piutang.', 'error');
+      return;
+    }
 
     setIsSubmitting(true);
     try {
@@ -629,7 +646,7 @@ export default function Receivables() {
           <p className="text-2xl font-black text-blue-400 tabular-nums">
             {summary.totalOutstanding + summary.totalCollected > 0
               ? `${((summary.totalCollected / (summary.totalOutstanding + summary.totalCollected)) * 100).toFixed(1)}%`
-              : '100%'}
+              : '-'}
           </p>
           <p className="text-[11px] font-medium text-slate-400 mt-1">
             Persentase pelunasan piutang
@@ -837,11 +854,11 @@ export default function Receivables() {
                           <span className="text-xs font-bold text-slate-700 tabular-nums">
                             {format(new Date(inv.dueDate), 'dd MMM yyyy')}
                           </span>
-                          {inv.remainingAmount > 0 && (
+                          {inv.remainingAmount > 0 && currentUser?.role === 'OWNER' && (
                             <button
                               onClick={() => openDueDateModal(inv)}
                               className="p-1 text-slate-400 hover:text-blue-600 rounded-lg hover:bg-blue-50 transition-all"
-                              title="Ubah Tanggal Jatuh Tempo"
+                              title="Ubah Tanggal Jatuh Tempo (Owner Only)"
                             >
                               <Edit3 size={13} />
                             </button>
@@ -1206,7 +1223,7 @@ export default function Receivables() {
                   <input
                     type="date"
                     required
-                    max={format(new Date(), 'yyyy-MM-dd')}
+                    max={getLocalDateString()}
                     value={paymentDate ?? ''}
                     onChange={(e) => setPaymentDate(e.target.value)}
                     className="w-full p-3 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-emerald-500"
@@ -1241,10 +1258,11 @@ export default function Receivables() {
                   </label>
                   <select
                     value={moneyStorageId ?? 'WARUNG'}
-                    onChange={(e) => setMoneyStorageId(e.target.value as 'WARUNG' | 'IKAN' | 'UANG_DIGITAL')}
+                    onChange={(e) => setMoneyStorageId(e.target.value as 'WARUNG' | 'IKAN' | 'UANG_DIGITAL' | 'BUAH')}
                     className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold outline-none"
                   >
                     <option value="WARUNG">KAS WARUNG</option>
+                    <option value="BUAH">KAS BUAH</option>
                     <option value="IKAN">KAS IKAN</option>
                     <option value="UANG_DIGITAL">UANG DIGITAL</option>
                   </select>
