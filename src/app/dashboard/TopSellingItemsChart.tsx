@@ -53,17 +53,17 @@ export function TopSellingItemsChart({ transactions }: TopSellingItemsChartProps
 
   if (chartData.length === 0) {
     return (
-      <div className="bg-white p-8 rounded-3xl border border-slate-200 shadow-sm h-full flex items-center justify-center text-slate-400 font-bold text-xs uppercase tracking-widest">
+      <div className="bg-white p-8 rounded-3xl border border-slate-200 shadow-sm h-full flex items-center justify-center text-slate-600 font-bold text-xs uppercase tracking-widest">
         Belum ada data penjualan
       </div>
     );
   }
 
   return (
-    <div className="bg-white p-8 rounded-3xl border border-slate-200 shadow-sm h-full">
+    <div className="bg-white p-6 sm:p-8 rounded-3xl border border-slate-200 shadow-sm h-full">
       <div className="flex justify-between items-center mb-8">
-        <h3 className="font-black text-slate-900 uppercase tracking-tight">Top 5 Produk Terlaris</h3>
-        <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Berdasarkan Volume</span>
+        <h3 className="font-black text-slate-900 uppercase tracking-tight">5 Produk Terlaris</h3>
+        <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Berdasarkan Volume</span>
       </div>
       <div className="h-64 w-full">
         <ResponsiveContainer width="100%" height="100%">
@@ -75,11 +75,11 @@ export function TopSellingItemsChart({ transactions }: TopSellingItemsChartProps
               type="category" 
               axisLine={false} 
               tickLine={false} 
-              tick={{ fontSize: 10, fontWeight: 'black', fill: '#64748b' }}
+              tick={{ fontSize: 10, fontWeight: 'black', fill: '#475569' }}
               width={100}
             />
             <Tooltip 
-              formatter={(val: any) => [`${val.toLocaleString()} Sold`, 'Volume']}
+              formatter={(val: any) => [`${val.toLocaleString('id-ID')} Terjual`, 'Volume']}
               contentStyle={{ backgroundColor: '#0f172a', border: 'none', borderRadius: '12px', color: '#fff' }}
               itemStyle={{ color: '#fff', fontSize: '12px', fontWeight: 'bold' }}
               labelStyle={{ color: '#94a3b8', fontSize: '10px', fontWeight: 'black', marginBottom: '4px' }}

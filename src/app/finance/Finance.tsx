@@ -21,15 +21,12 @@ import {
   Scale,
   X,
   ArrowLeftRight,
-  Trash2,
-  RotateCcw,
-  RefreshCw
+  Trash2
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { v4 as uuidv4 } from 'uuid';
 import FinanceCharts from './FinanceCharts';
 import { DataResetService } from '@/core/services/data-reset-service';
-import { IntegrityService } from '@/core/services/integrity-service';
 import { getLocalDateString } from '@/core/utils/date-helper';
 
 export default function Finance() {
@@ -42,13 +39,10 @@ export default function Finance() {
   const [search, setSearch] = useState('');
   const [pnlPeriod, setPnlPeriod] = useState<'TODAY' | 'THIS_MONTH' | 'ALL'>('THIS_MONTH');
 
-  // Multi-select & Reset State (OWNER only)
+  // Multi-select State (OWNER only)
   const [selectedEventIds, setSelectedEventIds] = useState<Set<string>>(new Set());
   const [isDeletingEvents, setIsDeletingEvents] = useState(false);
   const [showBulkDeleteModal, setShowBulkDeleteModal] = useState(false);
-  const [showResetAllModal, setShowResetAllModal] = useState(false);
-  const [resetConfirmWord, setResetConfirmWord] = useState('');
-  const [isRecalculatingHpp, setIsRecalculatingHpp] = useState(false);
 
   // Prive / Capital / Expense Modal State
   const [isPriveModalOpen, setIsPriveModalOpen] = useState(false);
@@ -206,57 +200,6 @@ export default function Finance() {
     }
   };
 
-  const handleResetFinanceLedger = async () => {
-    if (!currentUser || !isOwner) return;
-    if (resetConfirmWord !== 'RESET') {
-      addToast('Ketik kata konfirmasi "RESET" dengan tepat.', 'error');
-      return;
-    }
-    setIsDeletingEvents(true);
-    try {
-      const res = await DataResetService.resetFinanceLedger(
-        currentUser.userId,
-        currentUser.role,
-        deviceId
-      );
-      addToast(res.message, 'success');
-      setSelectedEventIds(new Set());
-      setShowResetAllModal(false);
-      setResetConfirmWord('');
-    } catch (err: any) {
-      addToast(err.message || 'Gagal me-reset buku kas.', 'error');
-    } finally {
-      setIsDeletingEvents(false);
-    }
-  };
-  
-  const handleRecalculateHistoricalHpp = async () => {
-    if (!currentUser || !isOwner) return;
-    setIsRecalculatingHpp(true);
-    try {
-      const res = await IntegrityService.recalculateHistoricalTransactionHpp({
-        userId: currentUser.userId,
-        role: currentUser.role,
-        deviceId
-      });
-      if (res.updatedTransactions > 0) {
-        addToast(
-          `Berhasil merekalkulasi ${res.updatedItems} item pada ${res.updatedTransactions} transaksi lama sesuai konversi satuan & WAC!`,
-          'success'
-        );
-      } else {
-        addToast(
-          `Semua ${res.totalChecked} transaksi sudah menggunakan HPP konversi satuan yang akurat.`,
-          'info'
-        );
-      }
-    } catch (err: any) {
-      addToast(err.message || 'Gagal melakukan rekalkulasi HPP transaksi.', 'error');
-    } finally {
-      setIsRecalculatingHpp(false);
-    }
-  };
-
   const balances = useLiveQuery(async () => {
     return await FinanceService.getLedgerBalances();
   });
@@ -396,23 +339,25 @@ export default function Finance() {
     <div className="space-y-8">
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
-          <h2 className="text-2xl font-black text-slate-900 uppercase tracking-tight">Finance Ledger</h2>
-          <p className="text-slate-500 text-sm font-medium">Buku kas append-only (Source of Truth) untuk seluruh aliran uang.</p>
+          <h2 className="text-2xl font-black text-slate-900 uppercase tracking-tight">Buku Kas &amp; Keuangan</h2>
+          <p className="text-slate-600 text-sm font-medium">Catatan resmi seluruh aliran uang masuk dan keluar toko.</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
+            type="button"
             onClick={() => {
               setEntryType(isOwner ? 'CAPITAL' : 'EXPENSE');
               setIsPriveModalOpen(true);
             }}
-            className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-slate-50 transition-all cursor-pointer"
+            className="flex items-center gap-2 px-4 py-2.5 bg-white border border-slate-200 text-slate-700 rounded-xl font-bold text-xs uppercase tracking-wider hover:bg-slate-50 transition-all cursor-pointer"
           >
-            <Plus size={18} /> {isOwner ? 'Prive / Capital / Opex' : 'Catat Biaya Opex'}
+            <Plus size={18} /> {isOwner ? 'Modal / Prive / Biaya' : 'Catat Biaya Opex'}
           </button>
           {isOwner && (
             <button
+              type="button"
               onClick={() => setIsTransferModalOpen(true)}
-              className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-xl font-black text-xs uppercase tracking-widest hover:bg-blue-500 shadow-lg shadow-blue-200 transition-all cursor-pointer"
+              className="flex items-center gap-2 px-4 py-2.5 bg-blue-600 text-white rounded-xl font-black text-xs uppercase tracking-wider hover:bg-blue-500 shadow-lg shadow-blue-200 transition-all cursor-pointer"
             >
               <ArrowLeftRight size={18} /> Transfer Antar Kas
             </button>
@@ -466,25 +411,13 @@ export default function Finance() {
                     type="button"
                     onClick={() => setPnlPeriod(p.id)}
                     className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
-                      pnlPeriod === p.id ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                      pnlPeriod === p.id ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
                     {p.label}
                   </button>
                 ))}
               </div>
-              {isOwner && (
-                <button
-                  type="button"
-                  onClick={handleRecalculateHistoricalHpp}
-                  disabled={isRecalculatingHpp}
-                  className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-xl transition-all disabled:opacity-50 cursor-pointer"
-                  title="Perbaiki HPP Snapshot transaksi lama agar sesuai konversi satuan & WAC terbaru"
-                >
-                  <RefreshCw size={12} className={isRecalculatingHpp ? 'animate-spin' : ''} />
-                  {isRecalculatingHpp ? 'Merekalkulasi...' : 'Rekalkulasi HPP Transaksi'}
-                </button>
-              )}
               <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-1 bg-slate-100 text-slate-700 rounded-lg">
                 Prinsip Akuntansi POS
               </span>
@@ -493,50 +426,52 @@ export default function Finance() {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
-              <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block mb-0.5">
+              <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block mb-0.5">
                 Omzet Penjualan Bersih
               </span>
               <p className="text-xl font-black text-slate-900 tabular-nums">
-                Rp {pnlSummary.totalRevenue.toLocaleString()}
+                Rp {pnlSummary.totalRevenue.toLocaleString('id-ID')}
               </p>
-              <p className="text-[10px] text-slate-400 mt-1">
-                HPP: Rp {pnlSummary.totalHpp.toLocaleString()}
+              <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
+                HPP: Rp {pnlSummary.totalHpp.toLocaleString('id-ID')}
               </p>
             </div>
 
             <div className="p-4 bg-blue-50/60 rounded-2xl border border-blue-100">
-              <span className="text-[10px] font-black uppercase tracking-wider text-blue-500 block mb-0.5">
-                Laba Kotor (Gross Profit)
+              <span className="text-[10px] font-black uppercase tracking-wider text-blue-700 block mb-0.5">
+                Laba Kotor
               </span>
               <p className="text-xl font-black text-blue-700 tabular-nums">
-                Rp {pnlSummary.grossProfit.toLocaleString()}
+                Rp {pnlSummary.grossProfit.toLocaleString('id-ID')}
               </p>
-              <p className="text-[10px] text-blue-500 mt-1">
-                Omzet - HPP + Jasa (Rp {pnlSummary.serviceRevenue.toLocaleString()})
+              <p className="text-[11px] text-blue-700 mt-1 tabular-nums">
+                Omzet - HPP + Jasa (Rp {pnlSummary.serviceRevenue.toLocaleString('id-ID')})
               </p>
             </div>
 
             <div className="p-4 bg-rose-50/60 rounded-2xl border border-rose-100">
-              <span className="text-[10px] font-black uppercase tracking-wider text-rose-500 block mb-0.5">
+              <span className="text-[10px] font-black uppercase tracking-wider text-rose-700 block mb-0.5">
                 Kerugian Stok &amp; Biaya Opex
               </span>
-              <p className="text-xl font-black text-rose-600 tabular-nums">
-                - Rp {(pnlSummary.totalStockLossRp + pnlSummary.operationalExpense).toLocaleString()}
+              <p className="text-xl font-black text-rose-700 tabular-nums">
+                - Rp {(pnlSummary.totalStockLossRp + pnlSummary.operationalExpense).toLocaleString('id-ID')}
               </p>
-              <p className="text-[10px] font-bold text-rose-600 mt-1">
-                Stok: Rp {pnlSummary.totalStockLossRp.toLocaleString()} • Opex: Rp {pnlSummary.operationalExpense.toLocaleString()}
-              </p>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-bold text-rose-700 mt-1 tabular-nums">
+                <span>Stok: Rp {pnlSummary.totalStockLossRp.toLocaleString('id-ID')}</span>
+                <span aria-hidden="true">·</span>
+                <span>Opex: Rp {pnlSummary.operationalExpense.toLocaleString('id-ID')}</span>
+              </div>
             </div>
 
             <div className={`p-4 rounded-2xl border ${pnlSummary.netProfit >= 0 ? 'bg-emerald-50/80 border-emerald-200' : 'bg-rose-50/80 border-rose-200'}`}>
-              <span className={`text-[10px] font-black uppercase tracking-wider block mb-0.5 ${pnlSummary.netProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                Laba Bersih (Net Profit)
+              <span className={`text-[10px] font-black uppercase tracking-wider block mb-0.5 ${pnlSummary.netProfit >= 0 ? 'text-emerald-800' : 'text-rose-800'}`}>
+                Laba Bersih
               </span>
               <p className={`text-xl font-black tabular-nums ${pnlSummary.netProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                Rp {pnlSummary.netProfit.toLocaleString()}
+                Rp {pnlSummary.netProfit.toLocaleString('id-ID')}
               </p>
-              <p className="text-[10px] text-slate-500 mt-1">
-                Laba Kotor - Stock Loss - Biaya Opex
+              <p className="text-[11px] text-slate-600 mt-1">
+                Laba Kotor - Kerugian Stok - Biaya Opex
               </p>
             </div>
           </div>
@@ -548,31 +483,38 @@ export default function Finance() {
 
       {/* Ledger Table */}
       <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
-        <div className="p-4 border-b border-slate-100 bg-slate-50/50 flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="flex items-center gap-2">
-            <Filter size={16} className="text-slate-400" />
-            <div className="flex gap-1">
-              {['ALL', 'WARUNG', 'BUAH', 'IKAN', 'UANG_DIGITAL'].map(s => (
+        <div className="p-4 border-b border-slate-100 bg-slate-50/50 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Filter size={16} className="text-slate-500 shrink-0" />
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                { id: 'ALL', label: 'Semua' },
+                { id: 'WARUNG', label: 'Warung' },
+                { id: 'BUAH', label: '🍎 Buah' },
+                { id: 'IKAN', label: 'Ikan' },
+                { id: 'UANG_DIGITAL', label: 'Digital' },
+              ].map(s => (
                 <button 
-                  key={s}
-                  onClick={() => setFilterStorage(s)}
-                  className={`px-3 py-1.5 text-[10px] font-black uppercase tracking-widest rounded-lg transition-all ${
-                    filterStorage === s ? 'bg-slate-900 text-white shadow-lg' : 'bg-white text-slate-500 border border-slate-200'
+                  key={s.id}
+                  type="button"
+                  onClick={() => setFilterStorage(s.id)}
+                  className={`px-3 py-1.5 text-[11px] font-black uppercase tracking-wider rounded-lg transition-all cursor-pointer ${
+                    filterStorage === s.id ? 'bg-slate-900 text-white shadow-sm' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
                   }`}
                 >
-                  {s === 'BUAH' ? '🍎 BUAH' : s}
+                  {s.label}
                 </button>
               ))}
             </div>
           </div>
-          <div className="relative w-full sm:w-64">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
+          <div className="relative w-full sm:w-72">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" size={16} />
             <input 
               type="text"
-              placeholder="Cari transaksi..."
+              placeholder="Cari keterangan atau tipe..."
               value={search ?? ''}
               onChange={e => setSearch(e.target.value)}
-              className="w-full pl-10 pr-4 py-2 bg-white border border-slate-200 rounded-xl outline-none text-xs font-bold shadow-sm focus:ring-2 focus:ring-blue-500"
+              className="w-full pl-10 pr-4 py-2 bg-white border border-slate-300 rounded-xl outline-none text-xs font-semibold text-slate-900 placeholder:text-slate-500 shadow-sm focus:ring-2 focus:ring-blue-500"
             />
           </div>
         </div>
@@ -591,7 +533,7 @@ export default function Finance() {
                 <span>Pilih Semua ({events?.length || 0} Entri Kas)</span>
               </label>
               {selectedEventIds.size > 0 && (
-                <span className="text-xs font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-lg border border-blue-200">
+                <span className="text-xs font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-lg border border-blue-200">
                   {selectedEventIds.size} dipilih
                 </span>
               )}
@@ -602,22 +544,12 @@ export default function Finance() {
                 <button
                   type="button"
                   onClick={() => setShowBulkDeleteModal(true)}
-                  className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-black text-xs uppercase tracking-wider shadow-sm transition-all flex items-center gap-1.5 cursor-pointer animate-pulse"
+                  className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-black text-xs uppercase tracking-wider shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Trash2 size={13} />
+                  <Trash2 size={14} />
                   <span>Hapus ({selectedEventIds.size}) Entri</span>
                 </button>
               )}
-
-              <button
-                type="button"
-                onClick={() => setShowResetAllModal(true)}
-                className="px-3.5 py-1.5 bg-white hover:bg-rose-50 hover:text-rose-600 border border-slate-200 hover:border-rose-300 text-slate-600 rounded-xl font-black text-xs uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer"
-                title="Reset seluruh buku kas ke saldo nol untuk peluncuran resmi"
-              >
-                <RotateCcw size={13} />
-                <span>Reset Buku Kas (Ledger)</span>
-              </button>
             </div>
           </div>
         )}
@@ -648,7 +580,7 @@ export default function Finance() {
             <tbody className="divide-y divide-slate-100">
               {events?.length === 0 ? (
                 <tr>
-                  <td colSpan={isOwner ? 7 : 6} className="px-6 py-12 text-center text-slate-400 font-bold text-xs uppercase tracking-widest">
+                  <td colSpan={isOwner ? 7 : 6} className="px-6 py-12 text-center text-slate-600 font-bold text-xs uppercase tracking-widest">
                     Tidak ada transaksi kas ditemukan.
                   </td>
                 </tr>
@@ -991,60 +923,6 @@ export default function Finance() {
         </div>
       )}
 
-      {/* MODAL: Reset All Finance Ledger Confirmation */}
-      {showResetAllModal && (
-        <div className="fixed inset-0 z-[600] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-          <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl overflow-hidden p-6 space-y-6">
-            <div className="flex items-start gap-4">
-              <div className="w-12 h-12 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
-                <AlertTriangle size={24} />
-              </div>
-              <div className="space-y-1">
-                <h3 className="text-lg font-black text-slate-900 uppercase tracking-tight">Reset Semua Buku Kas?</h3>
-                <p className="text-xs font-medium text-slate-500 leading-relaxed">
-                  Tindakan ini ditujukan untuk membersihkan buku kas dari data percobaan ({events?.length || 0} entri) dan mengembalikan saldo kas (Warung, Buah, Ikan, Uang Digital) ke Rp 0 sebelum operasional resmi.
-                </p>
-              </div>
-            </div>
-
-            <div className="space-y-2 bg-slate-50 p-4 rounded-2xl border border-slate-200">
-              <label className="text-[10px] font-black uppercase tracking-wider text-slate-500 block">
-                Ketik <span className="text-rose-600 font-bold">RESET</span> untuk konfirmasi:
-              </label>
-              <input 
-                type="text"
-                placeholder="Ketik RESET"
-                value={resetConfirmWord}
-                onChange={(e) => setResetConfirmWord(e.target.value)}
-                className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-black uppercase text-slate-900 outline-none focus:ring-2 focus:ring-rose-500"
-              />
-            </div>
-
-            <div className="flex gap-3 pt-2">
-              <button
-                type="button"
-                disabled={isDeletingEvents}
-                onClick={() => {
-                  setShowResetAllModal(false);
-                  setResetConfirmWord('');
-                }}
-                className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-black text-xs uppercase tracking-widest transition-all"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                disabled={isDeletingEvents || resetConfirmWord !== 'RESET'}
-                onClick={handleResetFinanceLedger}
-                className="flex-1 py-3 bg-rose-600 hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl font-black text-xs uppercase tracking-widest transition-all shadow-lg shadow-rose-200 flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <RotateCcw size={16} />
-                {isDeletingEvents ? 'Mereset...' : 'Reset Bersih Buku Kas'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

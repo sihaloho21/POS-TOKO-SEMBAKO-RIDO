@@ -481,13 +481,13 @@ export function QuickSaleModal({
             <div>
               <div className="flex items-center gap-2">
                 <h3 className="font-black text-slate-900 text-base uppercase tracking-tight">
-                  Quick Sale • Penjualan Cepat
+                  Jual Cepat • Input Manual
                 </h3>
                 <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[9px] font-black uppercase">
                   F6
                 </span>
               </div>
-              <p className="text-xs text-slate-500 font-medium">
+              <p className="text-xs text-slate-600 font-medium">
                 1-Klik tambah item terlaris atau input harga bebas tanpa barcode.
               </p>
             </div>
@@ -502,7 +502,7 @@ export function QuickSaleModal({
             )}
             <button
               onClick={onClose}
-              className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+              className="p-2 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
             >
               <X size={20} />
             </button>
@@ -534,7 +534,7 @@ export function QuickSaleModal({
             }`}
           >
             <DollarSign size={15} className={activeTab === 'CUSTOM' ? 'text-emerald-400' : 'text-slate-400'} />
-            <span>Input Harga Bebas (Manual Price)</span>
+            <span>Input Harga Bebas</span>
           </button>
         </div>
 

@@ -24,10 +24,11 @@ export function LowStockBanner({ products, onAction }: LowStockBannerProps) {
         </div>
       </div>
       <button 
+        type="button"
         onClick={onAction}
-        className="px-6 py-3 bg-rose-900 text-white rounded-2xl font-black text-xs uppercase tracking-[0.2em] hover:bg-rose-800 transition-all shadow-xl shadow-rose-900/20 active:scale-95"
+        className="px-6 py-3 bg-rose-900 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-rose-800 transition-all shadow-xl shadow-rose-900/20 active:scale-95 cursor-pointer"
       >
-        Replenish Now
+        Isi Stok Sekarang
       </button>
     </div>
   );

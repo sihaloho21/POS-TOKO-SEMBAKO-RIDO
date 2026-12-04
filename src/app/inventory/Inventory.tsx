@@ -424,8 +424,8 @@ export default function Inventory() {
     <div className={`space-y-6 ${isOwner && currentTab === 'MASTER' && selectedWacSummary.skuCount > 0 ? 'pb-24' : ''}`}>
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
-          <h2 className="text-2xl font-black text-slate-900 uppercase tracking-tight">Inventory Management</h2>
-          <p className="text-slate-500 text-sm font-medium">Kelola master data, stok, dan konversi unit.</p>
+          <h2 className="text-2xl font-black text-slate-900 uppercase tracking-tight">Manajemen Inventori</h2>
+          <p className="text-slate-600 text-sm font-medium">Kelola master produk, stok, harga, dan konversi satuan.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {selectedIds.length > 0 && (
@@ -462,7 +462,7 @@ export default function Inventory() {
               setAdjustmentProductId(undefined);
               setIsAdjustmentOpen(true);
             }}
-            className="flex items-center gap-2 px-4 py-2 bg-indigo-50 border border-indigo-200 text-indigo-700 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-indigo-100 transition-all shadow-xs"
+            className="flex items-center gap-2 px-4 py-2 bg-indigo-50 border border-indigo-200 text-indigo-700 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-indigo-100 transition-all shadow-xs cursor-pointer"
             title="Catat pergerakan stok manual (Rusak, Hilang, Kadaluarsa, dll)"
           >
             <Scale size={16} />
@@ -470,24 +470,24 @@ export default function Inventory() {
           </button>
           <button 
             onClick={handleExport}
-            className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-slate-50 transition-all"
+            className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-slate-50 transition-all cursor-pointer"
           >
             <Download size={18} />
-            Export CSV
+            Ekspor CSV
           </button>
           <button 
             onClick={() => setIsImportModalOpen(true)}
-            className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-slate-50 transition-all"
+            className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-slate-50 transition-all cursor-pointer"
           >
             <Upload size={18} />
-            Import CSV
+            Impor CSV
           </button>
           <button 
             onClick={() => setIsBulkBarcodeOpen(true)}
-            className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-slate-50 transition-all"
+            className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-xl font-bold text-xs uppercase tracking-widest hover:bg-slate-50 transition-all cursor-pointer"
           >
             <Barcode size={18} />
-            Bulk Barcodes
+            Cetak Barcode
           </button>
           {isOwner && (
             <button 
@@ -614,92 +614,112 @@ export default function Inventory() {
       )}
 
       {/* Tab Navigation */}
-      <div className="flex gap-4 border-b border-slate-200">
+      <div className="flex flex-wrap gap-3 sm:gap-4 border-b border-slate-200">
         <button 
+          type="button"
           onClick={() => setCurrentTab('MASTER')}
-          className={`pb-4 px-2 font-black text-xs uppercase tracking-widest transition-all relative ${
-            currentTab === 'MASTER' ? 'text-blue-600' : 'text-slate-400 hover:text-slate-600'
+          className={`pb-3.5 px-2 font-black text-xs uppercase tracking-widest transition-all relative cursor-pointer ${
+            currentTab === 'MASTER' ? 'text-blue-600' : 'text-slate-500 hover:text-slate-800'
           }`}
         >
-          Master Inventory
+          Daftar Produk
           {currentTab === 'MASTER' && <div className="absolute bottom-0 left-0 right-0 h-1 bg-blue-600 rounded-t-full" />}
         </button>
         <button 
+          type="button"
           onClick={() => setCurrentTab('PREDICTIONS')}
-          className={`pb-4 px-2 font-black text-xs uppercase tracking-widest transition-all relative ${
-            currentTab === 'PREDICTIONS' ? 'text-blue-600' : 'text-slate-400 hover:text-slate-600'
+          className={`pb-3.5 px-2 font-black text-xs uppercase tracking-widest transition-all relative cursor-pointer ${
+            currentTab === 'PREDICTIONS' ? 'text-blue-600' : 'text-slate-500 hover:text-slate-800'
           }`}
         >
-          Predictive Analytics
+          Prediksi Stok
           {currentTab === 'PREDICTIONS' && <div className="absolute bottom-0 left-0 right-0 h-1 bg-blue-600 rounded-t-full" />}
         </button>
         <button 
+          type="button"
           onClick={() => setCurrentTab('HEATMAP')}
-          className={`pb-4 px-2 font-black text-xs uppercase tracking-widest transition-all relative ${
-            currentTab === 'HEATMAP' ? 'text-blue-600' : 'text-slate-400 hover:text-slate-600'
+          className={`pb-3.5 px-2 font-black text-xs uppercase tracking-widest transition-all relative cursor-pointer ${
+            currentTab === 'HEATMAP' ? 'text-blue-600' : 'text-slate-500 hover:text-slate-800'
           }`}
         >
-          Movement Heatmap
+          Pergerakan Stok
           {currentTab === 'HEATMAP' && <div className="absolute bottom-0 left-0 right-0 h-1 bg-blue-600 rounded-t-full" />}
         </button>
         <button 
+          type="button"
           onClick={() => setCurrentTab('SHELF_TALKERS')}
-          className={`pb-4 px-2 font-black text-xs uppercase tracking-widest transition-all relative ${
-            currentTab === 'SHELF_TALKERS' ? 'text-blue-600' : 'text-slate-400 hover:text-slate-600'
+          className={`pb-3.5 px-2 font-black text-xs uppercase tracking-widest transition-all relative cursor-pointer ${
+            currentTab === 'SHELF_TALKERS' ? 'text-blue-600' : 'text-slate-500 hover:text-slate-800'
           }`}
         >
-          Shelf Talkers
+          Label Harga Rak
           {currentTab === 'SHELF_TALKERS' && <div className="absolute bottom-0 left-0 right-0 h-1 bg-blue-600 rounded-t-full" />}
         </button>
       </div>
 
       {currentTab === 'MASTER' ? (
         <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
-          <div className="p-4 border-b border-slate-100 bg-slate-50/50 flex flex-col sm:flex-row items-center gap-4">
-            <div className="relative flex-1 w-full">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
-              <input 
-                type="text" 
-                placeholder="Cari SKU, Barcode, Nama Produk, atau Tag..."
-                className="w-full pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm font-bold shadow-sm"
-                value={search ?? ''}
-                onChange={(e) => setSearch(e.target.value)}
-              />
+          <div className="p-4 border-b border-slate-100 bg-slate-50/50 space-y-3">
+            {/* Row 1: Spacious Search Input + Camera Scan */}
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+              <div className="relative flex-1 min-w-0">
+                <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" size={18} />
+                <input 
+                  type="text" 
+                  placeholder="Cari SKU, barcode, nama produk, atau tag..."
+                  className="w-full pl-10 pr-4 py-2.5 bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm font-semibold text-slate-900 placeholder:text-slate-500 shadow-sm"
+                  value={search ?? ''}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsCameraScannerOpen(true)}
+                className="min-h-[42px] px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-md shadow-blue-200 transition-all shrink-0 cursor-pointer whitespace-nowrap"
+                title="Scan Barcode Kamera untuk Cari Produk"
+              >
+                <Camera size={16} />
+                <span>Scan Kamera</span>
+              </button>
             </div>
-            {/* Camera Barcode Scanner Button for Lookup */}
-            <button
-              type="button"
-              onClick={() => setIsCameraScannerOpen(true)}
-              className="px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-md shadow-blue-200 transition-all shrink-0 cursor-pointer w-full sm:w-auto"
-              title="Scan Barcode Kamera untuk Lookup Produk"
-            >
-              <Camera size={16} />
-              <span>Scan Kamera</span>
-            </button>
-            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-              <div className="flex bg-white border border-slate-200 rounded-xl p-1 shadow-sm overflow-hidden shrink-0">
-                {['ALL', 'ACTIVE', 'INACTIVE'].map(status => (
+
+            {/* Row 2: Status & Category Filter Pills */}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap bg-white border border-slate-200 rounded-xl p-1 shadow-sm">
+                {[
+                  { id: 'ALL', label: 'Semua' },
+                  { id: 'ACTIVE', label: 'Aktif' },
+                  { id: 'INACTIVE', label: 'Nonaktif' },
+                ].map(status => (
                   <button
-                    key={status}
-                    onClick={() => setFilterStatus(status)}
-                    className={`px-3 py-1.5 text-[10px] font-black uppercase tracking-widest rounded-lg transition-all ${
-                      filterStatus === status ? 'bg-slate-900 text-white shadow-lg' : 'bg-transparent text-slate-500 hover:text-slate-700'
+                    key={status.id}
+                    type="button"
+                    onClick={() => setFilterStatus(status.id)}
+                    className={`px-3 py-1.5 text-[11px] font-black uppercase tracking-wider rounded-lg transition-all cursor-pointer ${
+                      filterStatus === status.id ? 'bg-slate-900 text-white shadow-sm' : 'bg-transparent text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    {status}
+                    {status.label}
                   </button>
                 ))}
               </div>
-              <div className="flex bg-white border border-slate-200 rounded-xl p-1 shadow-sm overflow-hidden shrink-0">
-                {['ALL', 'SEMBAKO', 'FRUIT', 'FISH', 'BUNDLE'].map(type => (
+              <div className="flex flex-wrap bg-white border border-slate-200 rounded-xl p-1 shadow-sm">
+                {[
+                  { id: 'ALL', label: 'Semua' },
+                  { id: 'SEMBAKO', label: 'Sembako' },
+                  { id: 'FRUIT', label: 'Buah 🍎' },
+                  { id: 'FISH', label: 'Ikan' },
+                  { id: 'BUNDLE', label: 'Paket' },
+                ].map(type => (
                   <button
-                    key={type}
-                    onClick={() => setFilterType(type)}
-                    className={`px-3 py-1.5 text-[10px] font-black uppercase tracking-widest rounded-lg transition-all ${
-                      filterType === type ? 'bg-blue-600 text-white shadow-lg' : 'bg-transparent text-slate-500 hover:text-slate-700'
+                    key={type.id}
+                    type="button"
+                    onClick={() => setFilterType(type.id)}
+                    className={`px-3 py-1.5 text-[11px] font-black uppercase tracking-wider rounded-lg transition-all cursor-pointer ${
+                      filterType === type.id ? 'bg-blue-600 text-white shadow-sm' : 'bg-transparent text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    {type === 'FRUIT' ? 'BUAH 🍎' : type}
+                    {type.label}
                   </button>
                 ))}
               </div>

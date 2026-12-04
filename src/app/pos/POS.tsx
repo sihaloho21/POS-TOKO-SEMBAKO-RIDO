@@ -1515,7 +1515,7 @@ export default function POS() {
   const changeDue = Math.max(0, cashTendered - payableTotal);
 
   return (
-    <div className="flex flex-col h-full gap-3 overflow-hidden">
+    <div className="flex flex-col lg:h-full gap-3 lg:overflow-hidden">
       {!currentShift && (
         <div className="bg-amber-50 border border-amber-200 p-3 rounded-2xl flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5 text-amber-800">
@@ -1553,105 +1553,109 @@ export default function POS() {
       )}
 
       {/* Main Catalog & Cart Area */}
-      <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-4 overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-4 lg:overflow-hidden">
         {/* Left Area: Product Search, Filter & Catalog */}
-        <div className="flex-1 flex flex-col min-h-0 bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm">
-          <div className="p-3.5 border-b border-slate-100 bg-slate-50/50 space-y-3">
-            <div className="flex flex-col sm:flex-row gap-2.5">
-              <div className="relative flex-1">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={17} />
+        <div className="flex-1 flex flex-col min-h-[420px] lg:min-h-0 bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm">
+          <div className="p-3.5 border-b border-slate-100 bg-slate-50/50 space-y-2.5">
+            {/* Row 1: Dedicated Wide Search Bar + Customer Selector */}
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <div className="relative flex-1 min-w-0">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" size={17} />
                 <input 
                   id="pos-search"
                   ref={searchInputRef}
                   type="text" 
-                  placeholder="Cari (F2) / Scan Barcode Produk..."
-                  className="w-full pl-9 pr-4 py-2 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-xs shadow-sm font-medium"
+                  placeholder="Cari nama produk / scan barcode (F2)..."
+                  className="w-full pl-9 pr-4 py-2.5 bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-xs sm:text-sm shadow-sm font-medium text-slate-900 placeholder:text-slate-500"
                   value={search ?? ''}
                   onChange={(e) => handleSearchChange(e.target.value)}
                   onKeyDown={handleSearchKeyDown}
                 />
               </div>
 
-              {/* Camera Barcode Scanner Button */}
-              <button
-                type="button"
-                onClick={() => setIsCameraScannerOpen(true)}
-                className="px-3.5 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-sm shadow-blue-200 transition-all shrink-0 cursor-pointer"
-                title="Scan Barcode via Kamera Device (F3)"
-              >
-                <Camera size={15} />
-                <span>Scan Kamera (F3)</span>
-              </button>
-
-              {/* Quick Sale Button for High-Volume Checkout */}
-              <button
-                type="button"
-                onClick={() => setIsQuickSaleOpen(true)}
-                className="px-3.5 py-2 bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-600 hover:to-yellow-600 text-slate-950 font-black text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-sm shadow-amber-200 transition-all shrink-0 cursor-pointer"
-                title="Quick Sale: 1-Klik Item Favorit & Input Harga Bebas (F6)"
-              >
-                <Zap size={15} className="fill-current text-slate-950" />
-                <span>⚡ Quick Sale (F6)</span>
-              </button>
-
-              {/* Quick Add Product Button for Kasir */}
-              <button
-                onClick={() => {
-                  setNewProductBarcode(search);
-                  setIsQuickAddProductOpen(true);
-                }}
-                className="px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-sm shadow-emerald-200 transition-all shrink-0 cursor-pointer"
-                title="Daftarkan produk cepat langsung dari POS"
-              >
-                <PlusCircle size={15} />
-                <span>+ Produk Cepat</span>
-              </button>
-
-              {/* Riwayat Struk / Penjualan Button (F4) */}
-              <button
-                type="button"
-                onClick={() => setIsSalesHistoryModalOpen(true)}
-                className="px-3 py-2 bg-slate-900 hover:bg-slate-800 text-amber-300 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-sm transition-all shrink-0 cursor-pointer"
-                title="Lihat Riwayat Struk & Koreksi Jadi Bon (F4)"
-              >
-                <History size={15} className="text-amber-400" />
-                <span>Riwayat Struk (F4)</span>
-              </button>
-
               <select 
-                className="px-3 py-2 bg-white border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-bold text-xs shadow-sm max-w-[200px]"
+                aria-label="Pilih pelanggan"
+                className="w-full sm:w-56 px-3 py-2.5 bg-white border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 font-bold text-xs text-slate-800 shadow-sm shrink-0"
                 value={selectedCustomer?.customerId || ''}
                 onChange={(e) => {
                   const cust = customers?.find(c => c.customerId === e.target.value);
                   setSelectedCustomer(cust || null);
                 }}
               >
-                <option value="">PELANGGAN UMUM</option>
+                <option value="">Pelanggan Umum</option>
                 {customers?.map(c => (
                   <option key={c.customerId} value={c.customerId}>
-                    {c.name} {c.isReseller ? '★ Reseller' : ''} {c.creditLimit > 0 ? `(Gajian: Rp ${c.creditLimit.toLocaleString()})` : ''}
+                    {c.name} {c.isReseller ? '★ Reseller' : ''} {c.creditLimit > 0 ? `(Tempo: Rp ${c.creditLimit.toLocaleString()})` : ''}
                   </option>
                 ))}
               </select>
             </div>
 
-            <div className="flex gap-2">
+            {/* Row 2: Action Toolbar Buttons (wrapped cleanly without squeezing search) */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setIsCameraScannerOpen(true)}
+                className="min-h-[38px] px-3 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-sm shadow-blue-200 transition-all shrink-0 whitespace-nowrap cursor-pointer"
+                title="Scan Barcode via Kamera Perangkat (F3)"
+              >
+                <Camera size={15} />
+                <span>Scan Kamera (F3)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsQuickSaleOpen(true)}
+                className="min-h-[38px] px-3.5 py-2 bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-600 hover:to-yellow-600 text-slate-950 font-black text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-sm shadow-amber-200 transition-all shrink-0 whitespace-nowrap cursor-pointer"
+                title="Jual Cepat: 1-Klik Item Favorit & Input Harga Bebas (F6)"
+              >
+                <Zap size={15} className="fill-current text-slate-950" />
+                <span>Jual Cepat (F6)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setNewProductBarcode(search);
+                  setIsQuickAddProductOpen(true);
+                }}
+                className="min-h-[38px] px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-sm shadow-emerald-200 transition-all shrink-0 whitespace-nowrap cursor-pointer"
+                title="Daftarkan produk cepat langsung dari kasir"
+              >
+                <PlusCircle size={15} />
+                <span>+ Produk Cepat</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsSalesHistoryModalOpen(true)}
+                className="min-h-[38px] px-3 py-2 bg-slate-900 hover:bg-slate-800 text-amber-300 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-sm transition-all shrink-0 whitespace-nowrap cursor-pointer"
+                title="Lihat Riwayat Struk & Koreksi Jadi Bon (F4)"
+              >
+                <History size={15} className="text-amber-400" />
+                <span>Riwayat Struk (F4)</span>
+              </button>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2">
               <button 
+                type="button"
                 onClick={() => setTransactionType('SALE')}
-                className={`flex-1 py-1.5 rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
-                  transactionType === 'SALE' ? 'bg-blue-600 text-white shadow-md shadow-blue-200' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+                className={`flex-1 min-h-[38px] py-2 px-3 rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                  transactionType === 'SALE' ? 'bg-blue-600 text-white shadow-md shadow-blue-200' : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
                 }`}
               >
-                <Banknote size={15} /> PENJUALAN BIASA (CASH/QRIS)
+                <Banknote size={15} /> Penjualan Tunai / QRIS
               </button>
 
               <button 
+                type="button"
                 onClick={() => setTransactionType('GAJIAN')}
-                className={`flex-1 py-1.5 rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
-                  transactionType === 'GAJIAN' ? 'bg-amber-500 text-white shadow-md shadow-amber-200' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+                className={`flex-1 min-h-[38px] py-2 px-3 rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                  transactionType === 'GAJIAN' ? 'bg-amber-500 text-slate-950 shadow-md shadow-amber-200' : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
                 }`}
               >
-                <CreditCard size={15} /> TRANSAKSI GAJIAN (TEMPO)
+                <CreditCard size={15} /> Penjualan Tempo / Gajian
               </button>
             </div>
 
@@ -1723,26 +1727,26 @@ export default function POS() {
                 )}
               </div>
             )}
-            {/* Quick Category Filter Tabs */}
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 pt-1 border-t border-slate-100 custom-scrollbar">
+            {/* Quick Category Filter Tabs (wraps cleanly on desktop & mobile) */}
+            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
               {[
                 { id: 'ALL', label: 'Semua', icon: '🛒' },
                 { id: 'FRUIT', label: 'Buah Segar', icon: '🍎' },
                 { id: 'FISH', label: 'Ikan Hidup', icon: '🐟' },
                 { id: 'BUNDLE', label: 'Paket Sembako', icon: '📦' },
                 { id: 'SEMBAKO', label: 'Sembako & Toko', icon: '🌾' },
-                { id: 'TITIPAN', label: 'Titipan Sales', icon: '🧺' },
+                { id: 'TITIPAN', label: 'Titipan', icon: '🧺' },
               ].map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => setSelectedCategoryTab(tab.id as any)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-black shrink-0 flex items-center gap-1.5 transition-all cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold shrink-0 flex items-center gap-1.5 transition-all cursor-pointer ${
                     selectedCategoryTab === tab.id
                       ? tab.id === 'FRUIT'
                         ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-200'
                         : 'bg-blue-600 text-white shadow-sm shadow-blue-200'
-                      : 'bg-white hover:bg-slate-100 text-slate-600 border border-slate-200'
+                      : 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200'
                   }`}
                 >
                   <span>{tab.icon}</span>
@@ -1871,20 +1875,24 @@ export default function POS() {
                 ))}
               </div>
             ) : (
-              <div className="flex flex-col items-center justify-center h-full text-center p-8 text-slate-400">
-                <Package size={40} className="mb-2 text-slate-300" />
-                <p className="font-bold text-xs uppercase tracking-wider">Produk tidak ditemukan</p>
-                <button
-                  onClick={() => {
-                    setNewProductBarcode(search);
-                    setQuickAddOwnerPin('');
-                    setQuickAddPinError('');
-                    setIsQuickAddProductOpen(true);
-                  }}
-                  className="mt-3 px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-500 shadow-sm"
-                >
-                  + Daftarkan "{search}" Sekarang
-                </button>
+              <div className="flex flex-col items-center justify-center h-full text-center p-8 text-slate-600">
+                <Package size={40} className="mb-2 text-slate-400" />
+                <p className="font-bold text-xs uppercase tracking-wider text-slate-700">Produk tidak ditemukan</p>
+                <p className="text-xs text-slate-600 mt-1">Coba ubah kata kunci pencarian atau pilih kategori lain.</p>
+                {search.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewProductBarcode(search);
+                      setQuickAddOwnerPin('');
+                      setQuickAddPinError('');
+                      setIsQuickAddProductOpen(true);
+                    }}
+                    className="mt-3 px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-500 shadow-sm cursor-pointer"
+                  >
+                    + Daftarkan &quot;{search}&quot; Sekarang
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1892,48 +1900,52 @@ export default function POS() {
 
         {/* Right Area: Cart & Checkout */}
         <div className="w-full lg:w-[400px] flex flex-col bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xl relative shrink-0">
-          <div className="p-3.5 border-b border-slate-100 flex items-center justify-between bg-white sticky top-0 z-10">
-            <h2 className="font-bold text-slate-900 text-sm flex items-center gap-2">
+          <div className="p-3.5 border-b border-slate-100 flex items-center justify-between gap-2 bg-white sticky top-0 z-10">
+            <h2 className="font-bold text-slate-900 text-sm flex items-center gap-2 uppercase">
               <ShoppingCart size={18} className="text-blue-600" />
-              KERANJANG ({cart.length})
+              Keranjang ({cart.length})
             </h2>
 
-            <div className="flex items-center gap-1.5">
-              {/* Hold Transaction Button */}
+            <div className="flex items-center gap-2">
+              {/* Tahan / Hold Transaction Button */}
               <button 
+                type="button"
                 onClick={handleHold} 
                 disabled={cart.length === 0} 
-                className="px-2.5 py-1 text-amber-600 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg text-xs font-bold flex items-center gap-1 transition-colors disabled:opacity-40" 
-                title="Hold Keranjang (F7)"
+                className="min-h-[40px] px-3 py-2 text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors disabled:opacity-40 cursor-pointer whitespace-nowrap" 
+                title="Tahan Keranjang Sementara (F7)"
               >
-                <PauseCircle size={14} />
-                <span>Hold (F7)</span>
+                <PauseCircle size={15} />
+                <span>Tahan (F7)</span>
               </button>
 
               {/* View Held Carts */}
               {heldTransactions && heldTransactions.length > 0 && (
                 <button
+                  type="button"
                   onClick={() => setIsHeldModalOpen(true)}
-                  className="px-2.5 py-1 bg-amber-500 text-white rounded-lg text-xs font-bold flex items-center gap-1 shadow-sm hover:bg-amber-600 transition-all"
-                  title="Lihat transaksi tertunda"
+                  className="min-h-[40px] px-3 py-2 bg-amber-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm hover:bg-amber-600 transition-all cursor-pointer whitespace-nowrap"
+                  title="Lihat transaksi yang sedang ditahan"
                 >
-                  <PlayCircle size={14} />
-                  <span>{heldTransactions.length} Hold</span>
+                  <PlayCircle size={15} />
+                  <span>{heldTransactions.length} Ditahan</span>
                 </button>
               )}
 
               {/* Clear Cart */}
               <button 
+                type="button"
                 onClick={() => {
                   setCart([]);
                   setMoneyStorageId('WARUNG');
                   setLoyaltyPointsToRedeem(0);
                 }} 
                 disabled={cart.length === 0}
-                className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-40 cursor-pointer"
+                aria-label="Kosongkan Keranjang"
+                className="min-w-[40px] min-h-[40px] p-2 text-slate-600 hover:text-rose-700 bg-slate-100 hover:bg-rose-50 border border-slate-200 rounded-xl flex items-center justify-center transition-colors disabled:opacity-40 cursor-pointer"
                 title="Kosongkan Keranjang"
               >
-                <Trash2 size={16} />
+                <Trash2 size={18} />
               </button>
             </div>
           </div>
@@ -1942,10 +1954,10 @@ export default function POS() {
           <div className="flex-1 overflow-y-auto p-3 space-y-2.5 custom-scrollbar">
             <AnimatePresence mode="popLayout">
               {cart.length === 0 ? (
-                <div className="h-full flex flex-col items-center justify-center text-slate-300 py-16 opacity-50">
-                  <ShoppingCart size={60} strokeWidth={1} className="mb-2" />
-                  <p className="text-xs font-bold uppercase tracking-widest">Keranjang Kosong</p>
-                  <span className="text-[11px] text-slate-400 mt-1">Scan barcode atau pilih barang di kiri</span>
+                <div className="h-full flex flex-col items-center justify-center text-slate-600 py-14 px-4 text-center">
+                  <ShoppingCart size={54} strokeWidth={1.5} className="mb-2.5 text-slate-400" />
+                  <p className="text-xs font-black uppercase tracking-widest text-slate-700">Keranjang Kosong</p>
+                  <span className="text-xs text-slate-600 mt-1 font-medium">Scan barcode atau pilih barang di katalog</span>
                 </div>
               ) : (
                 cart.map((item) => {
@@ -2052,15 +2064,25 @@ export default function POS() {
                         )}
                       </div>
 
-                      <div className="flex items-center gap-1.5 bg-white rounded-lg border border-slate-200 p-1 shadow-sm">
-                        <button onClick={() => updateQuantity(item.productId, -1, item.unit)} className="p-0.5 text-slate-500 hover:text-blue-600 transition-colors cursor-pointer">
-                          <Minus size={13} />
+                      <div className="flex items-center gap-1 bg-white rounded-lg border border-slate-300 p-1 shadow-sm">
+                        <button
+                          type="button"
+                          aria-label="Kurangi jumlah"
+                          onClick={() => updateQuantity(item.productId, -1, item.unit)}
+                          className="min-w-[30px] min-h-[30px] flex items-center justify-center text-slate-700 hover:text-blue-600 hover:bg-slate-100 rounded transition-colors cursor-pointer"
+                        >
+                          <Minus size={14} />
                         </button>
-                        <span className="text-xs font-black min-w-8 text-center tabular-nums px-0.5">
+                        <span className="text-xs font-black min-w-8 text-center tabular-nums px-0.5 text-slate-900">
                           {item.unit === 'KG' ? item.quantity.toFixed(2) : item.quantity}
                         </span>
-                        <button onClick={() => updateQuantity(item.productId, 1, item.unit)} className="p-0.5 text-slate-500 hover:text-blue-600 transition-colors cursor-pointer">
-                          <Plus size={13} />
+                        <button
+                          type="button"
+                          aria-label="Tambah jumlah"
+                          onClick={() => updateQuantity(item.productId, 1, item.unit)}
+                          className="min-w-[30px] min-h-[30px] flex items-center justify-center text-slate-700 hover:text-blue-600 hover:bg-slate-100 rounded transition-colors cursor-pointer"
+                        >
+                          <Plus size={14} />
                         </button>
                       </div>
 
@@ -2878,9 +2900,14 @@ export default function POS() {
             <div className="flex justify-between items-center pb-3 border-b border-slate-100 mb-4">
               <h3 className="font-black text-slate-900 text-base uppercase tracking-tight flex items-center gap-2">
                 <PlayCircle className="text-amber-500" />
-                Daftar Transaksi Tertunda (Hold)
+                Daftar Transaksi Ditahan
               </h3>
-              <button onClick={() => setIsHeldModalOpen(false)} className="p-1 text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                aria-label="Tutup daftar transaksi ditahan"
+                onClick={() => setIsHeldModalOpen(false)}
+                className="p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl cursor-pointer"
+              >
                 <X size={18} />
               </button>
             </div>
@@ -2891,23 +2918,26 @@ export default function POS() {
                   <div key={tx.transactionId} className="flex items-center justify-between p-3 bg-amber-50/70 border border-amber-200 rounded-2xl">
                     <div>
                       <span className="font-mono font-bold text-xs text-amber-900 block">{tx.receiptNumber}</span>
-                      <span className="text-[11px] text-slate-500 font-medium">
-                        {tx.items.length} item • Rp {tx.total.toLocaleString()}
+                      <span className="text-[11px] text-slate-600 font-medium">
+                        {tx.items.length} item · Rp {tx.total.toLocaleString('id-ID')}
                       </span>
                     </div>
 
                     <div className="flex items-center gap-2">
                       <button
+                        type="button"
+                        aria-label="Hapus transaksi ditahan"
                         onClick={() => deleteHold(tx.transactionId)}
-                        className="p-2 text-slate-400 hover:text-red-500 hover:bg-white rounded-xl transition-all"
+                        className="min-w-[38px] min-h-[38px] p-2 text-slate-600 hover:text-rose-700 bg-white border border-slate-200 hover:border-rose-200 rounded-xl flex items-center justify-center transition-all cursor-pointer"
                         title="Hapus"
                       >
-                        <Trash2 size={15} />
+                        <Trash2 size={16} />
                       </button>
 
                       <button
+                        type="button"
                         onClick={() => resumeHold(tx)}
-                        className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs rounded-xl shadow-sm flex items-center gap-1 transition-all"
+                        className="min-h-[38px] px-3 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs rounded-xl shadow-sm flex items-center gap-1 transition-all cursor-pointer"
                       >
                         <PlayCircle size={14} />
                         Lanjutkan
@@ -2916,7 +2946,7 @@ export default function POS() {
                   </div>
                 ))
               ) : (
-                <p className="text-center py-8 text-slate-400 text-xs">Tidak ada transaksi yang di-hold.</p>
+                <p className="text-center py-8 text-slate-600 text-xs font-medium">Tidak ada transaksi yang ditahan.</p>
               )}
             </div>
 

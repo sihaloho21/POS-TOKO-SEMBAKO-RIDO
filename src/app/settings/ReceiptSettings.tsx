@@ -30,12 +30,15 @@ import {
   HelpCircle,
   Trash2,
   AlertTriangle,
-  ShieldCheck
+  ShieldCheck,
+  RotateCcw,
+  Calculator
 } from 'lucide-react';
 import FirebaseAuthGuideModal from './FirebaseAuthGuideModal';
 import { CloudSyncService } from '@/core/services/cloud-sync-service';
 import { CloudAuthService, useCloudAuthStore } from '@/core/services/cloud-auth-service';
 import { DataResetService } from '@/core/services/data-reset-service';
+import { IntegrityService } from '@/core/services/integrity-service';
 import { auth } from '@/firebase/config';
 import { useAuthStore } from '@/core/auth-store';
 import { useDeviceId } from '@/core/device-store';
@@ -82,8 +85,18 @@ export default function ReceiptSettings() {
   const [isRestoring, setIsRestoring] = useState(false);
   const restoreInputRef = useRef<HTMLInputElement>(null);
 
+  // Moved from Finance: HPP Recalculation & Ledger Reset (Owner-only with multi-layer confirmation)
+  const [isHppConfirmOpen, setIsHppConfirmOpen] = useState(false);
+  const [isRecalculatingHpp, setIsRecalculatingHpp] = useState(false);
+  const [isLedgerResetModalOpen, setIsLedgerResetModalOpen] = useState(false);
+  const [ledgerResetBackupDone, setLedgerResetBackupDone] = useState(false);
+  const [ledgerResetConfirmWord, setLedgerResetConfirmWord] = useState('');
+  const [ledgerResetOwnerPin, setLedgerResetOwnerPin] = useState('');
+  const [isResettingLedger, setIsResettingLedger] = useState(false);
+
   const isOwner = currentUser?.role === 'OWNER';
   const pendingQueueCount = useLiveQuery(() => db.syncQueue.where('status').anyOf(['PENDING', 'FAILED', 'SYNCING']).count());
+  const financeEventCount = useLiveQuery(() => db.financeEvents.count(), [], 0);
 
   const handleRestoreFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -183,6 +196,78 @@ export default function ReceiptSettings() {
     } finally {
       setIsGlobalResetting(false);
       setResetProgressText('');
+    }
+  };
+
+  const handleRecalculateHistoricalHpp = async () => {
+    if (!currentUser || !isOwner) return;
+    setIsRecalculatingHpp(true);
+    try {
+      const res = await IntegrityService.recalculateHistoricalTransactionHpp({
+        userId: currentUser.userId,
+        role: currentUser.role,
+        deviceId,
+      });
+      setIsHppConfirmOpen(false);
+      if (res.updatedTransactions > 0) {
+        addToast(
+          `Berhasil memperbarui modal (HPP) pada ${res.updatedItems} item di ${res.updatedTransactions} transaksi lama.`,
+          'success'
+        );
+      } else {
+        addToast(
+          `Semua ${res.totalChecked} transaksi sudah memakai perhitungan modal (HPP) yang akurat.`,
+          'info'
+        );
+      }
+    } catch (err: any) {
+      addToast(err?.message || 'Gagal menghitung ulang modal (HPP) transaksi.', 'error');
+    } finally {
+      setIsRecalculatingHpp(false);
+    }
+  };
+
+  const handleDownloadBackupBeforeLedgerReset = async () => {
+    try {
+      await BackupService.createBackup();
+      setLedgerResetBackupDone(true);
+      addToast('Backup ZIP lengkap berhasil diunduh. Anda dapat melanjutkan konfirmasi reset buku kas.', 'success');
+    } catch (err: any) {
+      addToast(err?.message || 'Gagal mengunduh backup wajib sebelum reset buku kas.', 'error');
+    }
+  };
+
+  const handleResetFinanceLedger = async () => {
+    if (!currentUser || !isOwner) return;
+    if (!ledgerResetBackupDone) {
+      addToast('Unduh backup ZIP terlebih dahulu sebelum mengosongkan buku kas.', 'warning');
+      return;
+    }
+    if (ledgerResetConfirmWord.trim().toUpperCase() !== 'RESET KAS') {
+      addToast('Ketik "RESET KAS" dengan tepat untuk konfirmasi.', 'warning');
+      return;
+    }
+    if (!/^\d{6}$/.test(ledgerResetOwnerPin.trim())) {
+      addToast('Masukkan PIN Pemilik 6 digit untuk otorisasi.', 'warning');
+      return;
+    }
+    setIsResettingLedger(true);
+    try {
+      await verifyRolePin(['OWNER'], ledgerResetOwnerPin.trim(), 'reset_finance_ledger');
+      const res = await DataResetService.resetFinanceLedger(
+        currentUser.userId,
+        currentUser.role,
+        deviceId
+      );
+      addToast(res.message, 'success');
+      setIsLedgerResetModalOpen(false);
+      setLedgerResetBackupDone(false);
+      setLedgerResetConfirmWord('');
+      setLedgerResetOwnerPin('');
+    } catch (err: any) {
+      addToast(err?.message || 'Gagal mengosongkan buku kas.', 'error');
+    } finally {
+      setIsResettingLedger(false);
     }
   };
 
@@ -334,8 +419,8 @@ export default function ReceiptSettings() {
     <div className="max-w-4xl space-y-8">
       <div className="flex justify-between items-center">
         <div>
-          <h2 className="text-2xl font-black text-slate-900 uppercase tracking-tight">Receipt Settings</h2>
-          <p className="text-slate-500 text-sm font-medium">Atur tampilan struk dan branding toko Anda.</p>
+          <h2 className="text-2xl font-black text-slate-900 uppercase tracking-tight">Pengaturan Toko &amp; Data</h2>
+          <p className="text-slate-600 text-sm font-medium">Atur tampilan struk, cadangan data, sinkronisasi cloud, dan pemeliharaan sistem.</p>
         </div>
         {isOwner && (
           <button 
@@ -435,22 +520,22 @@ export default function ReceiptSettings() {
           <div className="bg-white p-8 rounded-3xl border border-slate-200 shadow-sm space-y-6">
             <h3 className="font-black text-slate-900 uppercase tracking-tight flex items-center gap-2">
               <Database size={20} className="text-blue-600" />
-              Data Management
+              Cadangan, Sinkronisasi &amp; Pemeliharaan
             </h3>
             
             <div className="space-y-4">
               <div className="p-6 bg-slate-50 rounded-2xl border border-slate-100">
-                <h4 className="text-xs font-black text-slate-900 uppercase tracking-tight mb-2">Local Backup</h4>
-                <p className="text-[10px] text-slate-500 font-medium mb-6 leading-relaxed">
-                  Ekspor seluruh basis data lokal (IndexedDB) ke dalam format ZIP terkompresi. Simpan file ini sebagai cadangan manual di perangkat Anda.
+                <h4 className="text-xs font-black text-slate-900 uppercase tracking-tight mb-2">Cadangan Lokal (.zip)</h4>
+                <p className="text-[11px] text-slate-600 font-medium mb-6 leading-relaxed">
+                  Ekspor seluruh basis data lokal (IndexedDB) ke dalam file ZIP. Simpan file ini sebagai cadangan manual di perangkat Anda.
                 </p>
                 <button 
                   type="button"
                   onClick={() => BackupService.createBackup()}
-                  className="w-full flex items-center justify-center gap-2 px-6 py-4 bg-white border border-slate-200 text-slate-900 rounded-xl font-black text-xs uppercase tracking-widest hover:bg-slate-50 hover:border-slate-300 transition-all shadow-sm mb-3"
+                  className="w-full flex items-center justify-center gap-2 px-6 py-4 bg-white border border-slate-200 text-slate-900 rounded-xl font-black text-xs uppercase tracking-widest hover:bg-slate-50 hover:border-slate-300 transition-all shadow-sm mb-3 cursor-pointer"
                 >
                   <Download size={18} className="text-blue-600" />
-                  Backup Now (.zip)
+                  Unduh Backup (.zip)
                 </button>
 
                 {isOwner && (
@@ -465,10 +550,10 @@ export default function ReceiptSettings() {
                     <button
                       type="button"
                       onClick={() => restoreInputRef.current?.click()}
-                      className="w-full flex items-center justify-center gap-2 px-6 py-4 bg-slate-100 border border-slate-200 text-slate-600 rounded-xl font-black text-xs uppercase tracking-widest hover:bg-slate-200 transition-all cursor-pointer"
+                      className="w-full flex items-center justify-center gap-2 px-6 py-4 bg-slate-100 border border-slate-200 text-slate-700 rounded-xl font-black text-xs uppercase tracking-widest hover:bg-slate-200 transition-all cursor-pointer"
                     >
                       <RefreshCw size={18} />
-                      Restore From Backup
+                      Pulihkan dari Backup
                     </button>
                   </div>
                 )}
@@ -608,58 +693,109 @@ export default function ReceiptSettings() {
                 </div>
               </div>
 
-              {/* Owner-Only: Global Selective Reset (Keep Inventory & Payroll) */}
+              {/* Owner-Only: Maintenance & Danger Zone */}
               {isOwner && (
-                <div className="p-6 bg-rose-50/70 rounded-2xl border border-rose-200 space-y-4">
-                  <div className="flex items-start justify-between gap-3">
+                <div className="space-y-4">
+                  {/* Perbaikan Modal / HPP Transaksi Lama */}
+                  <div className="p-6 bg-blue-50/60 rounded-2xl border border-blue-200 space-y-3">
                     <div className="flex items-center gap-2">
-                      <AlertTriangle size={18} className="text-rose-600 shrink-0" />
-                      <h4 className="text-xs font-black text-rose-950 uppercase tracking-tight">
-                        Reset Data Percobaan (Sistem & Database)
+                      <Calculator size={18} className="text-blue-700 shrink-0" />
+                      <h4 className="text-xs font-black text-slate-900 uppercase tracking-tight">
+                        Hitung Ulang Modal (HPP) Transaksi Lama
                       </h4>
                     </div>
+                    <p className="text-[11px] text-slate-700 font-medium leading-relaxed">
+                      Memperbarui catatan harga modal (HPP) pada transaksi penjualan terdahulu agar laporan Laba Rugi sesuai konversi satuan &amp; harga modal rata-rata terbaru. Tidak mengubah nominal penjualan maupun saldo kas.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={isRecalculatingHpp}
+                      onClick={() => setIsHppConfirmOpen(true)}
+                      className="w-full flex items-center justify-center gap-2 px-5 py-3 bg-white hover:bg-blue-50 border border-blue-300 text-blue-800 rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-xs cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw size={15} className={isRecalculatingHpp ? 'animate-spin' : ''} />
+                      <span>{isRecalculatingHpp ? 'Sedang Menghitung Ulang...' : 'Perbaiki Modal (HPP) Transaksi Lama'}</span>
+                    </button>
                   </div>
 
-                  <p className="text-[11px] text-rose-900/80 font-medium leading-relaxed">
-                    Bersihkan seluruh data contoh dari perangkat lokal dan database Cloud Firestore sebelum penggunaan operasional resmi.
-                  </p>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[10px]">
-                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl space-y-1">
-                      <p className="font-black text-emerald-800 uppercase flex items-center gap-1">
-                        <ShieldCheck size={12} /> Tetap Dipertahankan:
-                      </p>
-                      <ul className="list-disc pl-4 text-emerald-900 font-medium space-y-0.5">
-                        <li>Inventory Management &amp; Produk (termasuk Stok &amp; HPP)</li>
-                        <li>Penggajian Karyawan &amp; Kategori Bonus</li>
-                        <li>Akun Login &amp; Pengaturan Toko</li>
-                      </ul>
+                  {/* Kosongkan Buku Kas (Ledger) - dengan konfirmasi berlapis */}
+                  <div className="p-6 bg-amber-50/70 rounded-2xl border border-amber-300 space-y-3">
+                    <div className="flex items-center gap-2">
+                      <RotateCcw size={18} className="text-amber-700 shrink-0" />
+                      <h4 className="text-xs font-black text-amber-950 uppercase tracking-tight">
+                        Kosongkan Buku Kas (Saldo Jadi Rp 0)
+                      </h4>
                     </div>
-                    <div className="p-3 bg-white border border-rose-200 rounded-xl space-y-1">
-                      <p className="font-black text-rose-700 uppercase flex items-center gap-1">
-                        <Trash2 size={12} /> Dihapus Bersih:
-                      </p>
-                      <ul className="list-disc pl-4 text-rose-900 font-medium space-y-0.5">
-                        <li>Transaksi, Shift, Buku Kas &amp; Layanan Digital</li>
-                        <li>Pelanggan, Piutang/Kasbon, Supplier, Pembelian &amp; PayLater</li>
-                        <li>Titipan Barang, Jadwal Pesanan, Opname &amp; Log Audit</li>
-                      </ul>
-                    </div>
+                    <p className="text-[11px] text-amber-950/90 font-medium leading-relaxed">
+                      <strong>Dampak:</strong> Menghapus permanen seluruh catatan uang masuk &amp; keluar ({financeEventCount} entri) sehingga saldo Kas Warung, Buah, Ikan, dan Uang Digital kembali ke Rp 0. Data produk dan transaksi penjualan tidak dihapus.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLedgerResetBackupDone(false);
+                        setLedgerResetConfirmWord('');
+                        setLedgerResetOwnerPin('');
+                        setIsLedgerResetModalOpen(true);
+                      }}
+                      className="w-full flex items-center justify-center gap-2 px-5 py-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-sm cursor-pointer"
+                    >
+                      <RotateCcw size={15} />
+                      <span>Kosongkan Buku Kas ke Rp 0 (Wajib Backup &amp; PIN)</span>
+                    </button>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setResetConfirmWord('');
-                      setGlobalResetOwnerPin('');
-                      setGlobalResetBackupDone(false);
-                      setIsGlobalResetModalOpen(true);
-                    }}
-                    className="w-full flex items-center justify-center gap-2 px-6 py-3.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-black text-xs uppercase tracking-widest transition-all shadow-md shadow-rose-200 cursor-pointer"
-                  >
-                    <Trash2 size={16} />
-                    <span>Reset Semua Data (Kecuali Produk &amp; Penggajian)</span>
-                  </button>
+                  {/* Global Selective Reset */}
+                  <div className="p-6 bg-rose-50/70 rounded-2xl border border-rose-200 space-y-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <AlertTriangle size={18} className="text-rose-600 shrink-0" />
+                        <h4 className="text-xs font-black text-rose-950 uppercase tracking-tight">
+                          Reset Data Percobaan (Sistem &amp; Database)
+                        </h4>
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-rose-900/90 font-medium leading-relaxed">
+                      Bersihkan seluruh data contoh dari perangkat lokal dan Cloud Firestore sebelum operasional resmi.
+                    </p>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[10px]">
+                      <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl space-y-1">
+                        <p className="font-black text-emerald-800 uppercase flex items-center gap-1">
+                          <ShieldCheck size={12} /> Tetap Dipertahankan:
+                        </p>
+                        <ul className="list-disc pl-4 text-emerald-900 font-medium space-y-0.5">
+                          <li>Inventori &amp; Produk (termasuk Stok &amp; HPP)</li>
+                          <li>Penggajian Karyawan &amp; Kategori Bonus</li>
+                          <li>Akun Login &amp; Pengaturan Toko</li>
+                        </ul>
+                      </div>
+                      <div className="p-3 bg-white border border-rose-200 rounded-xl space-y-1">
+                        <p className="font-black text-rose-700 uppercase flex items-center gap-1">
+                          <Trash2 size={12} /> Dihapus Bersih:
+                        </p>
+                        <ul className="list-disc pl-4 text-rose-900 font-medium space-y-0.5">
+                          <li>Transaksi, Shift, Buku Kas &amp; Layanan Digital</li>
+                          <li>Pelanggan, Piutang/Kasbon, Pemasok &amp; Pembelian</li>
+                          <li>Titipan Barang, Jadwal Pesanan, Opname &amp; Log Audit</li>
+                        </ul>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResetConfirmWord('');
+                        setGlobalResetOwnerPin('');
+                        setGlobalResetBackupDone(false);
+                        setIsGlobalResetModalOpen(true);
+                      }}
+                      className="w-full flex items-center justify-center gap-2 px-6 py-3.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-black text-xs uppercase tracking-widest transition-all shadow-md shadow-rose-200 cursor-pointer"
+                    >
+                      <Trash2 size={16} />
+                      <span>Reset Semua Data (Kecuali Produk &amp; Penggajian)</span>
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -874,12 +1010,121 @@ export default function ReceiptSettings() {
         onConfirm={handleConfirmRestore}
         isProcessing={isRestoring}
         variant="warning"
-        title="Konfirmasi Restore Data Backup?"
+        title="Konfirmasi Pulihkan Data Backup?"
         message={`File "${pendingRestoreFile?.name || ''}" berisi ${restorePreview?.totalRows ?? 0} data${
           restorePreview?.exportedAt ? ` (diekspor: ${new Date(restorePreview.exportedAt).toLocaleString('id-ID')})` : ''
         }. Data lokal saat ini akan dicadangkan otomatis lalu digantikan dengan isi backup ini.`}
-        confirmText="Ya, Restore Sekarang"
+        confirmText="Ya, Pulihkan Sekarang"
       />
+
+      {/* Modal: Konfirmasi Hitung Ulang Modal / HPP Transaksi */}
+      <ConfirmModal
+        isOpen={isHppConfirmOpen}
+        onClose={() => setIsHppConfirmOpen(false)}
+        onConfirm={handleRecalculateHistoricalHpp}
+        isProcessing={isRecalculatingHpp}
+        variant="info"
+        title="Perbaiki Modal (HPP) Transaksi Lama?"
+        message="Proses ini akan menghitung ulang nilai harga modal (HPP) pada transaksi penjualan terdahulu yang belum sesuai dengan konversi satuan dan HPP rata-rata terkini. Nominal uang masuk, struk pelanggan, dan saldo kas tidak berubah."
+        confirmText="Ya, Hitung Ulang Sekarang"
+      />
+
+      {/* Modal: Konfirmasi Berlapis Kosongkan Buku Kas */}
+      {isLedgerResetModalOpen && (
+        <div className="fixed inset-0 z-[600] flex items-center justify-center p-4 bg-slate-900/65 backdrop-blur-sm">
+          <div className="bg-white w-full max-w-lg rounded-3xl shadow-2xl overflow-hidden p-6 space-y-5">
+            <div className="flex items-start gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                <RotateCcw size={24} />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-lg font-black text-slate-900 uppercase tracking-tight">
+                  Kosongkan Seluruh Buku Kas?
+                </h3>
+                <p className="text-xs font-medium text-slate-600 leading-relaxed">
+                  Tindakan ini akan menghapus permanen <strong>{financeEventCount}</strong> catatan uang masuk/keluar di semua laci kas (Warung, Buah, Ikan, Digital) sehingga semua saldo menjadi <strong>Rp 0</strong>. Data produk dan transaksi kasir tetap dipertahankan.
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3 bg-slate-50 p-4 rounded-2xl border border-slate-200">
+              <button
+                type="button"
+                onClick={handleDownloadBackupBeforeLedgerReset}
+                disabled={isResettingLedger}
+                className={`w-full py-2.5 px-4 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 border transition-all cursor-pointer ${
+                  ledgerResetBackupDone
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                    : 'bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100'
+                }`}
+              >
+                <Download size={15} />
+                <span>{ledgerResetBackupDone ? 'Backup ZIP Sudah Diunduh ✓' : '1. Unduh Backup Wajib (.ZIP)'}</span>
+              </button>
+
+              <div>
+                <label className="block text-[10px] font-black text-slate-600 uppercase tracking-widest mb-1">
+                  2. Ketik <span className="text-rose-700 font-black">RESET KAS</span> untuk konfirmasi:
+                </label>
+                <input
+                  type="text"
+                  value={ledgerResetConfirmWord}
+                  onChange={(e) => setLedgerResetConfirmWord(e.target.value)}
+                  disabled={isResettingLedger}
+                  placeholder="Ketik RESET KAS"
+                  className="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl font-black text-sm text-slate-900 uppercase tracking-widest outline-none focus:ring-2 focus:ring-amber-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-black text-slate-600 uppercase tracking-widest mb-1">
+                  3. PIN Pemilik (6 Digit):
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={ledgerResetOwnerPin}
+                  onChange={(e) => setLedgerResetOwnerPin(e.target.value.replace(/\D/g, ''))}
+                  disabled={isResettingLedger}
+                  placeholder="••••••"
+                  className="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl font-black text-sm text-slate-900 tracking-[0.4em] outline-none focus:ring-2 focus:ring-amber-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex gap-3 pt-1">
+              <button
+                type="button"
+                disabled={isResettingLedger}
+                onClick={() => {
+                  setIsLedgerResetModalOpen(false);
+                  setLedgerResetBackupDone(false);
+                  setLedgerResetConfirmWord('');
+                  setLedgerResetOwnerPin('');
+                }}
+                className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-black text-xs uppercase tracking-widest transition-all disabled:opacity-50 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={
+                  isResettingLedger ||
+                  !ledgerResetBackupDone ||
+                  ledgerResetConfirmWord.trim().toUpperCase() !== 'RESET KAS' ||
+                  !/^\d{6}$/.test(ledgerResetOwnerPin.trim())
+                }
+                onClick={handleResetFinanceLedger}
+                className="flex-1 py-3 bg-amber-600 hover:bg-amber-700 disabled:bg-slate-300 text-white rounded-xl font-black text-xs uppercase tracking-widest transition-all shadow-lg flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <RotateCcw size={16} />
+                <span>{isResettingLedger ? 'Mengosongkan...' : 'Ya, Kosongkan Buku Kas'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -291,11 +291,13 @@ export default function FinanceCharts() {
                 Analitik Finansial Minggu Ini ({weekRangeLabel})
               </span>
             </div>
-            <h3 className="text-2xl sm:text-3xl font-black uppercase tracking-tight text-white">
-              Rp {totalWeekRevenue.toLocaleString()}
+            <h3 className="text-2xl sm:text-3xl font-black uppercase tracking-tight text-white tabular-nums">
+              Rp {totalWeekRevenue.toLocaleString('id-ID')}
             </h3>
-            <p className="text-xs text-slate-400 font-medium mt-1">
-              Total omzet penjualan bersih terakumulasi dari {totalWeekOrders} transaksi kasir.
+            <p className="text-xs text-slate-300 font-medium mt-1">
+              Total omzet penjualan bersih terakumulasi dari{' '}
+              <strong className="text-white font-black">{totalWeekOrders}</strong>{' '}
+              transaksi kasir.
             </p>
           </div>
 
@@ -341,8 +343,8 @@ export default function FinanceCharts() {
                   <h4 className="text-sm font-black text-slate-900 uppercase tracking-tight">
                     Tren Pendapatan Harian
                   </h4>
-                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
-                    Daily Revenue Breakdown (Senin - Minggu)
+                  <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">
+                    Rincian Pendapatan Harian (Senin - Minggu)
                   </p>
                 </div>
               </div>
@@ -351,21 +353,23 @@ export default function FinanceCharts() {
             {/* Toggle metric */}
             <div className="flex bg-slate-100 p-1 rounded-xl text-[10px] font-black uppercase tracking-wider">
               <button
+                type="button"
                 onClick={() => setMetricView('revenue')}
-                className={`px-3 py-1.5 rounded-lg transition-all ${
+                className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
                   metricView === 'revenue' 
                     ? 'bg-white text-blue-600 shadow-sm' 
-                    : 'text-slate-500 hover:text-slate-900'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 Nominal (Rp)
               </button>
               <button
+                type="button"
                 onClick={() => setMetricView('volume')}
-                className={`px-3 py-1.5 rounded-lg transition-all ${
+                className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
                   metricView === 'volume' 
                     ? 'bg-white text-blue-600 shadow-sm' 
-                    : 'text-slate-500 hover:text-slate-900'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 Vol. Transaksi
@@ -376,7 +380,7 @@ export default function FinanceCharts() {
           {/* Recharts LineChart */}
           <div className="h-64 sm:h-72 w-full pt-2">
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={dailyData} margin={{ top: 10, right: 10, left: -15, bottom: 0 }}>
+              <LineChart data={dailyData} margin={{ top: 10, right: 16, left: -10, bottom: 0 }}>
                 <defs>
                   <linearGradient id="revenueLineGrad" x1="0" y1="0" x2="1" y2="0">
                     <stop offset="0%" stopColor="#3b82f6" />
@@ -386,9 +390,11 @@ export default function FinanceCharts() {
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
                 <XAxis 
                   dataKey="label" 
+                  interval={0}
+                  padding={{ left: 10, right: 10 }}
                   axisLine={false} 
                   tickLine={false} 
-                  tick={{ fontSize: 11, fontWeight: 'bold', fill: '#64748b' }}
+                  tick={{ fontSize: 11, fontWeight: 'bold', fill: '#475569' }}
                   dy={8}
                 />
                 <YAxis 
@@ -441,8 +447,8 @@ export default function FinanceCharts() {
                   <h4 className="text-sm font-black text-slate-900 uppercase tracking-tight">
                     Kategori Terlaris
                   </h4>
-                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
-                    Top Product Categories (Minggu Ini)
+                  <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">
+                    Kategori Produk Terlaris (Minggu Ini)
                   </p>
                 </div>
               </div>
@@ -473,9 +479,9 @@ export default function FinanceCharts() {
                   </PieChart>
                 </ResponsiveContainer>
               ) : (
-                <div className="flex flex-col items-center justify-center text-slate-300">
-                  <PieIcon size={44} className="opacity-20 mb-2" />
-                  <p className="text-xs font-bold uppercase tracking-widest text-slate-400">
+                <div className="flex flex-col items-center justify-center text-slate-600">
+                  <PieIcon size={44} className="text-slate-300 mb-2" />
+                  <p className="text-xs font-bold uppercase tracking-widest text-slate-600">
                     Belum Ada Transaksi Minggu Ini
                   </p>
                 </div>
