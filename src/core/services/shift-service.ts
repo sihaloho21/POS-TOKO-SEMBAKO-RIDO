@@ -353,7 +353,7 @@ export class ShiftService {
     const expectedCash = metrics.expectedCash;
     const discrepancy = actualCash - expectedCash;
 
-    let approvedByOwner = params.approvedByOwner;
+    let approvedByOwner: string | undefined;
 
     // Discrepancy validation
     if (discrepancy !== 0) {
@@ -362,15 +362,19 @@ export class ShiftService {
       }
 
       const threshold = await StoreStatusService.getDiscrepancyThreshold();
-      if (Math.abs(discrepancy) > threshold && !approvedByOwner) {
-        if (!params.ownerPinApproval || !params.ownerPinApproval.trim()) {
-          throw new Error(`APPROVAL_REQUIRED: Selisih kas (Rp ${Math.abs(discrepancy).toLocaleString()}) melebihi toleransi (Rp ${threshold.toLocaleString()}). Memerlukan PIN Owner untuk persetujuan.`);
-        }
+      if (Math.abs(discrepancy) > threshold) {
+        if (actor.role === 'OWNER') {
+          approvedByOwner = actor.name;
+        } else {
+          if (!params.ownerPinApproval || !params.ownerPinApproval.trim()) {
+            throw new Error(`APPROVAL_REQUIRED: Selisih kas (Rp ${Math.abs(discrepancy).toLocaleString()}) melebihi toleransi (Rp ${threshold.toLocaleString()}). Memerlukan PIN Owner untuk persetujuan.`);
+          }
 
-        const ownerUser = await useAuthStore
-          .getState()
-          .verifyRolePin(['OWNER'], params.ownerPinApproval.trim(), 'shift_clockout');
-        approvedByOwner = ownerUser.name;
+          const ownerUser = await useAuthStore
+            .getState()
+            .verifyRolePin(['OWNER'], params.ownerPinApproval.trim(), 'shift_clockout');
+          approvedByOwner = ownerUser.name;
+        }
       }
     }
 
@@ -849,15 +853,11 @@ export class ShiftService {
    */
   static async getCurrentShift(deviceId: string, userId?: string): Promise<CashierShift | undefined> {
     if (userId) {
-      const userShift = await db.shifts
+      return db.shifts
         .where('status')
         .equals('OPEN')
         .filter(s => s.userId === userId)
         .first();
-
-      if (userShift) {
-        return userShift;
-      }
     }
 
     if (deviceId) {

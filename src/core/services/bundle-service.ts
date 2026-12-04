@@ -10,6 +10,7 @@ import { StockService, type StockShortage } from './stock-service';
 import { ProductService } from './product-service';
 import { AuditEngine } from '../audit-engine';
 import { cloudSetDoc, cloudUpdateDoc, cloudDeleteDoc } from '../firestore-realtime';
+import { assertSessionRole } from '../utils/security-guard';
 
 export interface FlattenedBundleComponent {
   componentProductId: string;
@@ -312,36 +313,69 @@ export class BundleService {
     role?: string;
     deviceId?: string;
   }): Promise<string> {
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER'],
+      params.userId,
+      'Akses ditolak: Hanya Owner atau Manager yang berwenang menyimpan paket bundle.'
+    );
+
+    const cleanName = (params.name || '').trim();
+    if (!cleanName) {
+      throw new Error('Nama paket bundle wajib diisi.');
+    }
+    const parsedPrice = Number(params.price);
+    if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+      throw new Error('Harga jual paket bundle harus lebih besar dari Rp 0.');
+    }
+    if (!Array.isArray(params.components) || params.components.length === 0) {
+      throw new Error('Paket bundle wajib memiliki minimal 1 komponen produk.');
+    }
+
     const isNew = !params.bundleId;
     const bundleId = params.bundleId || uuidv4();
     const now = new Date().toISOString();
 
-    // 1. Check circular reference for each component
-    for (const comp of params.components) {
-      const compId = comp.componentProductId || comp.productId;
-      if (!compId) continue;
+    // 1. Validate each component exists, qty > 0, unit valid, and no circular reference
+    const normalizedComponents: BundleComponent[] = [];
+    for (const c of params.components) {
+      const compId = c.componentProductId || c.productId || '';
+      if (!compId) {
+        throw new Error('Komponen paket tidak memiliki ID produk yang valid.');
+      }
+      const compQty = Number(c.qtyPerBundle ?? c.qty ?? 0);
+      if (!Number.isFinite(compQty) || compQty <= 0) {
+        throw new Error(`Kuantitas komponen "${c.nameSnapshot || compId}" harus lebih dari 0.`);
+      }
       const isCircular = await this.hasCircularReference(bundleId, compId);
       if (isCircular) {
-        throw new Error(`Circular reference terdeteksi! Komponen ID '${compId}' tidak dapat dimasukkan ke dalam paket '${params.name}'.`);
+        throw new Error(`Circular reference terdeteksi! Komponen ID '${compId}' tidak dapat dimasukkan ke dalam paket '${cleanName}'.`);
       }
-    }
 
-    // 2. Prepare normalized components
-    const normalizedComponents: BundleComponent[] = params.components.map(c => ({
-      componentProductId: c.componentProductId || c.productId || '',
-      productId: c.componentProductId || c.productId || '',
-      qtyPerBundle: Number(c.qtyPerBundle || c.qty || 1),
-      qty: Number(c.qtyPerBundle || c.qty || 1),
-      unit: c.unit || 'PCS',
-      isNestedBundle: !!c.isNestedBundle,
-      nestedBundleId: c.nestedBundleId,
-      nameSnapshot: c.nameSnapshot
-    }));
+      const compBundle = await db.bundles.get(compId);
+      const compProd = await db.products.get(compId);
+      if (!compBundle && !compProd) {
+        throw new Error(`Produk komponen "${c.nameSnapshot || compId}" tidak ditemukan di database.`);
+      }
+      if (compProd && compProd.productType !== 'BUNDLE') {
+        ProductService.convertToBaseUnitStrict(compProd, compQty, c.unit || compProd.baseUnit);
+      }
+
+      normalizedComponents.push({
+        componentProductId: compId,
+        productId: compId,
+        qtyPerBundle: compQty,
+        qty: compQty,
+        unit: c.unit || compProd?.baseUnit || 'PCS',
+        isNestedBundle: Boolean(c.isNestedBundle || compBundle),
+        nestedBundleId: c.nestedBundleId,
+        nameSnapshot: c.nameSnapshot || compProd?.name || compBundle?.name
+      });
+    }
 
     const bundleRecord: Bundle = {
       bundleId,
-      name: params.name,
-      price: params.price,
+      name: cleanName,
+      price: Math.round(parsedPrice),
       components: normalizedComponents,
       status: params.status || 'ACTIVE',
       createdAt: isNew ? now : undefined,
@@ -360,13 +394,13 @@ export class BundleService {
     const productEntry: Product = {
       productId: bundleId,
       barcode: params.barcode || existingProduct?.barcode || `BNDL-${Date.now().toString().slice(-6)}`,
-      name: params.name,
+      name: cleanName,
       categoryId: 'BUNDLES',
       productType: 'BUNDLE',
       baseUnit: 'PAKET',
       saleUnits: ['PAKET'],
       conversionRules: [],
-      normalPrice: params.price,
+      normalPrice: Math.round(parsedPrice),
       hpp: totalHpp, // Derived HPP from component WAC
       minimumStock: 0,
       targetStock: 0,
@@ -379,18 +413,16 @@ export class BundleService {
     await cloudSetDoc('products', bundleId, productEntry);
 
     // 4. Audit Log
-    if (params.userId) {
-      await AuditEngine.log({
-        userId: params.userId,
-        role: params.role || 'OWNER',
-        deviceId: params.deviceId || 'device-1',
-        action: isNew ? 'CREATE_BUNDLE' : 'UPDATE_BUNDLE',
-        module: 'INVENTORY',
-        referenceId: bundleId,
-        reason: `${isNew ? 'Membuat' : 'Memperbarui'} paket bundle ${params.name} (HPP derived: Rp ${totalHpp.toLocaleString()})`,
-        after: bundleRecord
-      });
-    }
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: params.deviceId || 'device-1',
+      action: isNew ? 'CREATE_BUNDLE' : 'UPDATE_BUNDLE',
+      module: 'INVENTORY',
+      referenceId: bundleId,
+      reason: `${isNew ? 'Membuat' : 'Memperbarui'} paket bundle ${cleanName} (HPP derived: Rp ${totalHpp.toLocaleString()})`,
+      after: bundleRecord
+    });
 
     return bundleId;
   }
@@ -404,6 +436,11 @@ export class BundleService {
     role?: string;
     deviceId?: string;
   }): Promise<void> {
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER'],
+      params.userId,
+      'Akses ditolak: Hanya Owner atau Manager yang berwenang menghapus paket bundle.'
+    );
     const existing = await db.bundles.get(params.bundleId);
     if (!existing) return;
 
@@ -415,16 +452,15 @@ export class BundleService {
       updatedAt: new Date().toISOString()
     }).catch(() => {});
 
-    if (params.userId) {
-      await AuditEngine.log({
-        userId: params.userId,
-        role: params.role || 'OWNER',
-        deviceId: params.deviceId || 'device-1',
-        action: 'DELETE_BUNDLE',
-        module: 'INVENTORY',
-        referenceId: params.bundleId,
-        reason: `Menghapus paket bundle ${existing.name}`
-      });
-    }
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: params.deviceId || 'device-1',
+      action: 'DELETE_BUNDLE',
+      module: 'INVENTORY',
+      referenceId: params.bundleId,
+      reason: `Menonaktifkan/menghapus paket bundle ${existing.name}`,
+      before: existing
+    });
   }
 }

@@ -44,7 +44,7 @@ export class PricingEngine {
   }
 
   /**
-   * Priority: CUSTOMER_SPECIFIC -> RESELLER -> NORMAL
+   * Priority: RESELLER (when applicable) -> QTY_PRICE_TIER -> NORMAL
    */
   static calculateItemPrice(params: {
     product: Product;

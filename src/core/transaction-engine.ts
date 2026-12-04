@@ -405,6 +405,7 @@ export class TransactionEngine {
           item.quantity
         );
       } else {
+        ProductService.convertToBaseUnitStrict(product, item.quantity, item.unit);
         const stockValidation = await StockService.validateSaleItems([item], effectiveAllowShortage);
         if (!stockValidation.valid) {
           throw new Error(stockValidation.error || 'Stok tidak mencukupi untuk item penjualan.');
@@ -421,7 +422,7 @@ export class TransactionEngine {
 
     const transaction: Transaction = {
       transactionId,
-      receiptNumber: `REC-${Date.now()}`,
+      receiptNumber: `REC-${localDate.replace(/-/g, '')}-${Date.now().toString().slice(-6)}-${uuidv4().slice(0, 4).toUpperCase()}`,
       type: params.type,
       status: 'COMPLETED',
       customerId: params.customerId,

@@ -1441,13 +1441,15 @@ export default function POS() {
       return;
     }
 
+    let authorizedOwnerId = currentUser.userId;
     if (currentUser.role !== 'OWNER') {
       if (!quickAddOwnerPin.trim()) {
         setQuickAddPinError('PIN Owner wajib diisi untuk mendaftarkan produk baru.');
         return;
       }
       try {
-        await useAuthStore.getState().verifyRolePin(['OWNER'], quickAddOwnerPin.trim(), 'pos_quick_add_product');
+        const ownerActor = await useAuthStore.getState().verifyRolePin(['OWNER'], quickAddOwnerPin.trim(), 'pos_quick_add_product');
+        authorizedOwnerId = ownerActor.userId;
       } catch (err: any) {
         setQuickAddPinError(err?.message || 'PIN Owner salah! Pendaftaran produk ditolak.');
         return;
@@ -1469,7 +1471,7 @@ export default function POS() {
         minimumStock: 5,
         targetStock: 25,
         status: 'ACTIVE',
-      }, parsedHpp);
+      }, parsedHpp, authorizedOwnerId);
 
       const savedProd = await db.products.get(prodId);
       if (savedProd) {

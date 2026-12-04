@@ -2,16 +2,52 @@ import 'dotenv/config';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function loadFirebaseWebApiKey(): string | null {
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    const raw = fs.readFileSync(cfgPath, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return typeof parsed.apiKey === 'string' && parsed.apiKey ? parsed.apiKey : null;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyFirebaseIdToken(idToken: string, firebaseApiKey: string): Promise<{ uid: string; emailVerified: boolean }> {
+  const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idToken }),
+  });
+  if (!resp.ok) {
+    throw new Error('Token sesi Cloud tidak valid atau sudah kedaluwarsa.');
+  }
+  const data = (await resp.json()) as {
+    users?: Array<{ localId?: string; emailVerified?: boolean; providerUserInfo?: Array<{ providerId?: string }> }>;
+  };
+  const user = data?.users?.[0];
+  if (!user || !user.localId) {
+    throw new Error('Akun pengguna Cloud tidak ditemukan.');
+  }
+  const isAnon = !user.providerUserInfo || user.providerUserInfo.length === 0;
+  if (isAnon || !user.emailVerified) {
+    throw new Error('Hanya akun terverifikasi yang dapat menggunakan pemindaian struk.');
+  }
+  return { uid: user.localId, emailVerified: true };
+}
+
 async function startServer() {
   const app = express();
   const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
   const isProd = process.env.NODE_ENV === 'production';
+  const firebaseWebApiKey = loadFirebaseWebApiKey();
 
   // Support high payload limit for receipt photos
   app.use(express.json({ limit: '25mb' }));
@@ -31,9 +67,44 @@ async function startServer() {
     });
   }
 
+  // Sliding-window IP + user rate limiter for /api/scan-receipt (15 requests / 10 minutes)
+  const scanRateLimitStore = new Map<string, number[]>();
+  const RATE_WINDOW_MS = 10 * 60 * 1000;
+  const RATE_MAX_REQUESTS = 15;
+
   // Receipt OCR & Item Extraction Endpoint
   app.post('/api/scan-receipt', async (req, res) => {
     try {
+      const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || 'unknown';
+      const nowMs = Date.now();
+      const recentTimestamps = (scanRateLimitStore.get(clientIp) || []).filter((ts) => nowMs - ts < RATE_WINDOW_MS);
+      if (recentTimestamps.length >= RATE_MAX_REQUESTS) {
+        return res.status(429).json({
+          error: 'Batas pemindaian struk tercapai. Silakan tunggu beberapa menit lalu coba lagi.',
+        });
+      }
+
+      const authHeader = req.headers.authorization || '';
+      const tokenMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+      if (!tokenMatch || !tokenMatch[1]) {
+        return res.status(401).json({
+          error: 'Otorisasi diperlukan: Hubungkan akun Google Owner/Admin terlebih dahulu.',
+        });
+      }
+      if (!firebaseWebApiKey) {
+        return res.status(500).json({ error: 'Konfigurasi autentikasi Cloud tidak ditemukan.' });
+      }
+      try {
+        await verifyFirebaseIdToken(tokenMatch[1].trim(), firebaseWebApiKey);
+      } catch (authErr: any) {
+        return res.status(401).json({
+          error: authErr?.message || 'Sesi otorisasi tidak valid.',
+        });
+      }
+
+      recentTimestamps.push(nowMs);
+      scanRateLimitStore.set(clientIp, recentTimestamps);
+
       const { image, mimeType = 'image/jpeg', productCatalogHints = [] } = req.body;
 
       if (!image) {

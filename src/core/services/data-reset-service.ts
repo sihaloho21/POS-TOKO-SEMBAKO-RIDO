@@ -1062,6 +1062,20 @@ export class DataResetService {
 
     const cloudErrors: string[] = [];
     let deletedCount = 0;
+    const serviceIdSet = new Set(serviceIds);
+    const linkedEvents = await db.financeEvents
+      .filter((ev) => serviceIdSet.has(ev.referenceId))
+      .toArray();
+
+    for (const ev of linkedEvents) {
+      await db.financeEvents.delete(ev.financeEventId);
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('financeEvents', ev.financeEventId),
+        cloudErrors,
+        `financeEvents/${ev.financeEventId}`
+      );
+    }
+
     for (const sId of serviceIds) {
       await db.digitalServices.delete(sId);
       await this.safeCloudOp(
@@ -1078,14 +1092,19 @@ export class DataResetService {
       deviceId,
       action: 'BULK_DELETE_DIGITAL_SERVICES',
       module: 'DIGITAL_SERVICES',
-      after: { serviceIds, count: deletedCount, cloudErrorsCount: cloudErrors.length },
+      after: {
+        serviceIds,
+        count: deletedCount,
+        financeEventsDeleted: linkedEvents.length,
+        cloudErrorsCount: cloudErrors.length
+      },
     });
 
     return {
       success: true,
       count: deletedCount,
       cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
-      message: `Berhasil menghapus ${deletedCount} transaksi layanan digital.`,
+      message: `Berhasil menghapus ${deletedCount} transaksi layanan digital beserta ${linkedEvents.length} mutasi kas terkait.`,
     };
   }
 
@@ -1099,6 +1118,19 @@ export class DataResetService {
     const allServices = await db.digitalServices.toArray();
     const count = allServices.length;
     const cloudErrors: string[] = [];
+    const allServiceIdSet = new Set(allServices.map((s) => s.serviceId));
+
+    const linkedEvents = await db.financeEvents
+      .filter((ev) => allServiceIdSet.has(ev.referenceId))
+      .toArray();
+    for (const ev of linkedEvents) {
+      await db.financeEvents.delete(ev.financeEventId);
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('financeEvents', ev.financeEventId),
+        cloudErrors,
+        `financeEvents/${ev.financeEventId}`
+      );
+    }
 
     for (const s of allServices) {
       await db.digitalServices.delete(s.serviceId);
@@ -1115,14 +1147,14 @@ export class DataResetService {
       deviceId,
       action: 'RESET_ALL_DIGITAL_SERVICES',
       module: 'DIGITAL_SERVICES',
-      after: { count, cloudErrorsCount: cloudErrors.length },
+      after: { count, financeEventsDeleted: linkedEvents.length, cloudErrorsCount: cloudErrors.length },
     });
 
     return {
       success: true,
       count,
       cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
-      message: `Seluruh riwayat layanan digital (${count} transaksi) berhasil di-reset bersih.`,
+      message: `Seluruh riwayat layanan digital (${count} transaksi & ${linkedEvents.length} mutasi kas terkait) berhasil di-reset bersih.`,
     };
   }
 
@@ -1139,6 +1171,29 @@ export class DataResetService {
     const cloudErrors: string[] = [];
 
     const settlements = await db.consignmentSettlements.toArray();
+    const settlementFinanceIds = new Set(
+      settlements.map((s) => s.financeEventId).filter((id): id is string => Boolean(id))
+    );
+    const settlementItemIds = new Set(settlements.map((s) => s.itemId));
+
+    const linkedEvents = await db.financeEvents
+      .filter(
+        (ev) =>
+          settlementFinanceIds.has(ev.financeEventId) ||
+          (settlementItemIds.has(ev.referenceId) &&
+            ev.referenceType === 'PURCHASE' &&
+            (ev.description || '').startsWith('Setoran Barang Titipan:'))
+      )
+      .toArray();
+    for (const ev of linkedEvents) {
+      await db.financeEvents.delete(ev.financeEventId);
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('financeEvents', ev.financeEventId),
+        cloudErrors,
+        `financeEvents/${ev.financeEventId}`
+      );
+    }
+
     for (const s of settlements) {
       await db.consignmentSettlements.delete(s.id);
       await this.safeCloudOp(
@@ -1187,6 +1242,7 @@ export class DataResetService {
       after: {
         settlementsDeleted: settlements.length,
         arrivalsDeleted: arrivals.length,
+        financeEventsDeleted: linkedEvents.length,
         cloudErrorsCount: cloudErrors.length,
       },
     });

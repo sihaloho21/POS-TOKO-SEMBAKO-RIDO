@@ -58,7 +58,7 @@ const DEFAULT_SETTINGS: ReceiptSettingsType = {
 
 export default function ReceiptSettings() {
   const { addToast } = useToastStore();
-  const { currentUser } = useAuthStore();
+  const { currentUser, verifyRolePin } = useAuthStore();
   const { firebaseUser, isCloudConnected } = useCloudAuthStore();
   const deviceId = useDeviceId();
   const [formData, setFormData] = useState<ReceiptSettingsType>(DEFAULT_SETTINGS);
@@ -73,6 +73,8 @@ export default function ReceiptSettings() {
   const [guideInitialStep, setGuideInitialStep] = useState(1);
   const [isGlobalResetModalOpen, setIsGlobalResetModalOpen] = useState(false);
   const [resetConfirmWord, setResetConfirmWord] = useState('');
+  const [globalResetOwnerPin, setGlobalResetOwnerPin] = useState('');
+  const [globalResetBackupDone, setGlobalResetBackupDone] = useState(false);
   const [isGlobalResetting, setIsGlobalResetting] = useState(false);
   const [resetProgressText, setResetProgressText] = useState('');
   const [pendingRestoreFile, setPendingRestoreFile] = useState<File | null>(null);
@@ -131,18 +133,38 @@ export default function ReceiptSettings() {
     }
   };
 
+  const handleDownloadBackupBeforeGlobalReset = async () => {
+    try {
+      await BackupService.createBackup();
+      setGlobalResetBackupDone(true);
+      addToast('Backup ZIP lengkap berhasil diunduh. Anda dapat melanjutkan konfirmasi reset.', 'success');
+    } catch (err: any) {
+      addToast(err?.message || 'Gagal mengunduh backup wajib sebelum reset.', 'error');
+    }
+  };
+
   const handleGlobalSelectiveReset = async () => {
     if (!currentUser || !isOwner) {
       addToast('Hanya akun OWNER yang dapat menjalankan reset sistem.', 'error');
       return;
     }
+    if (!globalResetBackupDone) {
+      addToast('Wajib mengunduh backup ZIP terlebih dahulu sebelum reset sistem.', 'warning');
+      return;
+    }
     if (resetConfirmWord.trim().toUpperCase() !== 'RESET') {
-      addToast('Ketik kata "RESET" dengan tepat untuk konfirmasi.', 'error');
+      addToast('Ketik kata "RESET" dengan tepat untuk konfirmasi.', 'warning');
+      return;
+    }
+    if (!/^\d{6}$/.test(globalResetOwnerPin.trim())) {
+      addToast('Masukkan PIN Owner 6 digit untuk otorisasi reset sistem.', 'warning');
       return;
     }
     setIsGlobalResetting(true);
-    setResetProgressText('Memulai pembersihan data sistem & database...');
+    setResetProgressText('Memverifikasi PIN Owner...');
     try {
+      await verifyRolePin(['OWNER'], globalResetOwnerPin.trim(), 'factory_reset');
+      setResetProgressText('Memulai pembersihan data sistem & database...');
       const result = await DataResetService.resetAllExceptInventoryAndPayroll(
         currentUser.userId,
         currentUser.role,
@@ -152,6 +174,8 @@ export default function ReceiptSettings() {
       addToast(result.message, 'success');
       setIsGlobalResetModalOpen(false);
       setResetConfirmWord('');
+      setGlobalResetOwnerPin('');
+      setGlobalResetBackupDone(false);
       setTimeout(() => window.location.reload(), 1500);
     } catch (err: any) {
       console.error('Global reset failed:', err);
@@ -627,6 +651,8 @@ export default function ReceiptSettings() {
                     type="button"
                     onClick={() => {
                       setResetConfirmWord('');
+                      setGlobalResetOwnerPin('');
+                      setGlobalResetBackupDone(false);
                       setIsGlobalResetModalOpen(true);
                     }}
                     className="w-full flex items-center justify-center gap-2 px-6 py-3.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-black text-xs uppercase tracking-widest transition-all shadow-md shadow-rose-200 cursor-pointer"
@@ -755,18 +781,51 @@ export default function ReceiptSettings() {
               </p>
             </div>
 
-            <div className="space-y-2 bg-slate-50 p-4 rounded-2xl border border-slate-200">
-              <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest">
-                Ketik <span className="text-rose-600 font-black">RESET</span> untuk mengonfirmasi:
-              </label>
-              <input
-                type="text"
-                value={resetConfirmWord}
-                onChange={(e) => setResetConfirmWord(e.target.value)}
+            <div className="space-y-3 bg-slate-50 p-4 rounded-2xl border border-slate-200">
+              <button
+                type="button"
+                onClick={handleDownloadBackupBeforeGlobalReset}
                 disabled={isGlobalResetting}
-                placeholder="Ketik RESET"
-                className="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl font-black text-sm text-slate-900 uppercase tracking-widest outline-none focus:ring-2 focus:ring-rose-500"
-              />
+                className={`w-full py-2.5 px-4 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 border transition-all cursor-pointer ${
+                  globalResetBackupDone
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                    : 'bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100'
+                }`}
+              >
+                <Download size={15} />
+                <span>{globalResetBackupDone ? 'Backup ZIP Sudah Diunduh ✓' : '1. Unduh Backup Wajib (.ZIP)'}</span>
+              </button>
+
+              <div>
+                <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">
+                  2. Ketik <span className="text-rose-600 font-black">RESET</span> untuk mengonfirmasi:
+                </label>
+                <input
+                  type="text"
+                  value={resetConfirmWord}
+                  onChange={(e) => setResetConfirmWord(e.target.value)}
+                  disabled={isGlobalResetting}
+                  placeholder="Ketik RESET"
+                  className="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl font-black text-sm text-slate-900 uppercase tracking-widest outline-none focus:ring-2 focus:ring-rose-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">
+                  3. PIN Owner (6 Digit):
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={globalResetOwnerPin}
+                  onChange={(e) => setGlobalResetOwnerPin(e.target.value.replace(/\D/g, ''))}
+                  disabled={isGlobalResetting}
+                  placeholder="••••••"
+                  className="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl font-black text-sm text-slate-900 tracking-[0.4em] outline-none focus:ring-2 focus:ring-rose-500"
+                />
+              </div>
+
               {resetProgressText && (
                 <p className="text-[11px] font-bold text-indigo-700 animate-pulse pt-1">
                   {resetProgressText}
@@ -781,6 +840,8 @@ export default function ReceiptSettings() {
                 onClick={() => {
                   setIsGlobalResetModalOpen(false);
                   setResetConfirmWord('');
+                  setGlobalResetOwnerPin('');
+                  setGlobalResetBackupDone(false);
                 }}
                 className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-black text-xs uppercase tracking-widest transition-all disabled:opacity-50"
               >
@@ -788,7 +849,12 @@ export default function ReceiptSettings() {
               </button>
               <button
                 type="button"
-                disabled={isGlobalResetting || resetConfirmWord.trim().toUpperCase() !== 'RESET'}
+                disabled={
+                  isGlobalResetting ||
+                  !globalResetBackupDone ||
+                  resetConfirmWord.trim().toUpperCase() !== 'RESET' ||
+                  !/^\d{6}$/.test(globalResetOwnerPin.trim())
+                }
                 onClick={handleGlobalSelectiveReset}
                 className="flex-1 py-3 bg-rose-600 hover:bg-rose-500 disabled:bg-slate-300 text-white rounded-xl font-black text-xs uppercase tracking-widest transition-all shadow-lg shadow-rose-200 flex items-center justify-center gap-2 cursor-pointer"
               >

@@ -166,7 +166,12 @@ export class ProductService {
     }
   }
 
-  static async saveProduct(formData: Partial<Product>, hpp?: number): Promise<string> {
+  static async saveProduct(formData: Partial<Product>, hpp?: number, callerUserId?: string): Promise<string> {
+    const actor = await assertSessionRole(
+      ['OWNER', 'MANAGER'],
+      callerUserId,
+      'Akses ditolak: Hanya Owner atau Manager yang berwenang menambah atau mengubah master produk.'
+    );
     const isNew = !formData.productId;
     const productId = formData.productId || uuidv4();
     const timestamp = new Date().toISOString();
@@ -339,7 +344,7 @@ export class ProductService {
         segmentId: finalProduct.productType === 'FRUIT' ? 'BUAH' : finalProduct.productType === 'FISH' ? 'IKAN' : 'WARUNG',
         reason: 'Stok Awal Produk Baru dengan Valid Opening Cost',
         costSnapshot: resolvedHpp,
-        userId: 'SYSTEM',
+        userId: actor.userId,
         deviceId: 'LOCAL',
         timestamp
       });
@@ -375,8 +380,8 @@ export class ProductService {
     }
 
     await AuditEngine.log({
-      userId: 'SYSTEM',
-      role: 'SYSTEM',
+      userId: actor.userId,
+      role: actor.role,
       deviceId: 'LOCAL',
       action: isNew ? 'CREATE_PRODUCT' : 'UPDATE_PRODUCT',
       module: 'INVENTORY',
@@ -769,6 +774,7 @@ export class ProductService {
     baseUnit: string;
     factor: number;
     unit: string;
+    isUnknownUnit: boolean;
   } {
     const rawUnit = unit?.trim() || product.baseUnit || 'PCS';
     const baseUnit = product.baseUnit || 'PCS';
@@ -779,7 +785,8 @@ export class ProductService {
         baseQty: quantity,
         baseUnit,
         factor: 1,
-        unit: baseUnit
+        unit: baseUnit,
+        isUnknownUnit: false
       };
     }
 
@@ -794,7 +801,8 @@ export class ProductService {
         baseQty: Number((quantity * directRule.factor).toFixed(4)),
         baseUnit,
         factor: directRule.factor,
-        unit: directRule.toUnit
+        unit: directRule.toUnit,
+        isUnknownUnit: false
       };
     }
 
@@ -808,16 +816,46 @@ export class ProductService {
         baseQty: Number((quantity * inverseRule.factor).toFixed(4)),
         baseUnit,
         factor: inverseRule.factor,
-        unit: inverseRule.fromUnit
+        unit: inverseRule.fromUnit,
+        isUnknownUnit: false
       };
     }
 
-    // 4. Fallback 1:1 if unit is unknown
+    // 4. Unknown unit flag so callers can reject instead of silently assuming 1:1
     return {
       baseQty: quantity,
       baseUnit,
       factor: 1,
-      unit: rawUnit
+      unit: rawUnit,
+      isUnknownUnit: true
+    };
+  }
+
+  /**
+   * Strict conversion helper for transactional & inventory mutations:
+   * rejects unrecognized units that are not baseUnit or defined in conversionRules.
+   */
+  static convertToBaseUnitStrict(
+    product: Product,
+    quantity: number,
+    unit?: string
+  ): {
+    baseQty: number;
+    baseUnit: string;
+    factor: number;
+    unit: string;
+  } {
+    const res = this.convertToBaseUnit(product, quantity, unit);
+    if (res.isUnknownUnit) {
+      throw new Error(
+        `Satuan "${res.unit}" tidak terdaftar pada konversi produk "${product.name}" (satuan dasar: ${res.baseUnit}).`
+      );
+    }
+    return {
+      baseQty: res.baseQty,
+      baseUnit: res.baseUnit,
+      factor: res.factor,
+      unit: res.unit
     };
   }
 

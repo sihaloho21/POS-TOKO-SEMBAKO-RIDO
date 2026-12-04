@@ -531,8 +531,25 @@ export class ConsignmentService {
     );
 
     const settlements = await db.consignmentSettlements.toArray();
+    const settlementFinanceIds = new Set(
+      settlements.map((s) => s.financeEventId).filter((id): id is string => Boolean(id))
+    );
+    const settlementItemIds = new Set(settlements.map((s) => s.itemId));
     for (const s of settlements) {
       await cloudDeleteDoc('consignmentSettlements', s.id);
+    }
+
+    const linkedFinanceEvents = await db.financeEvents
+      .filter(
+        (ev) =>
+          settlementFinanceIds.has(ev.financeEventId) ||
+          (settlementItemIds.has(ev.referenceId) &&
+            ev.referenceType === 'PURCHASE' &&
+            (ev.description || '').startsWith('Setoran Barang Titipan:'))
+      )
+      .toArray();
+    for (const ev of linkedFinanceEvents) {
+      await cloudDeleteDoc('financeEvents', ev.financeEventId);
     }
 
     const arrivals = await db.consignmentArrivals.toArray();
@@ -559,6 +576,7 @@ export class ConsignmentService {
       after: {
         settlementsDeleted: settlements.length,
         arrivalsDeleted: arrivals.length,
+        financeEventsDeleted: linkedFinanceEvents.length,
         itemsReset: allItems.length
       }
     });

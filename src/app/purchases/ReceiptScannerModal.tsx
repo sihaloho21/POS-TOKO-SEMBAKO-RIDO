@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { Product, Supplier } from '@/core/types';
 import { useToastStore } from '@/core/toast-store';
+import { auth } from '@/firebase/config';
 
 export interface ScannedReceiptItem {
   id: string;
@@ -247,10 +248,16 @@ export function ReceiptScannerModal({
 
       setScanStepMessage('AI sedang membaca baris teks, nama toko, dan harga pada struk...');
 
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+      if (!idToken) {
+        throw new Error('Akun Google Cloud belum terhubung. Silakan hubungkan Google Cloud di Pengaturan terlebih dahulu.');
+      }
+
       const res = await fetch('/api/scan-receipt', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${idToken}`
         },
         body: JSON.stringify({
           image: base64Image,
@@ -295,14 +302,15 @@ export function ReceiptScannerModal({
         const discount = Number(rawItem.discount) || 0;
         const lineTotal = Number(rawItem.lineTotal) || (qty * price - discount);
 
+        const isReliableMatch = Boolean(product && (confidence === 'HIGH' || confidence === 'MEDIUM'));
         return {
           id: `item-${index}-${Date.now()}`,
           rawName: rawItem.rawName || 'Item Struk',
-          matchedProductId: product ? product.productId : '',
-          matchedProductName: product ? product.name : (rawItem.suggestedProductName || rawItem.rawName || ''),
+          matchedProductId: isReliableMatch && product ? product.productId : '',
+          matchedProductName: isReliableMatch && product ? product.name : (rawItem.suggestedProductName || rawItem.rawName || ''),
           matchConfidence: confidence,
           quantity: qty,
-          unit: rawItem.unit || (product?.baseUnit || 'PCS'),
+          unit: rawItem.unit || (isReliableMatch && product ? product.baseUnit : 'PCS'),
           purchasePrice: price,
           discount,
           lineTotal

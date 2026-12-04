@@ -27,6 +27,7 @@ import { useToastStore } from '@/core/toast-store';
 import { cloudSetDoc } from '@/core/firestore-realtime';
 import { DataResetService } from '@/core/services/data-reset-service';
 import { assertSessionRole } from '@/core/utils/security-guard';
+import { StoreStatusService } from '@/core/services/store-status-service';
 import type { DigitalServiceType } from '@/core/types';
 import { 
   DigitalFeeService, 
@@ -150,6 +151,11 @@ export default function DigitalServices() {
         currentUser?.userId,
         'Akses ditolak: Silakan login sebagai staf aktif untuk mencatat layanan digital.'
       );
+
+      const isStoreOpen = await StoreStatusService.isStoreOpen();
+      if (!isStoreOpen && actor.role !== 'OWNER') {
+        throw new Error('Toko sedang berstatus TUTUP. Hanya Owner yang dapat mencatat transaksi layanan digital.');
+      }
 
       const serviceData = {
         serviceId,

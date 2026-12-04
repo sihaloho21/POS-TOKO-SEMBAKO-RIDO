@@ -467,6 +467,22 @@ export class PayrollService {
     const periodPrefix = `${params.periodYear}-${padMonth}`;
 
     try {
+      let resolvedEmployeeId = (params.employeeId || '').trim();
+      if (!resolvedEmployeeId && params.employeeName?.trim()) {
+        const cleanTargetName = params.employeeName.trim().toLowerCase();
+        const matchedUser = await db.users
+          .filter(u => u.status !== 'INACTIVE' && (u.name || '').trim().toLowerCase() === cleanTargetName)
+          .first();
+        if (matchedUser) {
+          resolvedEmployeeId = matchedUser.userId;
+        }
+      }
+
+      // Never award entire store's transactions/shifts to an unlinked manual employee name
+      if (!resolvedEmployeeId) {
+        return results;
+      }
+
       const products = await db.products.toArray();
       const productTypeMap = new Map(products.map(p => [p.productId, p.productType]));
 
@@ -479,10 +495,7 @@ export class PayrollService {
           const isCompleted = t.status === 'COMPLETED';
           if (!matchDate || !isCompleted || t.type === 'RETURN' || t.type === 'VOID') return false;
 
-          if (params.employeeId) {
-            return t.cashierId === params.employeeId;
-          }
-          return true;
+          return t.cashierId === resolvedEmployeeId;
         })
         .toArray();
 
@@ -541,10 +554,7 @@ export class PayrollService {
           const matchDate = getLocalDateString(sDate).startsWith(periodPrefix);
           const isClosed = s.status === 'CLOSED';
           if (!matchDate || !isClosed) return false;
-          if (params.employeeId) {
-            return s.userId === params.employeeId;
-          }
-          return true;
+          return s.userId === resolvedEmployeeId;
         })
         .toArray();
 

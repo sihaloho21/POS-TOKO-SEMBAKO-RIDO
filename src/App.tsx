@@ -98,7 +98,7 @@ export default function App() {
     return <Login />;
   }
 
-  // Owner-only modules that Kasir must never access (PRD 5.2, 82, 96, 114)
+  // Owner-only modules restricted from Non-Owner roles
   const OWNER_ONLY_MODULES = [
     'inventory',
     'fish',
@@ -108,6 +108,7 @@ export default function App() {
     'supplier-return',
     'receivables',
     'finance',
+    'payroll',
     'audit',
     'conflicts',
     'consignment',
@@ -115,8 +116,9 @@ export default function App() {
   ];
 
   const renderContent = () => {
+    const isOwnerRole = currentUser?.role === 'OWNER';
     // Role boundary enforcement
-    if (currentUser?.role === 'KASIR' && OWNER_ONLY_MODULES.includes(currentTab)) {
+    if (!isOwnerRole && OWNER_ONLY_MODULES.includes(currentTab)) {
       return (
         <div className="flex flex-col items-center justify-center h-full min-h-[400px] text-center p-8 bg-white rounded-3xl border border-slate-200">
           <div className="w-16 h-16 bg-red-50 text-red-600 rounded-2xl flex items-center justify-center mb-4">
@@ -126,7 +128,7 @@ export default function App() {
             Akses Ditolak (Owner Only)
           </h3>
           <p className="text-sm text-slate-500 font-medium max-w-md mb-6">
-            Role Anda adalah <span className="font-bold text-emerald-600">KASIR</span>. Sesuai regulasi sistem bisnis, modul finansial, HPP, margin, dan manajemen inventori hanya dapat diakses oleh <span className="font-bold text-blue-600">OWNER</span>.
+            Role Anda adalah <span className="font-bold text-emerald-600">{currentUser?.role || 'STAF'}</span>. Sesuai regulasi sistem bisnis, modul finansial, HPP, penggajian, pengaturan, dan manajemen owner hanya dapat diakses oleh <span className="font-bold text-blue-600">OWNER</span>.
           </p>
           <button
             onClick={() => setCurrentTab('pos')}
@@ -140,9 +142,9 @@ export default function App() {
 
     switch (currentTab) {
       case 'dashboard':
-        return currentUser?.role === 'KASIR' 
-          ? <KasirDashboard onNavigate={setCurrentTab} /> 
-          : <Dashboard onTabChange={setCurrentTab} />;
+        return isOwnerRole 
+          ? <Dashboard onTabChange={setCurrentTab} /> 
+          : <KasirDashboard onNavigate={setCurrentTab} />;
       case 'pos':
         return <POS />;
       case 'order-schedule':

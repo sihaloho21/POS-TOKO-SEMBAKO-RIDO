@@ -73,7 +73,7 @@ export default function ClockOutModal({ isOpen, shiftId, onClose, onSuccess }: C
             setTargetShift(s);
             const m = await ShiftService.getShiftClosingMetrics(s.shiftId);
             setMetrics(m);
-            setActualCashInput(m.expectedCash.toString());
+            setActualCashInput('');
             
             const t = await StoreStatusService.getDiscrepancyThreshold();
             setThreshold(t);

@@ -163,9 +163,7 @@ export default function Login() {
     setGoogleError(null);
     try {
       const { user: fbUser, role } = await CloudAuthService.loginWithGoogle();
-      let localUser = await db.users
-        .filter((u) => u.userId === fbUser.uid || u.role === role)
-        .first();
+      let localUser = await db.users.get(fbUser.uid);
 
       if (!localUser) {
         const now = new Date().toISOString();
@@ -177,6 +175,13 @@ export default function Login() {
           status: 'ACTIVE',
           createdAt: now,
           updatedAt: now,
+        };
+        await db.users.put(localUser);
+      } else if (localUser.role !== role) {
+        localUser = {
+          ...localUser,
+          role,
+          updatedAt: new Date().toISOString(),
         };
         await db.users.put(localUser);
       }

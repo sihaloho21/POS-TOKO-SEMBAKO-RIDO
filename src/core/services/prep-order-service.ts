@@ -2,6 +2,7 @@ import { db } from '@/core/database';
 import { cloudSetDoc, cloudUpdateDoc, cloudDeleteDoc } from '@/core/firestore-realtime';
 import { AuditEngine } from '@/core/audit-engine';
 import { assertSessionRole, assertOwnerSession } from '@/core/utils/security-guard';
+import { StoreStatusService } from '@/core/services/store-status-service';
 import { format } from 'date-fns';
 import type {
   PrepOrder,
@@ -87,6 +88,11 @@ export class PrepOrderService {
       params.userId,
       'Akses ditolak: Anda harus login sebagai staf aktif untuk membuat jadwal pesanan.'
     );
+
+    const isStoreOpen = await StoreStatusService.isStoreOpen();
+    if (!isStoreOpen && actor.role !== 'OWNER') {
+      throw new Error('Toko sedang berstatus TUTUP. Pembuatan jadwal pesanan baru oleh Non-Owner tidak diizinkan.');
+    }
 
     const cleanCustomerName = (params.customerName || '').trim();
     if (!cleanCustomerName) {
@@ -238,6 +244,22 @@ export class PrepOrderService {
       throw new Error('Jadwal pesanan tidak ditemukan.');
     }
 
+    const ALLOWED_TRANSITIONS: Record<PrepOrderStatus, PrepOrderStatus[]> = {
+      PENDING: ['IN_PROGRESS', 'READY', 'COMPLETED', 'CANCELLED'],
+      IN_PROGRESS: ['PENDING', 'READY', 'COMPLETED', 'CANCELLED'],
+      READY: ['IN_PROGRESS', 'COMPLETED', 'CANCELLED'],
+      COMPLETED: [],
+      CANCELLED: [],
+    };
+    if (existing.status !== status) {
+      const allowedNext = ALLOWED_TRANSITIONS[existing.status] || [];
+      if (!allowedNext.includes(status)) {
+        throw new Error(
+          `Transisi status tidak diizinkan: Pesanan berstatus "${existing.status}" tidak dapat diubah ke "${status}".`
+        );
+      }
+    }
+
     const now = new Date().toISOString();
     const updates: Partial<PrepOrder> = {
       status,
@@ -254,7 +276,6 @@ export class PrepOrderService {
       }
     } else if (status === 'COMPLETED') {
       updates.completedAt = now;
-      updates.paymentStatus = 'PAID';
     }
 
     await cloudUpdateDoc('prepOrders', orderId, updates);

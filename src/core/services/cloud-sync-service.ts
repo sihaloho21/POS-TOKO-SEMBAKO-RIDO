@@ -1,10 +1,25 @@
-import { collection, getDocs } from 'firebase/firestore';
+import {
+  collection,
+  documentId,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  startAfter,
+  type DocumentData,
+  type Query,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
+} from 'firebase/firestore';
 import { db as firestoreDb, auth, handleFirestoreError, OperationType } from '../../firebase/config';
 import { db as localDb } from '../database';
 import { SyncEngine } from '../sync-engine';
 import { AuditEngine } from '../audit-engine';
 import { CloudAuthService } from './cloud-auth-service';
 import { resolveAuthenticatedActor } from '../utils/security-guard';
+
+const PULL_PAGE_SIZE = 500;
+const MAX_PULL_DOCS_PER_COLLECTION = 5000;
 
 export interface CloudPullStats {
   totalDocs: number;
@@ -93,10 +108,17 @@ export class CloudSyncService {
           );
 
           const colRef = collection(firestoreDb, collectionName);
-          const snapshot = await getDocs(colRef);
+          const items: any[] = [];
+          let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+          let fetchedCount = 0;
 
-          if (!snapshot.empty) {
-            const items: any[] = [];
+          while (fetchedCount < MAX_PULL_DOCS_PER_COLLECTION) {
+            const pageQuery: Query<DocumentData> = lastDoc
+              ? query(colRef, orderBy(documentId()), startAfter(lastDoc), limit(PULL_PAGE_SIZE))
+              : query(colRef, orderBy(documentId()), limit(PULL_PAGE_SIZE));
+            const snapshot: QuerySnapshot<DocumentData> = await getDocs(pageQuery);
+            if (snapshot.empty) break;
+
             snapshot.forEach((docSnap) => {
               const data = docSnap.data();
               const { syncStatus: _s, serverTimestamp: _t, ...cleanData } = data;
@@ -112,14 +134,16 @@ export class CloudSyncService {
               });
             });
 
-            const table = (localDb as any)[localTable];
-            if (table && items.length > 0) {
-              await table.bulkPut(items);
-              breakdown[collectionName] = items.length;
-              grandTotal += items.length;
-            } else {
-              breakdown[collectionName] = 0;
-            }
+            fetchedCount += snapshot.size;
+            if (snapshot.size < PULL_PAGE_SIZE) break;
+            lastDoc = snapshot.docs[snapshot.docs.length - 1];
+          }
+
+          const table = (localDb as any)[localTable];
+          if (table && items.length > 0) {
+            await table.bulkPut(items);
+            breakdown[collectionName] = items.length;
+            grandTotal += items.length;
           } else {
             breakdown[collectionName] = 0;
           }

@@ -88,14 +88,11 @@ export class PurchaseService {
 
       let factor = 1;
       let baseQty = item.quantity;
-      if (item.unit && item.unit !== product.baseUnit) {
-        const conversion = product.conversionRules?.find(
-          r => r.toUnit.toUpperCase() === item.unit.toUpperCase()
-        );
-        if (conversion && conversion.factor > 0) {
-          factor = conversion.factor;
-          baseQty = item.quantity * factor;
-        }
+      if (item.unit) {
+        const { ProductService } = await import('./product-service');
+        const converted = ProductService.convertToBaseUnitStrict(product, item.quantity, item.unit);
+        factor = converted.factor;
+        baseQty = converted.baseQty;
       }
 
       validatedEntries.push({

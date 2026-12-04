@@ -1,6 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../database';
-import type { Product, StockMovement } from '../types';
+import type { Product, StockMovement, FinanceEvent } from '../types';
 import { StockService } from './stock-service';
 import { FinanceService } from './finance-service';
 import { AuditEngine } from '../audit-engine';
@@ -159,36 +159,34 @@ export class FruitService {
 
     const now = new Date().toISOString();
     const purchaseRef = `kulakan_buah_${uuidv4().slice(0, 8)}`;
+    const newStock = Number((currentStock + params.incomingKg).toFixed(4));
+    const stockMovementId = uuidv4();
 
-    // 1. Record stock movement IN
-    const movement = await StockService.recordMovement({
+    const movement: StockMovement = {
+      stockMovementId,
       productId: params.productId,
+      referenceId: purchaseRef,
+      transactionId: purchaseRef,
       movementType: 'PURCHASE_IN',
       qty: params.incomingKg,
       unit,
       baseQty: params.incomingKg,
-      referenceId: purchaseRef,
       segmentId: 'BUAH',
+      clientTimestamp: now,
+      serverTimestamp: null,
+      deviceId: params.deviceId,
+      userId: actor.userId,
       reason: `Kulakan Buah: ${product.name} (${params.incomingKg} ${unit} @ Rp ${params.purchasePricePerKg.toLocaleString()})${params.supplierName ? ` dari ${params.supplierName}` : ''}`,
       costSnapshot: params.purchasePricePerKg,
-      userId: actor.userId,
-      deviceId: params.deviceId,
+      createdAt: now,
+      quantity: params.incomingKg,
+      type: 'IN',
+      referenceType: 'STOCK_ADJUSTMENT',
       timestamp: now
-    });
+    };
 
-    // 2. Update HPP in database
-    await cloudUpdateDoc('products', product.productId, {
-      hpp: newHpp,
-      updatedAt: now
-    });
-    await cloudSetDoc('productCosts', product.productId, {
-      productId: product.productId,
-      hpp: newHpp,
-      updatedAt: now
-    });
-
-    // 3. Record Finance Cash Out from BUAH storage
-    await FinanceService.recordLedgerEntry({
+    const financeEvent: FinanceEvent = {
+      financeEventId: uuidv4(),
       amount: totalCost,
       storageId: 'BUAH',
       direction: 'OUT',
@@ -196,10 +194,28 @@ export class FruitService {
       referenceType: 'PURCHASE',
       description: `Kulakan Buah: ${product.name} ${params.incomingKg} ${unit} @ Rp ${params.purchasePricePerKg.toLocaleString()} (${params.supplierName || 'Pasar Buah'})`,
       userId: actor.userId,
-      role: actor.role,
       deviceId: params.deviceId,
       timestamp: now
-    });
+    };
+
+    await db.transaction(
+      'rw',
+      [db.products, db.productCosts, db.stockMovements, db.financeEvents, db.syncQueue],
+      async () => {
+        await cloudSetDoc('stockMovements', stockMovementId, movement);
+        await cloudUpdateDoc('products', product.productId, {
+          hpp: newHpp,
+          stock: newStock,
+          updatedAt: now
+        });
+        await cloudSetDoc('productCosts', product.productId, {
+          productId: product.productId,
+          hpp: newHpp,
+          updatedAt: now
+        });
+        await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent);
+      }
+    );
 
     await AuditEngine.log({
       action: 'RECORD_FRUIT_PROCUREMENT',

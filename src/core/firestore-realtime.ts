@@ -374,12 +374,16 @@ async function addToSyncQueue(
 
 export async function cloudSetDoc(collectionName: string, docId: string, data: any): Promise<void> {
   let prevUpdatedAt: string | undefined;
+  let existedLocally = false;
   const table = (localDb as any)[collectionName];
   if (table) {
     try {
       const existing = await table.get(docId);
-      if (existing && typeof existing.updatedAt === 'string') {
-        prevUpdatedAt = existing.updatedAt;
+      if (existing) {
+        existedLocally = true;
+        if (typeof existing.updatedAt === 'string') {
+          prevUpdatedAt = existing.updatedAt;
+        }
       }
     } catch {
       // ignore read miss
@@ -397,7 +401,8 @@ export async function cloudSetDoc(collectionName: string, docId: string, data: a
     await table.put(cleanData);
   }
 
-  await addToSyncQueue(collectionName, docId, 'UPDATE', cleanData, prevUpdatedAt);
+  const syncAction = table && !existedLocally ? 'CREATE' : 'UPDATE';
+  await addToSyncQueue(collectionName, docId, syncAction, cleanData, prevUpdatedAt);
 }
 
 export async function cloudUpdateDoc(

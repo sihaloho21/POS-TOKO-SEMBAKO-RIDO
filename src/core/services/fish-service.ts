@@ -1,11 +1,11 @@
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../database';
-import type { Product, Supplier, StockMovement, ProductCost } from '../types';
+import type { Product, Supplier, StockMovement, ProductCost, FinanceEvent } from '../types';
 import { CostingEngine } from '../costing-engine';
 import { StockService } from './stock-service';
 import { FinanceService } from './finance-service';
 import { AuditEngine } from '../audit-engine';
-import { cloudSetDoc } from '../firestore-realtime';
+import { cloudSetDoc, cloudUpdateDoc } from '../firestore-realtime';
 import { assertSessionRole, resolveAuthenticatedActor } from '../utils/security-guard';
 import { getLocalDateString } from '../utils/date-helper';
 
@@ -271,28 +271,37 @@ export class FishService {
 
     const timestamp = new Date().toISOString();
     const purchaseId = uuidv4();
+    const supplierDoc = params.supplierId ? await db.suppliers.get(params.supplierId) : undefined;
+    const supplierName = supplierDoc?.name || 'Supplier Ikan';
+    const dateLabel = new Date(timestamp).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' });
 
-    // 1. Update WAC in database with authorized actor ID
-    await CostingEngine.updateHpp(params.productId, wacCalc.newWacKg, actor.userId);
-
-    // 2. Record Stock Movement (PURCHASE_IN)
-    await StockService.recordMovement({
+    const newStockKg = Number((currentStockKg + params.purchaseKg).toFixed(4));
+    const stockMovementId = uuidv4();
+    const movement: StockMovement = {
+      stockMovementId,
       productId: params.productId,
+      referenceId: purchaseId,
+      transactionId: purchaseId,
       movementType: 'PURCHASE_IN',
       qty: params.purchaseKg,
       unit: 'KG',
       baseQty: params.purchaseKg,
-      referenceId: purchaseId,
       segmentId: 'IKAN',
+      clientTimestamp: timestamp,
+      serverTimestamp: null,
+      deviceId: params.deviceId || 'device-1',
+      userId: actor.userId,
       reason: `Restock Ikan: ${params.purchaseKg} KG @ Rp ${params.purchasePricePerKg.toLocaleString()}/kg`,
       costSnapshot: params.purchasePricePerKg,
-      userId: actor.userId,
-      deviceId: params.deviceId || 'device-1',
+      createdAt: timestamp,
+      quantity: params.purchaseKg,
+      type: 'IN',
+      referenceType: 'STOCK_ADJUSTMENT',
       timestamp
-    });
+    };
 
-    // 3. Record Finance Outflow via FinanceService ledger
-    await FinanceService.recordLedgerEntry({
+    const financeEvent: FinanceEvent = {
+      financeEventId: uuidv4(),
       amount: totalCost,
       storageId,
       direction: 'OUT',
@@ -300,12 +309,81 @@ export class FishService {
       referenceType: 'PURCHASE',
       description: `Restock Ikan: ${product.name} (${params.purchaseKg} KG @ Rp ${params.purchasePricePerKg.toLocaleString('id-ID')})`,
       userId: actor.userId,
-      role: actor.role,
       deviceId: params.deviceId || 'device-1',
       timestamp
-    });
+    };
 
-    // 4. Audit
+    await db.transaction(
+      'rw',
+      [db.products, db.productCosts, db.stockMovements, db.financeEvents, db.settings, db.syncQueue],
+      async () => {
+        const txProduct = await db.products.get(params.productId);
+        let updatedRules = txProduct?.conversionRules;
+        if (txProduct && Array.isArray(txProduct.conversionRules) && txProduct.conversionRules.length > 0) {
+          updatedRules = txProduct.conversionRules.map(rule => {
+            if (rule.isHppManual) return rule;
+            if (rule.hpp !== undefined || rule.factor > 0) {
+              return {
+                ...rule,
+                hpp: Math.round(wacCalc.newWacKg * (rule.factor || 1)),
+                isHppManual: false
+              };
+            }
+            return rule;
+          });
+        }
+
+        await cloudSetDoc('productCosts', params.productId, {
+          productId: params.productId,
+          hpp: wacCalc.newWacKg,
+          updatedAt: timestamp
+        });
+
+        await cloudSetDoc('stockMovements', stockMovementId, movement);
+
+        await cloudUpdateDoc('products', params.productId, {
+          hpp: wacCalc.newWacKg,
+          stock: newStockKg,
+          updatedAt: timestamp,
+          ...(updatedRules ? { conversionRules: updatedRules } : {})
+        });
+
+        await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent);
+
+        const cyclesDoc = await db.settings.get('fish_procurement_cycles');
+        const existingCycles: FishProcurementCycle[] = Array.isArray(cyclesDoc?.data)
+          ? [...cyclesDoc.data]
+          : [];
+        const productCycleCount = existingCycles.filter(
+          c => c.productId === params.productId && c.cycleId !== purchaseId
+        ).length;
+        const newCycle: FishProcurementCycle = {
+          cycleId: purchaseId,
+          cycleNumber: productCycleCount + 1,
+          productId: params.productId,
+          productName: product.name,
+          supplierId: params.supplierId,
+          supplierName,
+          purchaseKg: params.purchaseKg,
+          purchasePriceKg: params.purchasePricePerKg,
+          stockBeforeKg: currentStockKg,
+          wacBeforeKg: oldWacKg,
+          stockAfterKg: wacCalc.totalStockKg,
+          wacAfterKg: wacCalc.newWacKg,
+          wacChange: wacCalc.newWacKg - oldWacKg,
+          timestamp,
+          dateLabel,
+          notes: `Faktur #${params.invoiceNumber || purchaseId.slice(0, 8)}`
+        };
+        const dedupedCycles = existingCycles.filter(c => c.cycleId !== purchaseId);
+        dedupedCycles.push(newCycle);
+        await cloudSetDoc('settings', 'fish_procurement_cycles', {
+          id: 'fish_procurement_cycles',
+          data: dedupedCycles
+        });
+      }
+    );
+
     await AuditEngine.log({
       userId: actor.userId,
       role: actor.role,
@@ -323,32 +401,6 @@ export class FishService {
       }
     });
 
-    // 5. Record Procurement Cycle for WAC Evolution History Chart
-    const supplierDoc = params.supplierId ? await db.suppliers.get(params.supplierId) : undefined;
-    const supplierName = supplierDoc?.name || 'Supplier Ikan';
-    const dateLabel = new Date(timestamp).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' });
-
-    await this.recordProcurementCycle({
-      cycleId: purchaseId,
-      cycleNumber: 0,
-      productId: params.productId,
-      productName: product.name,
-      supplierId: params.supplierId,
-      supplierName,
-      purchaseKg: params.purchaseKg,
-      purchasePriceKg: params.purchasePricePerKg,
-      stockBeforeKg: currentStockKg,
-      wacBeforeKg: oldWacKg,
-      stockAfterKg: wacCalc.totalStockKg,
-      wacAfterKg: wacCalc.newWacKg,
-      wacChange: wacCalc.newWacKg - oldWacKg,
-      timestamp,
-      dateLabel,
-      notes: `Faktur #${params.invoiceNumber || purchaseId.slice(0, 8)}`
-    });
-
-    const newStockKg = await StockService.getDerivedStock(params.productId);
-
     return {
       oldWacKg,
       newWacKg: wacCalc.newWacKg,
@@ -358,16 +410,21 @@ export class FishService {
   }
 
   /**
-   * Save a procurement cycle point to persistent history.
+   * Save a procurement cycle point to persistent history (deduplicated by cycleId).
    */
   static async recordProcurementCycle(cycle: FishProcurementCycle): Promise<void> {
-    const existing = await this.getProcurementCycles();
-    const productCycles = existing.filter(c => c.productId === cycle.productId);
-    cycle.cycleNumber = productCycles.length + 1;
-    existing.push(cycle);
+    const doc = await db.settings.get('fish_procurement_cycles');
+    const existing: FishProcurementCycle[] = Array.isArray(doc?.data) ? [...doc.data] : [];
+    const deduped = existing.filter(c => c.cycleId !== cycle.cycleId);
+    const productCycles = deduped.filter(c => c.productId === cycle.productId);
+    const normalizedCycle: FishProcurementCycle = {
+      ...cycle,
+      cycleNumber: cycle.cycleNumber > 0 ? cycle.cycleNumber : productCycles.length + 1
+    };
+    deduped.push(normalizedCycle);
     await cloudSetDoc('settings', 'fish_procurement_cycles', {
       id: 'fish_procurement_cycles',
-      data: existing
+      data: deduped
     });
   }
 

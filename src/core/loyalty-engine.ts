@@ -39,7 +39,13 @@ export class LoyaltyEngine {
     if (settings.excludeReseller && customer.isReseller) return 0;
 
     const pointsRatio = Math.max(1, settings.pointsPerAmount);
-    return Math.floor(Math.max(0, transaction.total) / pointsRatio);
+    const eligiblePaidAmount =
+      transaction.paidAmount !== undefined
+        ? Math.min(transaction.total, Math.max(0, Number(transaction.paidAmount)))
+        : transaction.type === 'GAJIAN'
+        ? 0
+        : Math.max(0, transaction.total);
+    return Math.floor(eligiblePaidAmount / pointsRatio);
   }
 
   /**

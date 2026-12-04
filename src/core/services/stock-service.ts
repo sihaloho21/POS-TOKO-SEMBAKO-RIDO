@@ -269,10 +269,17 @@ export class StockService {
       throw new Error('Kuantitas dasar pergerakan stok harus lebih besar dari 0.');
     }
     if (params.baseQty === undefined && unit !== normBase) {
-      const conversion = product.conversionRules?.find(r => (r.toUnit || '').trim().toUpperCase() === unit);
-      if (conversion && conversion.factor > 0) {
-        baseQty = Number((params.qty * conversion.factor).toFixed(4));
+      const conversion =
+        product.conversionRules?.find(r => (r.toUnit || '').trim().toUpperCase() === unit && r.factor > 0) ||
+        product.conversionRules?.find(
+          r => (r.fromUnit || '').trim().toUpperCase() === unit && (r.toUnit || '').trim().toUpperCase() === normBase && r.factor > 0
+        );
+      if (!conversion) {
+        throw new Error(
+          `Satuan "${unit}" tidak terdaftar pada aturan konversi produk "${product.name}" (satuan dasar: ${normBase}).`
+        );
       }
+      baseQty = Number((params.qty * conversion.factor).toFixed(4));
     }
 
     const movementDelta = getMovementDelta({
@@ -427,8 +434,17 @@ export class StockService {
     const normBase = (product.baseUnit || 'PCS').trim().toUpperCase();
     let baseQty = Math.abs(params.qty);
     if (unit !== normBase) {
-      const conv = product.conversionRules?.find(r => (r.toUnit || '').trim().toUpperCase() === unit);
-      if (conv && conv.factor > 0) baseQty = Number((Math.abs(params.qty) * conv.factor).toFixed(4));
+      const conv =
+        product.conversionRules?.find(r => (r.toUnit || '').trim().toUpperCase() === unit && r.factor > 0) ||
+        product.conversionRules?.find(
+          r => (r.fromUnit || '').trim().toUpperCase() === unit && (r.toUnit || '').trim().toUpperCase() === normBase && r.factor > 0
+        );
+      if (!conv) {
+        throw new Error(
+          `Satuan penyesuaian "${unit}" tidak terdaftar pada konversi produk "${product.name}" (satuan dasar: ${normBase}).`
+        );
+      }
+      baseQty = Number((Math.abs(params.qty) * conv.factor).toFixed(4));
     }
 
     const currentStock = await this.getDerivedStock(params.productId);
@@ -557,8 +573,17 @@ export class StockService {
       const itemUnit = (item.unit || '').trim().toUpperCase();
       const baseUnit = (product.baseUnit || 'PCS').trim().toUpperCase();
       if (itemUnit && itemUnit !== baseUnit) {
-        const conv = product.conversionRules?.find(r => (r.toUnit || '').trim().toUpperCase() === itemUnit);
-        if (conv && conv.factor > 0) baseQty = item.quantity * conv.factor;
+        const conv =
+          product.conversionRules?.find(r => (r.toUnit || '').trim().toUpperCase() === itemUnit && r.factor > 0) ||
+          product.conversionRules?.find(
+            r => (r.fromUnit || '').trim().toUpperCase() === itemUnit && (r.toUnit || '').trim().toUpperCase() === baseUnit && r.factor > 0
+          );
+        if (!conv) {
+          throw new Error(
+            `Satuan jual "${itemUnit}" tidak terdaftar pada konversi produk "${product.name}" (satuan dasar: ${baseUnit}).`
+          );
+        }
+        baseQty = item.quantity * conv.factor;
       }
 
       const available = await this.getDerivedStock(item.productId);

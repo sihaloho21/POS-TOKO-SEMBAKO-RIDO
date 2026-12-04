@@ -108,6 +108,7 @@ export class FinanceService {
           notes: params.notes || params.description
         });
       }
+      throw new Error(`Data piutang (${targetReceivableId}) tidak ditemukan.`);
     }
 
     const event = await this.recordLedgerEntry({
