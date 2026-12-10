@@ -114,7 +114,12 @@ export default function DashboardLayout({
 }) {
   const { currentUser, logout } = useAuthStore();
   const { addToast } = useToastStore();
-  const { isBrowserOnline, isRetrying, retryConnection } = useFirestoreConnection();
+  const { isBrowserOnline, isCloudAuthenticated, isRetrying, retryConnection } = useFirestoreConnection();
+  const [isConnectingGoogle, setIsConnectingGoogle] = useState(false);
+  // Mode Lokal yang jujur: internet bisa saja aktif, tapi tanpa login Google
+  // terverifikasi tidak ada data cloud sama sekali. Ini BUKAN "internet
+  // putus" — jangan tampilkan seolah-olah retry koneksi bisa memperbaikinya.
+  const isLocalOnlyMode = isBrowserOnline && !isCloudAuthenticated;
   const deviceId = useDeviceId();
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isClockInOpen, setIsClockInOpen] = useState(false);
@@ -478,6 +483,38 @@ export default function DashboardLayout({
             </div>
           </div>
         </header>
+
+        {/* Mode Lokal — jujur soal status cloud (bukan "internet putus") */}
+        {isLocalOnlyMode && (
+          <div className="bg-slate-100 border-b border-slate-300 text-slate-800 px-3 sm:px-5 py-1.5 text-[11px] font-medium flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle size={14} className="text-slate-600 shrink-0" />
+              <span className="truncate sm:whitespace-normal">
+                <strong>Mode Lokal — data cloud tidak tersedia.</strong>{' '}
+                Login PIN saja tidak menghubungkan Cloud. Sinkronisasi, data cloud, dan HPP
+                cloud tidak aktif; transaksi kasir tetap berjalan offline di perangkat ini.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                setIsConnectingGoogle(true);
+                try {
+                  const { CloudAuthService } = await import('@/core/services/cloud-auth-service');
+                  await CloudAuthService.loginWithGoogle();
+                } catch (err: any) {
+                  addToast(err?.message || 'Gagal menghubungkan akun Google.', 'error');
+                } finally {
+                  setIsConnectingGoogle(false);
+                }
+              }}
+              disabled={isConnectingGoogle}
+              className="flex items-center gap-1 px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] font-bold transition-all cursor-pointer disabled:opacity-50 shrink-0"
+            >
+              <span>{isConnectingGoogle ? 'Menghubungkan...' : 'Hubungkan Google'}</span>
+            </button>
+          </div>
+        )}
 
         {/* Compact banner shown ONLY when there are unsaved/failed sync changes */}
         {showUnsavedWarningBanner && (

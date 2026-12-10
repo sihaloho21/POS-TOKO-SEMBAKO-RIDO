@@ -5,7 +5,7 @@ import { db } from '@/core/database';
 import { Keypad } from '@/components/Keypad';
 import { Lock, ShieldCheck, UserCheck, Keyboard, KeyRound, CheckCircle2 } from 'lucide-react';
 import { StoreStatusService } from '@/core/services/store-status-service';
-import { CloudAuthService } from '@/core/services/cloud-auth-service';
+import { CloudAuthService, useCloudAuthStore } from '@/core/services/cloud-auth-service';
 import { getPinLockoutRemainingSeconds } from '@/core/utils/pin-crypto';
 
 export default function Login() {
@@ -29,6 +29,12 @@ export default function Login() {
 
   const inputRef = useRef<HTMLInputElement>(null);
   const { login, hasConfiguredOwner, setupInitialAccounts } = useAuthStore();
+  // Gerbang setup awal: pembuatan Owner lokal HANYA setelah login Google
+  // terverifikasi sebagai Owner. Tanpa itu form PIN awal dinonaktifkan.
+  const { firebaseUser, cloudRole } = useCloudAuthStore();
+  const isGoogleOwnerVerified = Boolean(
+    firebaseUser && !firebaseUser.isAnonymous && firebaseUser.emailVerified && cloudRole === 'OWNER'
+  );
 
   useEffect(() => {
     async function init() {
@@ -129,6 +135,12 @@ export default function Login() {
   const handleInitialSetupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSetupError(null);
+    if (!isGoogleOwnerVerified) {
+      setSetupError(
+        'Login Google terverifikasi sebagai Owner dulu (tombol di bawah), baru PIN awal bisa dibuat. Pembuatan Owner lokal tanpa Google tidak diizinkan.'
+      );
+      return;
+    }
     if (!/^\d{6}$/.test(setupOwnerPin)) {
       setSetupError('PIN Owner harus tepat 6 digit angka.');
       return;
@@ -254,9 +266,24 @@ export default function Login() {
               Aktivasi Keamanan Awal
             </h1>
             <p className="text-xs text-slate-500 font-medium mt-1">
-              Belum ada akun Owner di perangkat ini. Buat PIN 6-digit rahasia Anda sendiri.
+              Belum ada akun Owner di perangkat ini. Login Google Owner terverifikasi
+              dulu, baru buat PIN 6-digit lokal Anda.
             </p>
           </div>
+
+          {!isGoogleOwnerVerified ? (
+            <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 font-medium leading-relaxed">
+              <strong>Langkah 0 — wajib:</strong> hubungkan akun Google Owner
+              terverifikasi lewat tombol di bawah. Pembuatan akun Owner lokal tanpa
+              verifikasi Google tidak diizinkan, agar perangkat baru tidak bisa
+              membuat Owner sendiri.
+            </div>
+          ) : (
+            <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 font-medium leading-relaxed">
+              Akun Google Owner terverifikasi: <strong>{firebaseUser?.email}</strong>.
+              Sekarang buat PIN lokal Anda.
+            </div>
+          )}
 
           <form onSubmit={handleInitialSetupSubmit} className="space-y-4">
             <div className="p-4 rounded-2xl bg-blue-50/70 border border-blue-100 space-y-3">
@@ -352,8 +379,8 @@ export default function Login() {
 
             <button
               type="submit"
-              disabled={isSavingSetup}
-              className="w-full py-3 bg-blue-600 hover:bg-blue-500 text-white rounded-2xl font-black text-xs uppercase tracking-widest shadow-lg shadow-blue-200 transition-all flex items-center justify-center gap-2 cursor-pointer"
+              disabled={isSavingSetup || !isGoogleOwnerVerified}
+              className="w-full py-3 bg-blue-600 hover:bg-blue-500 text-white rounded-2xl font-black text-xs uppercase tracking-widest shadow-lg shadow-blue-200 transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
             >
               <CheckCircle2 size={16} />
               <span>{isSavingSetup ? 'Menyimpan...' : 'Aktifkan & Masuk'}</span>
@@ -370,7 +397,7 @@ export default function Login() {
               <span>
                 {googleLoading
                   ? 'Menghubungkan Akun Google...'
-                  : 'Atau Masuk dengan Google Cloud Owner'}
+                  : 'Login Google Cloud Owner Terverifikasi (wajib dulu)'}
               </span>
             </button>
             {googleError && (

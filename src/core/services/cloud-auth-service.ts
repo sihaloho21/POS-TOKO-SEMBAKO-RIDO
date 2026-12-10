@@ -11,10 +11,23 @@ import { auth, db as firestoreDb } from '../../firebase/config';
 import { create } from 'zustand';
 import type { UserRole } from '../types';
 
-const ALLOWED_OWNER_EMAILS = new Set([
+export const ALLOWED_OWNER_EMAILS = new Set([
   'ridohaloho1@gmail.com',
   'ridohaloho@gmail.com',
 ]);
+
+/**
+ * True bila sesi saat ini adalah Owner terverifikasi lewat Google (bukan PIN
+ * lokal). Dipakai sebagai gerbang fail-closed untuk operasi sensitif seperti
+ * pembuatan Owner pertama dan reset PIN legacy. PIN lokal saja tidak cukup.
+ */
+export function isVerifiedGoogleOwner(): boolean {
+  const store = useCloudAuthStore.getState();
+  const user = store.firebaseUser;
+  return Boolean(
+    user && !user.isAnonymous && user.emailVerified && store.cloudRole === 'OWNER'
+  );
+}
 
 interface CloudAuthState {
   firebaseUser: FirebaseUser | null;
@@ -60,6 +73,12 @@ async function resolveVerifiedCloudRole(user: FirebaseUser): Promise<UserRole | 
     const data = snap.data();
     if (data?.status === 'INACTIVE') {
       return null;
+    }
+    // Backfill email pada dokumen user lama yang belum memilikinya, agar
+    // pemeriksaan email di firestore.rules (data.email == token.email) bisa
+    // berlaku untuk staf sah. Tanpa ini dokumen lama akan ditolak rules.
+    if (data?.email !== email) {
+      await setDoc(userRef, { email, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
     }
     const existingRole = data?.role;
     if (existingRole === 'OWNER' || existingRole === 'KASIR' || existingRole === 'MANAGER' || existingRole === 'WAREHOUSE') {

@@ -26,6 +26,20 @@ const CONFLICT_CHECK_COLLECTIONS = new Set([
   'paymentMethods',
 ]);
 
+/**
+ * Pertahanan lapis kedua (lapis pertama di firestore-realtime.ts): pinHash
+ * tidak boleh keluar ke Firestore dari jalur mana pun, termasuk saat payload
+ * users direkonstruksi dari record lokal. Didefinisikan lokal di sini untuk
+ * menghindari import sirkular dengan firestore-realtime.ts.
+ */
+function stripUserSecrets(payload: Record<string, unknown>): Record<string, unknown> {
+  if (!payload || typeof payload !== 'object') return payload;
+  const { pinHash: _pinHash, password: _password, ...rest } = payload;
+  void _pinHash;
+  void _password;
+  return rest;
+}
+
 export class SyncEngine {
   private static activeLock: Promise<any> | null = null;
   private static syncEpoch = 0;
@@ -86,7 +100,7 @@ export class SyncEngine {
             const localUser = await localDb.users.get(String(item.entityId || ''));
             if (localUser) {
               const nowIso = new Date().toISOString();
-              updates.payload = {
+              updates.payload = stripUserSecrets({
                 ...localUser,
                 ...payload,
                 userId: localUser.userId || String(item.entityId),
@@ -95,7 +109,7 @@ export class SyncEngine {
                 status: payload.status || localUser.status || 'ACTIVE',
                 createdAt: payload.createdAt || localUser.createdAt || nowIso,
                 updatedAt: payload.updatedAt || localUser.updatedAt || nowIso,
-              };
+              });
               if (item.status === 'FAILED') {
                 updates.status = 'PENDING';
                 updates.retryCount = 0;
@@ -106,6 +120,17 @@ export class SyncEngine {
               await localDb.syncQueue.delete(item.queueId);
               continue;
             }
+          }
+        }
+
+        // Antrean lama mungkin masih menyimpan pinHash di payload users
+        // (dari versi sebelum perbaikan). Copot sebelum dikirim ke cloud.
+        if (normalized === 'users' && item.action !== 'DELETE') {
+          const payloadToClean =
+            (updates.payload as Record<string, unknown> | undefined) ??
+            (item.payload && typeof item.payload === 'object' ? (item.payload as Record<string, unknown>) : {});
+          if ('pinHash' in payloadToClean || 'password' in payloadToClean) {
+            updates.payload = stripUserSecrets(payloadToClean);
           }
         }
 
@@ -268,7 +293,7 @@ export class SyncEngine {
           const localUser = await localDb.users.get(idStr);
           if (localUser) {
             const nowIso = new Date().toISOString();
-            basePayload = {
+            basePayload = stripUserSecrets({
               ...localUser,
               ...basePayload,
               userId: localUser.userId || idStr,
@@ -277,7 +302,7 @@ export class SyncEngine {
               status: basePayload.status || localUser.status || 'ACTIVE',
               createdAt: basePayload.createdAt || localUser.createdAt || nowIso,
               updatedAt: basePayload.updatedAt || localUser.updatedAt || nowIso,
-            };
+            });
           }
         }
 
@@ -285,8 +310,9 @@ export class SyncEngine {
           JSON.stringify(basePayload, (_, v) => (v === undefined ? null : v))
         );
 
+        // Pertahanan terakhir sebelum setDoc: users tidak pernah membawa pinHash.
         const payload = {
-          ...sanitizedPayload,
+          ...(collectionName === 'users' ? stripUserSecrets(sanitizedPayload) : sanitizedPayload),
           syncStatus: 'SYNCED',
           serverTimestamp: serverTimestamp(),
         };
