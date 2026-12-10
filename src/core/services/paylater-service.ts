@@ -1,8 +1,9 @@
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../database';
-import type { PayLaterBill, PayLaterInstallment, MoneyStorageId } from '../types';
+import type { PayLaterBill, PayLaterInstallment, MoneyStorageId, FinanceEvent } from '../types';
 import { FinanceService } from './finance-service';
 import { AuditEngine } from '../audit-engine';
+import { ShiftService } from './shift-service';
 import { addMonths, setDate } from 'date-fns';
 import { cloudSetDoc, cloudUpdateDoc } from '../firestore-realtime';
 import { assertSessionRole } from '../utils/security-guard';
@@ -101,33 +102,81 @@ export class PayLaterService {
     }
 
     const now = new Date().toISOString();
-    let financeEventId: string | undefined;
+    let updatedInstallment: PayLaterInstallment | undefined;
 
-    if (inst.amount > 0) {
-      const financeEvent = await FinanceService.recordLedgerEntry({
-        amount: inst.amount,
-        storageId: params.moneyStorageId,
-        direction: 'OUT',
-        referenceId: params.installmentId,
-        referenceType: 'PURCHASE',
-        description: `Bayar Cicilan SPayLater Faktur Purchase #${bill.purchaseId.slice(0, 8)}`,
-        userId: actor.userId,
-        role: actor.role,
-        deviceId: params.deviceId,
-        timestamp: now
-      });
-      financeEventId = financeEvent.financeEventId;
-    }
+    // Satu transaksi Dexie atomik: cek status/saldo + kas keluar + update
+    // cicilan + (bila lunas semua) update tagihan & pembelian. Tulis lokal
+    // memakai cloudSetDoc/cloudUpdateDoc langsung; FinanceService.
+    // recordLedgerEntry TIDAK dipanggil di sini karena membuka db.transaction
+    // + AuditEngine.log sendiri. Audit dicatat setelah commit.
+    // Shift aktif perangkat (bila ada) untuk atribusi kas keluar cicilan.
+    const paylaterShiftId = await ShiftService.getActiveShiftId(params.deviceId);
 
-    const updatedInstallment: PayLaterInstallment = {
-      ...inst,
-      status: 'PAID',
-      paidAt: now,
-      moneyStorageId: params.moneyStorageId,
-      financeEventId
-    };
+    await db.transaction(
+      'rw',
+      [db.payLaterInstallments, db.payLaterBills, db.purchases, db.financeEvents, db.syncQueue],
+      async () => {
+        // Baca ulang DI DALAM transaksi (status bisa berubah sejak cek awal).
+        const freshInst = await db.payLaterInstallments.get(params.installmentId);
+        if (!freshInst) throw new Error('Data cicilan tidak ditemukan.');
+        if (freshInst.status === 'PAID') throw new Error('Cicilan ini sudah dibayar sebelumnya.');
 
-    await cloudSetDoc('payLaterInstallments', params.installmentId, updatedInstallment);
+        const freshBill = await db.payLaterBills.get(freshInst.billId);
+        if (!freshBill) throw new Error('Tagihan induk SPayLater tidak ditemukan.');
+        if (freshBill.status === 'CANCELLED') throw new Error('Tagihan SPayLater ini telah dibatalkan.');
+
+        let financeEventId: string | undefined;
+
+        if (freshInst.amount > 0) {
+          const balances = await FinanceService.getLedgerBalances();
+          const available = balances[params.moneyStorageId] || 0;
+          if (available < freshInst.amount) {
+            throw new Error(
+              `Saldo ${params.moneyStorageId.replace('_', ' ')} (Rp ${available.toLocaleString('id-ID')}) tidak mencukupi untuk membayar cicilan Rp ${freshInst.amount.toLocaleString('id-ID')}.`
+            );
+          }
+
+          // Kas keluar (inline, meniru FinanceService.recordLedgerEntry).
+          const financeEvent: FinanceEvent = {
+            financeEventId: uuidv4(),
+            amount: freshInst.amount,
+            storageId: params.moneyStorageId,
+            direction: 'OUT',
+            referenceId: params.installmentId,
+            referenceType: 'PURCHASE',
+            description: `Bayar Cicilan SPayLater Faktur Purchase #${freshBill.purchaseId.slice(0, 8)}`,
+            userId: actor.userId,
+            deviceId: params.deviceId,
+            ...(paylaterShiftId ? { shiftId: paylaterShiftId } : {}),
+            timestamp: now
+          };
+          await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent);
+          financeEventId = financeEvent.financeEventId;
+        }
+
+        const updated: PayLaterInstallment = {
+          ...freshInst,
+          status: 'PAID',
+          paidAt: now,
+          moneyStorageId: params.moneyStorageId,
+          financeEventId
+        };
+        await cloudSetDoc('payLaterInstallments', params.installmentId, updated);
+        updatedInstallment = updated;
+
+        const allInsts = await db.payLaterInstallments.where('billId').equals(freshInst.billId).toArray();
+        const allPaid = allInsts.every(it => it.status === 'PAID');
+
+        if (allPaid) {
+          await cloudUpdateDoc('payLaterBills', freshInst.billId, { status: 'PAID' });
+          const linkedPurchase = await db.purchases.get(freshBill.purchaseId);
+          if (linkedPurchase && linkedPurchase.status !== 'PAID' && linkedPurchase.status !== 'CANCELLED') {
+            await cloudUpdateDoc('purchases', freshBill.purchaseId, { status: 'PAID' });
+          }
+        }
+      }
+    );
+
 
     await AuditEngine.log({
       userId: actor.userId,
@@ -138,19 +187,6 @@ export class PayLaterService {
       referenceId: params.installmentId,
       after: { installment: updatedInstallment, storage: params.moneyStorageId }
     });
-
-    const allInsts = await db.payLaterInstallments.where('billId').equals(inst.billId).toArray();
-    const allPaid = allInsts.every(it =>
-      it.installmentId === params.installmentId ? true : it.status === 'PAID'
-    );
-
-    if (allPaid) {
-      await cloudUpdateDoc('payLaterBills', inst.billId, { status: 'PAID' });
-      const linkedPurchase = await db.purchases.get(bill.purchaseId);
-      if (linkedPurchase && linkedPurchase.status !== 'PAID' && linkedPurchase.status !== 'CANCELLED') {
-        await cloudUpdateDoc('purchases', bill.purchaseId, { status: 'PAID' });
-      }
-    }
   }
 }
 

@@ -90,6 +90,31 @@ export class TransactionEngine {
   }
 
   /**
+   * Cari penjualan yang sudah ada berdasarkan idempotencyKey (Batch 2 Grup A).
+   * Cek tabel lokal dulu (index Dexie v15), lalu antrean sync (payload
+   * transaksi yang belum terkirim tapi record lokalnya hilang).
+   * Mengembalikan transactionId bila ditemukan.
+   */
+  private static async findSaleByIdempotencyKey(idempotencyKey: string): Promise<string | undefined> {
+    try {
+      const existing = await db.transactions.where('idempotencyKey').equals(idempotencyKey).first();
+      if (existing) return existing.transactionId;
+    } catch {
+      // Index belum ada (DB lama sebelum migrasi v15): fallback scan.
+      const existing = await db.transactions
+        .filter((t) => t.idempotencyKey === idempotencyKey)
+        .first();
+      if (existing) return existing.transactionId;
+    }
+    const queued = await db.syncQueue
+      .where('entityType')
+      .equals('transactions')
+      .filter((q) => q.status !== 'SYNCED' && q.payload?.idempotencyKey === idempotencyKey)
+      .first();
+    return queued?.payload?.transactionId as string | undefined;
+  }
+
+  /**
    * Writes a StockMovement and updates derived Product.stock purely via Dexie + syncQueue
    * so it executes safely inside `db.transaction`. Collects audit data for post-commit logging.
    */
@@ -109,6 +134,14 @@ export class TransactionEngine {
     deviceId: string;
     timestamp: string;
     pendingAudits: PendingMovementAudit[];
+    /**
+     * Batch atomik sync cloud (Batch 2 Grup A). Bila diisi, antrean sync
+     * movement ini membawa batchId tersebut dan dikirim SyncEngine sebagai
+     * bagian dari satu Firestore writeBatch penjualan. Update stok produk
+     * (cloudUpdateDoc 'products') sengaja TIDAK masuk batch — stok turunan
+     * bisa dihitung ulang dari ledger movement.
+     */
+    batchId?: string;
   }): Promise<number> {
     const { product } = params;
     const unit = (params.unit || product.baseUnit || 'PCS').trim().toUpperCase();
@@ -140,13 +173,19 @@ export class TransactionEngine {
       reason: params.reason,
       costSnapshot: resolvedCost,
       createdAt: params.timestamp,
+      // Kunci idempotensi per movement (Batch 2 Grup A): satu movement =
+      // satu key, berbeda dari batchId penjualan yang dipakai bersama.
+      idempotencyKey: uuidv4(),
       quantity: movementDelta,
       type: isDirectionIn ? 'IN' : 'OUT',
       referenceType: 'TRANSACTION',
       timestamp: params.timestamp,
     };
 
-    await cloudSetDoc('stockMovements', stockMovementId, movement);
+    await cloudSetDoc('stockMovements', stockMovementId, movement, {
+      ...(params.batchId ? { batchId: params.batchId } : {}),
+      idempotencyKey: movement.idempotencyKey,
+    });
     const derivedStock = await this.computeDexieDerivedStock(product.productId, product);
     await cloudUpdateDoc('products', product.productId, {
       stock: derivedStock,
@@ -231,6 +270,13 @@ export class TransactionEngine {
       dueDate?: string;
     };
     gajianDueDate?: string;
+    /**
+     * Kunci idempotensi penjualan (Batch 2 Grup A). Satu uuid per percobaan
+     * checkout, dibuat pemanggil (POS). Bila tidak dikirim, dibuat di sini.
+     * Retry dengan key yang sama mengembalikan transactionId yang sudah ada.
+     * Key ini sekaligus menjadi batchId antrean sync penjualan.
+     */
+    idempotencyKey?: string;
   }): Promise<string> {
     const startTime = performance.now();
 
@@ -243,6 +289,18 @@ export class TransactionEngine {
       if (overrideUser && overrideUser.status === 'ACTIVE' && overrideUser.role === 'OWNER') {
         hasOwnerOverride = true;
       }
+    }
+
+    // 1b. Idempotensi penjualan (Batch 2 Grup A): retry dengan key yang sama
+    // mengembalikan penjualan yang sudah ada, tanpa membuat record baru.
+    // batchId antrean sync = key ini, dipakai bersama oleh semua dokumen
+    // penjualan (transactions, stockMovements, financeEvents, receivables,
+    // receivablePayments) — lihat langkah 9.
+    const idempotencyKey = params.idempotencyKey?.trim() || uuidv4();
+    const batchId = idempotencyKey;
+    const existingTransactionId = await this.findSaleByIdempotencyKey(idempotencyKey);
+    if (existingTransactionId) {
+      return existingTransactionId;
     }
 
     // 2. Store Status Check (Kasir cannot sell when TUTUP)
@@ -284,7 +342,7 @@ export class TransactionEngine {
       if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
         throw new Error(`Kuantitas tidak valid untuk produk "${item.nameSnapshot}".`);
       }
-      if (!Number.isFinite(item.unitPrice) || item.unitPrice < 0 || !Number.isFinite(item.subtotal) || item.subtotal < 0) {
+      if (!Number.isFinite(item.unitPrice) || item.unitPrice < 0 || !Number.isFinite(item.netPrice) || item.netPrice < 0) {
         throw new Error(`Harga tidak valid untuk produk "${item.nameSnapshot}".`);
       }
     }
@@ -294,7 +352,18 @@ export class TransactionEngine {
       throw new Error('Nominal diskon tidak boleh negatif.');
     }
 
-    const subtotal = params.items.reduce((acc, item) => acc + item.subtotal, 0);
+    // Rekonsiliasi total: jangan percaya params.items[].subtotal dari pemanggil.
+    // subtotal tiap item dihitung ulang dari qty x netPrice (netPrice = harga
+    // satuan bersih setelah diskon per item; fallback ke unitPrice - discount
+    // bila netPrice tidak terisi oleh pemanggil lama), total = sum(subtotal) - discount.
+    const pricedItems: TransactionItem[] = params.items.map((item) => {
+      const netPrice = Number.isFinite(item.netPrice)
+        ? item.netPrice
+        : Math.max(0, item.unitPrice - (item.discount || 0));
+      return { ...item, netPrice, subtotal: Math.round(item.quantity * netPrice) };
+    });
+
+    const subtotal = pricedItems.reduce((acc, item) => acc + item.subtotal, 0);
     if (discount > subtotal) {
       throw new Error(`Diskon (Rp ${discount.toLocaleString()}) tidak boleh melebihi subtotal belanja (Rp ${subtotal.toLocaleString()}).`);
     }
@@ -360,7 +429,8 @@ export class TransactionEngine {
 
     // 8. Validate items, consignment stock, bundles, and snapshot HPP
     const effectiveAllowShortage = Boolean(params.allowInsufficientStock) && (hasOwnerOverride || actor.role === 'MANAGER');
-    const resolvedItems: TransactionItem[] = params.items.map((item) => ({ ...item }));
+    // Pakai harga hasil rekonsiliasi (bagian 5), bukan subtotal mentah pemanggil.
+    const resolvedItems: TransactionItem[] = pricedItems.map((item) => ({ ...item }));
 
     for (const item of resolvedItems) {
       if (item.isConsignment) {
@@ -437,6 +507,7 @@ export class TransactionEngine {
       moneyStorageId: params.moneyStorageId,
       loyaltyPointsEarned: 0,
       clientTimestamp: timestamp,
+      idempotencyKey,
       paidAmount: params.partialPayment ? params.partialPayment.paidCashAmount : (params.type === 'GAJIAN' ? 0 : total),
       remainingDebtAmount: params.partialPayment
         ? params.partialPayment.remainingDebtAmount
@@ -525,6 +596,7 @@ export class TransactionEngine {
                 deviceId: params.deviceId,
                 timestamp,
                 pendingAudits: pendingMovementAudits,
+                batchId,
               });
 
               if (compStock < 0) {
@@ -570,6 +642,7 @@ export class TransactionEngine {
               deviceId: params.deviceId,
               timestamp,
               pendingAudits: pendingMovementAudits,
+              batchId,
             });
 
             if (derivedStock < 0) {
@@ -606,8 +679,12 @@ export class TransactionEngine {
             sourceType: 'POS_SALE',
             shiftId: params.shiftId,
             createdAt: timestamp,
+            idempotencyKey: uuidv4(),
           };
-          await cloudSetDoc('receivables', receivableId, receivable);
+          await cloudSetDoc('receivables', receivableId, receivable, {
+            batchId,
+            idempotencyKey: receivable.idempotencyKey,
+          });
           transaction.receivableId = receivableId;
 
           let dpFinanceEventId: string | undefined;
@@ -627,10 +704,15 @@ export class TransactionEngine {
               deviceId: params.deviceId,
               shiftId: params.shiftId,
               timestamp,
+              idempotencyKey: uuidv4(),
             };
-            await cloudSetDoc('financeEvents', dpFinanceEventId, financeEvent);
+            await cloudSetDoc('financeEvents', dpFinanceEventId, financeEvent, {
+              batchId,
+              idempotencyKey: financeEvent.idempotencyKey,
+            });
 
             const paymentId = uuidv4();
+            const dpPaymentIdempotencyKey = uuidv4();
             await cloudSetDoc('receivablePayments', paymentId, {
               paymentId,
               receivableId,
@@ -644,7 +726,8 @@ export class TransactionEngine {
               timestamp,
               paymentDate: localDate,
               notes: `Pembayaran tunai awal (DP) saat transaksi POS #${transaction.receiptNumber}`,
-            });
+              idempotencyKey: dpPaymentIdempotencyKey,
+            }, { batchId, idempotencyKey: dpPaymentIdempotencyKey });
           }
         } else if (params.type === 'GAJIAN' && params.customerId) {
           const customer = await db.customers.get(params.customerId);
@@ -669,8 +752,12 @@ export class TransactionEngine {
             sourceType: 'GAJIAN',
             shiftId: params.shiftId,
             createdAt: timestamp,
+            idempotencyKey: uuidv4(),
           };
-          await cloudSetDoc('receivables', receivableId, receivable);
+          await cloudSetDoc('receivables', receivableId, receivable, {
+            batchId,
+            idempotencyKey: receivable.idempotencyKey,
+          });
           transaction.receivableId = receivableId;
         } else if (total > 0) {
           const financeEventId = uuidv4();
@@ -686,11 +773,18 @@ export class TransactionEngine {
             deviceId: params.deviceId,
             shiftId: params.shiftId,
             timestamp,
+            idempotencyKey: uuidv4(),
           };
-          await cloudSetDoc('financeEvents', financeEventId, financeEvent);
+          await cloudSetDoc('financeEvents', financeEventId, financeEvent, {
+            batchId,
+            idempotencyKey: financeEvent.idempotencyKey,
+          });
         }
 
-        await cloudSetDoc('transactions', transactionId, transaction);
+        await cloudSetDoc('transactions', transactionId, transaction, {
+          batchId,
+          idempotencyKey,
+        });
 
         if (transaction.loyaltyPointsEarned > 0 && params.customerId) {
           await LoyaltyEngine.recordEarnEvent(params.customerId, transaction.loyaltyPointsEarned, transactionId);
@@ -1337,6 +1431,12 @@ export class TransactionEngine {
       };
     });
 
+    // Rekonsiliasi total nota retur: total = sum(subtotal item retur), bukan
+    // params.refundAmount. Kas yang benar-benar keluar tetap memakai
+    // params.refundAmount (actualCashRefund); selisih pembulatan per item
+    // terhadap refundAmount dicatat di laporan, bukan disamakan paksa.
+    const returnTotal = returnItems.reduce((s, i) => s + (i.subtotal || 0), 0);
+
     const returnTx: Transaction = {
       transactionId: returnTxId,
       receiptNumber: returnReceiptNumber,
@@ -1347,9 +1447,9 @@ export class TransactionEngine {
       deviceId: originalTx.deviceId,
       shiftId: returnShiftId,
       items: returnItems,
-      subtotal: params.refundAmount,
+      subtotal: returnTotal,
       discount: 0,
-      total: params.refundAmount,
+      total: returnTotal,
       paymentMethodId: params.refundPaymentMethod,
       moneyStorageId: params.refundStorageId,
       loyaltyPointsEarned: 0,
@@ -1591,6 +1691,13 @@ export class TransactionEngine {
     moneyStorageId: MoneyStorageId;
     paymentDate?: string;
     notes?: string;
+    /**
+     * Kunci idempotensi pembayaran (Batch 2 Grup A). Satu uuid per
+     * alokasi/pembayaran; retry dengan key yang sama mengembalikan hasil
+     * pembayaran yang sudah ada. Bila tidak dikirim, dibuat di
+     * FinanceService.recordReceivablePayment.
+     */
+    idempotencyKey?: string;
   }): Promise<{ financeEventId: string; paymentId: string; remainingAmount: number; status: 'PARTIAL' | 'PAID' }> {
     const result = await FinanceService.recordReceivablePayment(params);
     return {

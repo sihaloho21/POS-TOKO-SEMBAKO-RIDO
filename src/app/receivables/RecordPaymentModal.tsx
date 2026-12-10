@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { v4 as uuidv4 } from 'uuid';
 import {
   DollarSign,
   X,
@@ -199,7 +200,10 @@ export const RecordPaymentModal: React.FC<RecordPaymentModalProps> = ({
         paymentMethodId,
         paymentDate,
         notes,
-        description: notes
+        description: notes,
+        // Idempotensi (Batch 2 Grup A): satu uuid per percobaan submit.
+        // Retry percobaan yang sama mengembalikan pembayaran yang sudah ada.
+        idempotencyKey: uuidv4()
       });
 
       addToast(

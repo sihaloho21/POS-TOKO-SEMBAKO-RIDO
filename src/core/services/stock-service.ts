@@ -95,6 +95,12 @@ export interface RecordMovementParams {
   deviceId?: string;
   timestamp?: string;
   allowNegative?: boolean;
+  /**
+   * Kunci idempotensi movement (Batch 2 Grup A). Satu uuid per percobaan
+   * pencatatan; retry dengan key yang sama mengembalikan movement yang
+   * sudah ada. Bila tidak dikirim, dibuat di recordMovement.
+   */
+  idempotencyKey?: string;
 }
 
 export interface StockShortage {
@@ -247,6 +253,29 @@ export class StockService {
   }
 
   /**
+   * Cari movement yang sudah ada berdasarkan idempotencyKey (Batch 2 Grup A).
+   * Cek tabel lokal dulu (index Dexie v15), lalu antrean sync.
+   */
+  private static async findMovementByIdempotencyKey(idempotencyKey: string): Promise<StockMovement | undefined> {
+    try {
+      const existing = await db.stockMovements.where('idempotencyKey').equals(idempotencyKey).first();
+      if (existing) return existing;
+    } catch {
+      // Index belum ada (DB lama sebelum migrasi v15): fallback scan.
+      const existing = await db.stockMovements
+        .filter((m) => m.idempotencyKey === idempotencyKey)
+        .first();
+      if (existing) return existing;
+    }
+    const queued = await db.syncQueue
+      .where('entityType')
+      .equals('stockMovements')
+      .filter((q) => q.status !== 'SYNCED' && q.payload?.idempotencyKey === idempotencyKey)
+      .first();
+    return queued?.payload as StockMovement | undefined;
+  }
+
+  /**
    * Record a validated stock movement. Single gateway for stock updates.
    */
   static async recordMovement(params: RecordMovementParams): Promise<StockMovement> {
@@ -257,6 +286,14 @@ export class StockService {
     const product = await db.products.get(params.productId);
     if (!product) {
       throw new Error(`Produk dengan ID ${params.productId} tidak ditemukan.`);
+    }
+
+    // Idempotensi (Batch 2 Grup A): retry dengan key yang sama mengembalikan
+    // movement yang sudah ada — tanpa movement ganda, tanpa audit ganda.
+    const idempotencyKey = params.idempotencyKey?.trim() || uuidv4();
+    const existingMovement = await this.findMovementByIdempotencyKey(idempotencyKey);
+    if (existingMovement) {
+      return existingMovement;
     }
 
     const timestamp = params.timestamp || new Date().toISOString();
@@ -320,6 +357,7 @@ export class StockService {
       reason: params.reason,
       costSnapshot: resolvedCostSnapshot,
       createdAt: timestamp,
+      idempotencyKey,
 
       // Legacy compatibility fields
       quantity: movementDelta,
@@ -368,7 +406,7 @@ export class StockService {
         );
       }
 
-      await cloudSetDoc('stockMovements', stockMovementId, movement);
+      await cloudSetDoc('stockMovements', stockMovementId, movement, { idempotencyKey });
       await cloudUpdateDoc('products', params.productId, {
         stock: derivedStock,
         updatedAt: timestamp

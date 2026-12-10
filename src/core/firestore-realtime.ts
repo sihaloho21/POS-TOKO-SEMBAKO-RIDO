@@ -296,7 +296,8 @@ async function addToSyncQueue(
   entityId: string,
   action: 'CREATE' | 'UPDATE' | 'DELETE',
   payload: any,
-  baseUpdatedAt?: string
+  baseUpdatedAt?: string,
+  options?: CloudSyncOptions
 ) {
   const timestamp = new Date().toISOString();
   const normalizedId = String(entityId);
@@ -316,12 +317,20 @@ async function addToSyncQueue(
     let finalAction: 'CREATE' | 'UPDATE' | 'DELETE' = action;
     let finalPayload = payload;
     let earliestBaseUpdatedAt = baseUpdatedAt;
+    // Batch atomik (Batch 2 Grup A): item hasil merge tetap membawa batchId
+    // yang sudah ada (agar tidak tercabut dari batch penjualannya). Bila
+    // belum ada batchId, pakai batchId dari panggilan ini.
+    let finalBatchId = options?.batchId;
+    let finalIdempotencyKey = options?.idempotencyKey;
 
     if (existingForEntity.length > 0) {
       for (const prev of existingForEntity) {
         if (prev.baseUpdatedAt && (!earliestBaseUpdatedAt || prev.baseUpdatedAt < earliestBaseUpdatedAt)) {
           earliestBaseUpdatedAt = prev.baseUpdatedAt;
         }
+        // Pertahankan keanggotaan batch & kunci idempotensi item lama.
+        if (prev.batchId && !finalBatchId) finalBatchId = prev.batchId;
+        if (prev.idempotencyKey && !finalIdempotencyKey) finalIdempotencyKey = prev.idempotencyKey;
       }
 
       if (action === 'DELETE') {
@@ -359,6 +368,8 @@ async function addToSyncQueue(
       retryCount: 0,
       baseUpdatedAt: earliestBaseUpdatedAt,
       createdAt: timestamp,
+      ...(finalBatchId ? { batchId: finalBatchId } : {}),
+      ...(finalIdempotencyKey ? { idempotencyKey: finalIdempotencyKey } : {}),
     });
 
     if (navigator.onLine) {
@@ -378,6 +389,11 @@ async function addToSyncQueue(
  * boleh membocorkannya ke siapa pun yang bisa membaca koleksi users.
  * Fungsi ini dipakai untuk payload antrean sync SAJA — data lokal di Dexie
  * tetap menyimpan pinHash agar login PIN tetap berfungsi offline.
+ *
+ * Opsi sync cloud (Batch 2 Grup A).
+ * - batchId: kelompok atomik writeBatch; semua antrean satu penjualan
+ *   memakai batchId yang sama (= idempotencyKey penjualan).
+ * - idempotencyKey: kunci idempotensi record yang diantrekan.
  */
 export function stripSensitiveUserFields(collectionName: string, data: any): any {
   if (collectionName !== 'users' || !data || typeof data !== 'object') return data;
@@ -388,7 +404,17 @@ export function stripSensitiveUserFields(collectionName: string, data: any): any
   return rest;
 }
 
-export async function cloudSetDoc(collectionName: string, docId: string, data: any): Promise<void> {
+export interface CloudSyncOptions {
+  batchId?: string;
+  idempotencyKey?: string;
+}
+
+export async function cloudSetDoc(
+  collectionName: string,
+  docId: string,
+  data: any,
+  options?: CloudSyncOptions
+): Promise<void> {
   let prevUpdatedAt: string | undefined;
   let existedLocally = false;
   const table = (localDb as any)[collectionName];
@@ -420,13 +446,14 @@ export async function cloudSetDoc(collectionName: string, docId: string, data: a
   // Payload antrean cloud: pinHash (dan rahasia lain) dicopot untuk users.
   const queuePayload = stripSensitiveUserFields(collectionName, cleanData);
   const syncAction = table && !existedLocally ? 'CREATE' : 'UPDATE';
-  await addToSyncQueue(collectionName, docId, syncAction, queuePayload, prevUpdatedAt);
+  await addToSyncQueue(collectionName, docId, syncAction, queuePayload, prevUpdatedAt, options);
 }
 
 export async function cloudUpdateDoc(
   collectionName: string,
   docId: string,
-  updates: any
+  updates: any,
+  options?: CloudSyncOptions
 ): Promise<void> {
   let prevUpdatedAt: string | undefined;
   const table = (localDb as any)[collectionName];
@@ -452,7 +479,7 @@ export async function cloudUpdateDoc(
     await table.update(docId, cleanUpdates);
   }
 
-  await addToSyncQueue(collectionName, docId, 'UPDATE', stripSensitiveUserFields(collectionName, cleanUpdates), prevUpdatedAt);
+  await addToSyncQueue(collectionName, docId, 'UPDATE', stripSensitiveUserFields(collectionName, cleanUpdates), prevUpdatedAt, options);
 }
 
 export async function cloudDeleteDoc(collectionName: string, docId: string): Promise<void> {

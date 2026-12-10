@@ -128,8 +128,17 @@ export class LocalDatabase extends Dexie {
       supplierReturns: 'returnId, supplierId, purchaseId, timestamp'
     });
 
+    // v15 gabungan auth + Batch 2: pinLockouts (auth) + index idempotencyKey
+    // (Batch 2) untuk dedup retry di transactions / stockMovements /
+    // receivablePayments, serta batchId + idempotencyKey di syncQueue untuk
+    // pengiriman writeBatch per penjualan. Semua field baru opsional; record
+    // lama tanpa field tersebut tetap valid. Satu version(15) saja.
     this.version(15).stores({
-      pinLockouts: 'scope'
+      pinLockouts: 'scope',
+      transactions: 'transactionId, receiptNumber, type, status, cashierId, deviceId, shiftId, clientTimestamp, originalTransactionId, customerId, receivableId, idempotencyKey',
+      stockMovements: 'stockMovementId, productId, movementType, referenceId, clientTimestamp, timestamp, segmentId, idempotencyKey',
+      receivablePayments: 'paymentId, receivableId, timestamp, idempotencyKey',
+      syncQueue: '++queueId, entityType, entityId, status, createdAt, batchId, idempotencyKey'
     });
   }
 }

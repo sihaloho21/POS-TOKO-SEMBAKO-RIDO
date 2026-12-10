@@ -9,7 +9,7 @@ import { FinanceService } from '@/core/services/finance-service';
 import { AuditEngine } from '@/core/audit-engine';
 import { ShiftService } from '@/core/services/shift-service';
 import { ReceivableService } from '@/core/services/receivable-service';
-import { useFirestoreCollection } from '@/core/firestore-realtime';
+import { cloudUpdateDoc, useFirestoreCollection } from '@/core/firestore-realtime';
 import type { Receivable, Customer, Transaction, ReceivablePayment } from '@/core/types';
 import { RecordPaymentModal } from './RecordPaymentModal';
 import { StaffDebtManager } from './StaffDebtManager';
@@ -151,7 +151,14 @@ export default function Receivables() {
         if ((r.status === 'OPEN' || r.status === 'PARTIAL') && r.remainingAmount > 0) {
           const due = new Date(r.dueDate);
           if (due < now && differenceInDays(now, due) >= 1) {
-            await db.receivables.update(r.receivableId, { status: 'OVERDUE' });
+            // Sync via cloudUpdateDoc (local update + sync queue) so the
+            // OVERDUE status reaches Cloud Firestore and other devices,
+            // instead of a local-only Dexie update.
+            try {
+              await cloudUpdateDoc('receivables', r.receivableId, { status: 'OVERDUE' });
+            } catch (err) {
+              console.warn(`Gagal menyinkronkan status OVERDUE piutang ${r.receivableId}:`, err);
+            }
           }
         }
       }
@@ -346,7 +353,33 @@ export default function Receivables() {
 
     const totalCustomerDebt = activeInvoices.reduce((s, r) => s + r.remainingAmount, 0);
 
-    if (paymentAmount <= 0 || paymentAmount > totalCustomerDebt) {
+    if (paymentAmount <= 0) {
+      addToast('Nominal pelunasan tidak valid', 'error');
+      return;
+    }
+
+    // Kunci idempotensi deterministik dari input percobaan ini: retry dengan
+    // nominal/metode/kas/tanggal/pelanggan yang sama memakai bulkKey yang
+    // sama, sehingga alokasi yang sudah tercatat dikenali dan tidak ditagih
+    // dua kali (resumable). Kunci per nota = bulkKey + receivableId.
+    const bulkKey = `bulk:${selectedCustomerForBulk.customerId}:${paymentDate}:${paymentAmount}:${paymentMethodId}:${moneyStorageId}:${currentUser.userId}`;
+
+    // Sisa alokasi dari percobaan yang sama yang sempat berjalan sebagian.
+    const priorBulkPayments = await db.receivablePayments
+      .filter(p => (p.idempotencyKey || '').startsWith(`${bulkKey}:`))
+      .toArray();
+    const alreadyAllocated = priorBulkPayments.reduce((s, p) => s + (p.amount || 0), 0);
+
+    // Seluruh nominal sudah tercatat pada percobaan sebelumnya: tolak retry.
+    if (alreadyAllocated >= paymentAmount) {
+      addToast(
+        `Pelunasan kolektif Rp ${paymentAmount.toLocaleString()} ini sudah tercatat sebelumnya (${priorBulkPayments.length} nota). Tidak diproses ulang.`,
+        'error'
+      );
+      return;
+    }
+
+    if (paymentAmount > totalCustomerDebt + alreadyAllocated) {
       addToast('Nominal pelunasan tidak valid atau melebihi total hutang pelanggan', 'error');
       return;
     }
@@ -355,7 +388,7 @@ export default function Receivables() {
     setIsSubmitting(true);
     try {
       // Pre-validate paymentDate against all invoices that will receive an allocation
-      let previewRemain = paymentAmount;
+      let previewRemain = paymentAmount - alreadyAllocated;
       for (const inv of activeInvoices) {
         if (previewRemain <= 0) break;
         const invCreatedStr = getLocalDateString(inv.createdAt);
@@ -367,14 +400,14 @@ export default function Receivables() {
         previewRemain -= Math.min(previewRemain, inv.remainingAmount);
       }
 
-      let remainingToAllocate = paymentAmount;
+      let remainingToAllocate = paymentAmount - alreadyAllocated;
       let settledCount = 0;
 
       for (const inv of activeInvoices) {
         if (remainingToAllocate <= 0) break;
         const payForThisInvoice = Math.min(remainingToAllocate, inv.remainingAmount);
 
-        await FinanceService.addTransaction({
+        const result = await FinanceService.addTransaction({
           userId: currentUser.userId,
           role: currentUser.role,
           deviceId,
@@ -390,15 +423,28 @@ export default function Receivables() {
           paymentDate,
           notes: paymentNotes
             ? `${paymentNotes} (Kolektif FIFO)`
-            : 'Alokasi pelunasan kolektif pelanggan (FIFO)'
+            : 'Alokasi pelunasan kolektif pelanggan (FIFO)',
+          idempotencyKey: `${bulkKey}:${inv.receivableId}`
         });
 
-        remainingToAllocate -= payForThisInvoice;
-        settledCount++;
+        // Hasil dedupe (sudah tercatat di percobaan sebelumnya) tidak
+        // mengurangi sisa alokasi — nominalnya sudah termasuk alreadyAllocated.
+        if (!result.deduped) {
+          remainingToAllocate -= payForThisInvoice;
+          settledCount++;
+        }
+      }
+
+      if (remainingToAllocate > 0) {
+        throw new Error(
+          `Pelunasan kolektif tidak tuntas: sisa Rp ${remainingToAllocate.toLocaleString()} belum teralokasi. Sebagian nota sudah tercatat; ulangi dengan nominal yang sama untuk melanjutkan.`
+        );
       }
 
       addToast(
-        `Pembayaran kolektif Rp ${paymentAmount.toLocaleString()} (${settledCount} nota) berhasil dicatat ke Finance Ledger!`,
+        alreadyAllocated > 0
+          ? `Pelunasan kolektif dilanjutkan: Rp ${(paymentAmount - alreadyAllocated).toLocaleString()} baru dicatat (${settledCount} nota), total Rp ${paymentAmount.toLocaleString()} sudah tercatat ke Finance Ledger!`
+          : `Pembayaran kolektif Rp ${paymentAmount.toLocaleString()} (${settledCount} nota) berhasil dicatat ke Finance Ledger!`,
         'success'
       );
       setRefreshKey(prev => prev + 1);

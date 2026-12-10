@@ -1,11 +1,12 @@
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../database';
 import { cloudSetDoc, cloudUpdateDoc, cloudDeleteDoc } from '../firestore-realtime';
-import type { 
-  ConsignmentItem, 
-  ConsignmentArrival, 
+import type {
+  ConsignmentItem,
+  ConsignmentArrival,
   ConsignmentSettlement,
-  MoneyStorageId
+  MoneyStorageId,
+  FinanceEvent
 } from '../types';
 import { FinanceService } from './finance-service';
 import { AuditEngine } from '../audit-engine';
@@ -191,94 +192,115 @@ export class ConsignmentService {
       throw new Error(`Barang "${item.name}" berstatus NONAKTIF. Tidak dapat menambahkan stok baru.`);
     }
 
-    const previousStock = item.currentStock;
-    if (remainingStock > previousStock) {
-      throw new Error(`Sisa stok (${remainingStock}) tidak boleh melebihi stok aktif saat ini (${previousStock}).`);
-    }
-
+    // Satu transaksi Dexie atomik: hitung ulang dari data segar + cek saldo +
+    // kas keluar + record setoran + update stok item. Validasi di atas hanya
+    // early-fail; semua keputusan yang memengaruhi tulis diulang DI DALAM
+    // transaksi. FinanceService.recordLedgerEntry TIDAK dipanggil di sini
+    // karena membuka db.transaction + AuditEngine.log sendiri. Audit dicatat
+    // setelah commit.
     const selectedStorage: MoneyStorageId = params.storageId || 'WARUNG';
     FinanceService.assertValidStorage(selectedStorage);
+    let settlement: ConsignmentSettlement | undefined;
 
-    // Combine POS-tracked sales not yet settled + physical rack delta
-    const priorSettlements = await db.consignmentSettlements.where('itemId').equals(params.itemId).toArray();
-    const alreadySettledSold = priorSettlements.reduce((sum, s) => sum + (s.soldQty || 0), 0);
-    const unsettledPosSold = Math.max(0, (item.totalSold || 0) - alreadySettledSold);
-    const rackDelta = Math.max(0, previousStock - remainingStock);
-    const soldQty = Number((unsettledPosSold + rackDelta).toFixed(4));
+    await db.transaction(
+      'rw',
+      [db.consignmentSettlements, db.consignmentItems, db.financeEvents, db.syncQueue],
+      async () => {
+        const freshItem = await db.consignmentItems.get(params.itemId);
+        if (!freshItem) throw new Error('Barang titipan tidak ditemukan.');
+        if (freshItem.status === 'INACTIVE' && newStock > 0) {
+          throw new Error(`Barang "${freshItem.name}" berstatus NONAKTIF. Tidak dapat menambahkan stok baru.`);
+        }
 
-    const totalPayment = Math.round(soldQty * item.costPrice);
-    const totalProfit = Math.round(soldQty * (item.salePrice - item.costPrice));
+        const previousStock = freshItem.currentStock;
+        if (remainingStock > previousStock) {
+          throw new Error(`Sisa stok (${remainingStock}) tidak boleh melebihi stok aktif saat ini (${previousStock}).`);
+        }
 
-    if (totalPayment < 0) {
-      throw new Error('Perhitungan pembayaran tidak valid.');
-    }
+        // Combine POS-tracked sales not yet settled + physical rack delta
+        const priorSettlements = await db.consignmentSettlements.where('itemId').equals(params.itemId).toArray();
+        const alreadySettledSold = priorSettlements.reduce((sum, s) => sum + (s.soldQty || 0), 0);
+        const unsettledPosSold = Math.max(0, (freshItem.totalSold || 0) - alreadySettledSold);
+        const rackDelta = Math.max(0, previousStock - remainingStock);
+        const soldQty = Number((unsettledPosSold + rackDelta).toFixed(4));
 
-    if (totalPayment > 0) {
-      const balances = await FinanceService.getLedgerBalances();
-      const available = balances[selectedStorage] || 0;
-      if (available < totalPayment) {
-        throw new Error(
-          `Saldo ${selectedStorage.replace('_', ' ')} (Rp ${available.toLocaleString('id-ID')}) tidak mencukupi untuk setoran Rp ${totalPayment.toLocaleString('id-ID')}.`
-        );
+        const totalPayment = Math.round(soldQty * freshItem.costPrice);
+        const totalProfit = Math.round(soldQty * (freshItem.salePrice - freshItem.costPrice));
+
+        if (totalPayment < 0) {
+          throw new Error('Perhitungan pembayaran tidak valid.');
+        }
+
+        if (totalPayment > 0) {
+          const balances = await FinanceService.getLedgerBalances();
+          const available = balances[selectedStorage] || 0;
+          if (available < totalPayment) {
+            throw new Error(
+              `Saldo ${selectedStorage.replace('_', ' ')} (Rp ${available.toLocaleString('id-ID')}) tidak mencukupi untuk setoran Rp ${totalPayment.toLocaleString('id-ID')}.`
+            );
+          }
+        }
+
+        const keepRemaining = params.keepRemaining !== false;
+        const nextStock = Number(((keepRemaining ? remainingStock : 0) + newStock).toFixed(4));
+        const now = new Date().toISOString();
+
+        let financeEventId = '';
+        if (totalPayment > 0) {
+          const storageLabelMap: Record<MoneyStorageId, string> = {
+            WARUNG: 'Kas Warung',
+            IKAN: 'Kas Ikan',
+            BUAH: 'Kas Buah',
+            UANG_DIGITAL: 'Kas Digital'
+          };
+          const storageLabel = storageLabelMap[selectedStorage] || selectedStorage;
+
+          // Kas keluar (inline, meniru FinanceService.recordLedgerEntry).
+          const event: FinanceEvent = {
+            financeEventId: uuidv4(),
+            amount: totalPayment,
+            storageId: selectedStorage,
+            direction: 'OUT',
+            referenceId: params.itemId,
+            referenceType: 'PURCHASE',
+            description: `Setoran Barang Titipan: ${freshItem.name} (${soldQty} terjual @ Rp${freshItem.costPrice.toLocaleString('id-ID')}) [${storageLabel}]`,
+            userId: actor.userId,
+            deviceId: params.deviceId,
+            timestamp: now
+          };
+          await cloudSetDoc('financeEvents', event.financeEventId, event);
+          financeEventId = event.financeEventId;
+        }
+
+        settlement = {
+          id: uuidv4(),
+          itemId: params.itemId,
+          previousStock,
+          addedStock: newStock,
+          remainingStock,
+          soldQty,
+          totalPayment,
+          totalProfit,
+          financeEventId,
+          storageId: selectedStorage,
+          keepRemaining,
+          notes: params.notes ? params.notes.trim() : undefined,
+          userId: actor.userId,
+          timestamp: now
+        };
+
+        const updatedItem: ConsignmentItem = {
+          ...freshItem,
+          currentStock: nextStock,
+          totalSold: Number(((freshItem.totalSold || 0) + rackDelta).toFixed(4)),
+          lastSettlementAt: now,
+          updatedAt: now
+        };
+
+        await cloudSetDoc('consignmentSettlements', settlement.id, settlement);
+        await cloudUpdateDoc('consignmentItems', params.itemId, updatedItem);
       }
-    }
-
-    const keepRemaining = params.keepRemaining !== false;
-    const nextStock = Number(((keepRemaining ? remainingStock : 0) + newStock).toFixed(4));
-    const now = new Date().toISOString();
-
-    let financeEventId = '';
-    if (totalPayment > 0) {
-      const storageLabelMap: Record<MoneyStorageId, string> = {
-        WARUNG: 'Kas Warung',
-        IKAN: 'Kas Ikan',
-        BUAH: 'Kas Buah',
-        UANG_DIGITAL: 'Kas Digital'
-      };
-      const storageLabel = storageLabelMap[selectedStorage] || selectedStorage;
-
-      const event = await FinanceService.recordLedgerEntry({
-        amount: totalPayment,
-        storageId: selectedStorage,
-        direction: 'OUT',
-        referenceId: params.itemId,
-        referenceType: 'PURCHASE',
-        description: `Setoran Barang Titipan: ${item.name} (${soldQty} terjual @ Rp${item.costPrice.toLocaleString('id-ID')}) [${storageLabel}]`,
-        userId: actor.userId,
-        role: actor.role,
-        deviceId: params.deviceId,
-        timestamp: now
-      });
-      financeEventId = event.financeEventId;
-    }
-
-    const settlement: ConsignmentSettlement = {
-      id: uuidv4(),
-      itemId: params.itemId,
-      previousStock,
-      addedStock: newStock,
-      remainingStock,
-      soldQty,
-      totalPayment,
-      totalProfit,
-      financeEventId,
-      storageId: selectedStorage,
-      keepRemaining,
-      notes: params.notes ? params.notes.trim() : undefined,
-      userId: actor.userId,
-      timestamp: now
-    };
-
-    const updatedItem: ConsignmentItem = {
-      ...item,
-      currentStock: nextStock,
-      totalSold: Number(((item.totalSold || 0) + rackDelta).toFixed(4)),
-      lastSettlementAt: now,
-      updatedAt: now
-    };
-
-    await cloudSetDoc('consignmentSettlements', settlement.id, settlement);
-    await cloudUpdateDoc('consignmentItems', params.itemId, updatedItem);
+    );
 
     await AuditEngine.log({
       userId: actor.userId,
@@ -286,11 +308,11 @@ export class ConsignmentService {
       deviceId: params.deviceId,
       action: 'PROCESS_CONSIGNMENT_SETTLEMENT',
       module: 'CONSIGNMENT',
-      referenceId: settlement.id,
+      referenceId: settlement!.id,
       after: settlement
     });
 
-    return settlement;
+    return settlement!;
   }
 
   static async updateItem(params: {

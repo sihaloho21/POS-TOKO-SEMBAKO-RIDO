@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { db } from '@/core/database';
 import { FinanceService } from '@/core/services/finance-service';
+import { ShiftService } from '@/core/services/shift-service';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useAuthStore } from '@/core/auth-store';
 import { useDeviceId } from '@/core/device-store';
@@ -92,7 +93,10 @@ export default function Finance() {
         description: entryDesc.trim() ? `${defaultLabel} • ${entryDesc.trim()}` : defaultLabel,
         userId: currentUser.userId,
         role: currentUser.role,
-        deviceId
+        deviceId,
+        // Attribute the manual entry to the shift open on this device (if
+        // any) so the shift's expectedCash reflects it.
+        shiftId: await ShiftService.getActiveShiftId(deviceId)
       });
 
       addToast(`${defaultLabel} sebesar Rp ${amt.toLocaleString()} berhasil dicatat!`, 'success');

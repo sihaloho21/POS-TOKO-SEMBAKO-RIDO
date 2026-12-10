@@ -1,4 +1,4 @@
-import { doc, getDoc, setDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, getDoc, setDoc, deleteDoc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { v4 as uuidv4 } from 'uuid';
 import { db as localDb } from './database';
 import { db as firestoreDb, auth, handleFirestoreError, OperationType } from '../firebase/config';
@@ -39,6 +39,15 @@ function stripUserSecrets(payload: Record<string, unknown>): Record<string, unkn
   void _password;
   return rest;
 }
+
+/**
+ * Batas operasi per Firestore writeBatch (Batch 2 Grup A).
+ * Kelompok yang melebihi batas ini dibagi deterministik per 500 item
+ * (urut queueId); tiap potongan commit sendiri. Atomisitas dijamin PER
+ * POTONGAN, bukan per kelompok utuh — penjualan normal berisi < 20
+ * dokumen, jadi pemotongan praktis tidak pernah terjadi.
+ */
+const FIRESTORE_BATCH_MAX_OPS = 500;
 
 export class SyncEngine {
   private static activeLock: Promise<any> | null = null;
@@ -185,8 +194,34 @@ export class SyncEngine {
         pendingItems.sort((a, b) => (a.queueId || 0) - (b.queueId || 0));
 
         let persistentFailures = 0;
+        const handledBatchIds = new Set<string>();
         for (const item of pendingItems) {
           if (epoch !== this.syncEpoch || !navigator.onLine) break;
+          if (item.batchId) {
+            if (handledBatchIds.has(item.batchId)) continue;
+            handledBatchIds.add(item.batchId);
+            // Muat SELURUH kelompok dari DB (bukan hanya yang jatuh tempo):
+            // bila ada anggota yang belum jatuh tempo retry-nya, tunda
+            // seluruh kelompok agar tidak terkirim sebagian.
+            const group = await localDb.syncQueue.where('batchId').equals(item.batchId).toArray();
+            const liveGroup = group
+              .filter((g) => g.status !== 'SYNCED' && g.status !== 'CONFLICT')
+              .sort((a, b) => (a.queueId || 0) - (b.queueId || 0));
+            if (liveGroup.length === 0) continue;
+            const nowIso = new Date().toISOString();
+            const notDue = liveGroup.some((g) => g.nextRetryAt && g.nextRetryAt > nowIso);
+            if (notDue) continue;
+            const ok = await this.syncBatch(liveGroup);
+            if (!ok) {
+              for (const g of liveGroup) {
+                const updated = await localDb.syncQueue.get(g.queueId!);
+                if (updated && updated.status === 'FAILED' && updated.retryCount >= 2) {
+                  persistentFailures++;
+                }
+              }
+            }
+            continue;
+          }
           const ok = await this.syncItem(item);
           if (!ok && item.retryCount >= 2) {
             persistentFailures++;
@@ -212,6 +247,157 @@ export class SyncEngine {
         console.error('Global Sync Error:', error);
       }
     });
+  }
+
+  /**
+   * Kirim satu kelompok antrean (satu batchId = satu penjualan) sebagai satu
+   * Firestore writeBatch (Batch 2 Grup A).
+   *
+   * Jaminan & batasan:
+   * - Commit sukses -> SEMUA item kelompok SYNCED; commit gagal -> SEMUA
+   *   item kelompok FAILED + backoff eksponensial yang sama. Tidak ada
+   *   SYNCED sebagian di dalam satu potongan batch.
+   * - Firestore membatasi 500 operasi per writeBatch: kelompok yang lebih
+   *   besar dibagi deterministik per 500 item (urut queueId) dan tiap
+   *   potongan commit sendiri. Atomisitas dijamin PER POTONGAN, bukan per
+   *   kelompok utuh. Penjualan normal berisi < 20 dokumen.
+   * - writeBatch tidak bisa menjalankan cek konflik versi per dokumen
+   *   (getDoc) seperti syncItem. Bila kelompok berisi DELETE, atau UPDATE
+   *   atas koleksi master yang butuh cek konflik, seluruh kelompok
+   *   di-fallback ke syncItem satu per satu. Batch penjualan hanya berisi
+   *   CREATE atas transactions/stockMovements/financeEvents/receivables/
+   *   receivablePayments, jadi fallback ini tidak terpicu di jalur normal.
+   * - Item tanpa batchId tidak masuk sini; tetap via syncItem.
+   */
+  private static async syncBatch(items: SyncQueueItem[]): Promise<boolean> {
+    const group = [...items].sort((a, b) => (a.queueId || 0) - (b.queueId || 0));
+    if (group.length === 0) return true;
+
+    const needsSingleSync = group.some((item) => {
+      if (item.action === 'DELETE') return true;
+      const collectionName = this.sanitizeCollectionName(item.entityType, String(item.entityId || ''));
+      return (
+        item.action === 'UPDATE' &&
+        Boolean(item.baseUpdatedAt) &&
+        CONFLICT_CHECK_COLLECTIONS.has(collectionName)
+      );
+    });
+    if (needsSingleSync) {
+      let allOk = true;
+      for (const item of group) {
+        const ok = await this.syncItem(item);
+        if (!ok) allOk = false;
+      }
+      return allOk;
+    }
+
+    let allOk = true;
+    for (let start = 0; start < group.length; start += FIRESTORE_BATCH_MAX_OPS) {
+      const chunk = group.slice(start, start + FIRESTORE_BATCH_MAX_OPS);
+      const ok = await this.syncBatchChunk(chunk);
+      if (!ok) allOk = false;
+    }
+    return allOk;
+  }
+
+  /** Satu potongan writeBatch (<= FIRESTORE_BATCH_MAX_OPS operasi). */
+  private static async syncBatchChunk(chunk: SyncQueueItem[]): Promise<boolean> {
+    const netStart = performance.now();
+    const queueWaitById = new Map<number, number>();
+    for (const item of chunk) {
+      queueWaitById.set(
+        item.queueId!,
+        item.createdAt ? Math.max(0, Date.now() - new Date(item.createdAt).getTime()) : 0
+      );
+    }
+
+    try {
+      // Paritas dengan syncItem: evaluasi konflik status toko untuk payload transaksi.
+      for (const item of chunk) {
+        const collectionName = this.sanitizeCollectionName(item.entityType, String(item.entityId || ''));
+        if (collectionName === 'transactions' && item.payload) {
+          await StoreStatusService.evaluateTransactionForConflict(item.payload);
+        }
+      }
+
+      for (const item of chunk) {
+        await localDb.syncQueue.update(item.queueId!, { status: 'SYNCING' });
+      }
+
+      const batch = writeBatch(firestoreDb);
+      for (const item of chunk) {
+        const idStr = String(item.entityId || '');
+        const collectionName = this.sanitizeCollectionName(item.entityType, idStr);
+        const docRef = doc(firestoreDb, collectionName, idStr);
+        const basePayload = item.payload && typeof item.payload === 'object' ? item.payload : {};
+        const sanitizedPayload = JSON.parse(
+          JSON.stringify(basePayload, (_, v) => (v === undefined ? null : v))
+        );
+        batch.set(
+          docRef,
+          { ...sanitizedPayload, syncStatus: 'SYNCED', serverTimestamp: serverTimestamp() },
+          { merge: true }
+        );
+      }
+
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, `batch:${chunk[0]?.batchId || 'unknown'}`);
+      }
+
+      const networkDurationMs = Math.round(performance.now() - netStart);
+      for (const item of chunk) {
+        const queueWaitLatencyMs = queueWaitById.get(item.queueId!) || 0;
+        await localDb.syncQueue.update(item.queueId!, {
+          status: 'SYNCED',
+          lastError: undefined,
+        });
+        PerformanceTracker.recordSyncMetric({
+          entityType: this.sanitizeCollectionName(item.entityType, String(item.entityId || '')),
+          entityId: String(item.entityId),
+          networkDurationMs,
+          queueWaitLatencyMs,
+          totalLatencyMs: queueWaitLatencyMs + networkDurationMs,
+          success: true,
+          timestamp: new Date().toISOString(),
+        });
+      }
+      return true;
+    } catch (error: any) {
+      const networkDurationMs = Math.round(performance.now() - netStart);
+      console.error(
+        `Sync batch failure for batch ${chunk[0]?.batchId} (${chunk.length} items):`,
+        error
+      );
+
+      // Seluruh potongan gagal bersama: tidak ada yang ditandai SYNCED.
+      // Backoff eksponensial sama seperti syncItem: 2^min(retry,5) menit.
+      for (const item of chunk) {
+        const queueWaitLatencyMs = queueWaitById.get(item.queueId!) || 0;
+        PerformanceTracker.recordSyncMetric({
+          entityType: item.entityType,
+          entityId: String(item.entityId),
+          networkDurationMs,
+          queueWaitLatencyMs,
+          totalLatencyMs: queueWaitLatencyMs + networkDurationMs,
+          success: false,
+          error: error?.message || 'Gagal mengirim batch ke cloud Firestore',
+          timestamp: new Date().toISOString(),
+        });
+
+        const retryCount = item.retryCount + 1;
+        const backoffMinutes = Math.pow(2, Math.min(retryCount, 5));
+        const nextRetryAt = addMinutes(new Date(), backoffMinutes).toISOString();
+        await localDb.syncQueue.update(item.queueId!, {
+          status: 'FAILED',
+          retryCount,
+          lastError: error?.message || 'Gagal sinkronisasi batch ke cloud',
+          nextRetryAt,
+        });
+      }
+      return false;
+    }
   }
 
   private static async syncItem(item: SyncQueueItem): Promise<boolean> {
@@ -426,8 +612,31 @@ export class SyncEngine {
         return summary;
       }
 
+      const handledBatchIds = new Set<string>();
       for (const item of items) {
         try {
+          if (item.batchId) {
+            if (handledBatchIds.has(item.batchId)) continue;
+            handledBatchIds.add(item.batchId);
+            // Dorongan manual berarti "kirim sekarang": seluruh kelompok
+            // dikirim walau ada anggota yang belum jatuh tempo retry-nya.
+            const group = (await localDb.syncQueue.where('batchId').equals(item.batchId).toArray())
+              .filter((g) => g.status !== 'SYNCED' && g.status !== 'CONFLICT')
+              .sort((a, b) => (a.queueId || 0) - (b.queueId || 0));
+            await this.syncBatch(group);
+            for (const member of group) {
+              const updated = await localDb.syncQueue.get(member.queueId!);
+              if (updated && updated.status === 'SYNCED') {
+                summary.success++;
+              } else {
+                summary.failed++;
+                if (updated?.lastError && !summary.errors.includes(updated.lastError)) {
+                  summary.errors.push(updated.lastError);
+                }
+              }
+            }
+            continue;
+          }
           const ok = await this.syncItem(item);
           const updated = await localDb.syncQueue.get(item.queueId!);
           if (ok && updated && updated.status === 'SYNCED') {
@@ -475,7 +684,15 @@ export class SyncEngine {
       await this.sanitizeSyncQueue();
       const item = await localDb.syncQueue.get(queueId);
       if (!item) return false;
-      await this.syncItem(item);
+      if (item.batchId) {
+        // Retry manual satu anggota batch = retry seluruh kelompoknya.
+        const group = (await localDb.syncQueue.where('batchId').equals(item.batchId).toArray())
+          .filter((g) => g.status !== 'SYNCED' && g.status !== 'CONFLICT')
+          .sort((a, b) => (a.queueId || 0) - (b.queueId || 0));
+        await this.syncBatch(group);
+      } else {
+        await this.syncItem(item);
+      }
       const updated = await localDb.syncQueue.get(queueId);
       return updated?.status === 'SYNCED';
     });
