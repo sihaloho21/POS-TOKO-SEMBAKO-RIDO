@@ -1191,6 +1191,10 @@ export class TransactionEngine {
     const timestamp = new Date().toISOString();
     const newStatus = params.actionType === 'VOID' ? 'VOIDED' : 'CANCELLED';
     const pendingMovementAudits: PendingMovementAudit[] = [];
+    // Jumlah poin yang benar-benar dikembalikan/dibalik di dalam
+    // transaksi ini — dipakai audit log pasca-commit.
+    let refundedRedeemedPoints = 0;
+    let earnedReversedPoints = 0;
 
     await db.transaction(
       'rw',
@@ -1208,6 +1212,38 @@ export class TransactionEngine {
         db.syncQueue,
       ],
       async () => {
+        // --- Hitung poin loyalti yang masih boleh dikembalikan/dibalik ---
+        // QuickRefund sebelumnya sudah mengembalikan sebagian poin tukar
+        // (dilacak kumulatif di transaction.loyaltyPointsRefunded) dan
+        // membalik sebagian poin earned (event REVERSAL merujuk ke nota
+        // RETURN-nya). Tanpa pengurangan ini, void penuh setelah retur
+        // sebagian akan mengembalikan/membalik poin yang sama dua kali.
+        // priorReturns dipakai juga di bawah untuk koreksi kas.
+        const priorReturns = await db.transactions
+          .filter((t) => t.type === 'RETURN' && t.originalTransactionId === params.transactionId)
+          .toArray();
+        const redeemedTotal = Math.floor(Number(transaction.loyaltyPointsRedeemed || 0));
+        const alreadyRefundedPoints = Math.floor(Number(transaction.loyaltyPointsRefunded || 0));
+        // Full void/return: kembalikan SEMUA sisa poin tukar yang belum
+        // pernah dikembalikan.
+        const pointsToRefundRedeemed = Math.max(0, redeemedTotal - alreadyRefundedPoints);
+        let priorEarnedReversed = 0;
+        if (priorReturns.length > 0) {
+          const priorReversalEvents = await db.loyaltyEvents
+            .where('referenceId')
+            .anyOf(priorReturns.map((t) => t.transactionId))
+            .filter((ev) => ev.type === 'REVERSAL')
+            .toArray();
+          priorEarnedReversed = priorReversalEvents.reduce(
+            (sum, ev) => sum + Math.abs(Number(ev.points || 0)),
+            0
+          );
+        }
+        const earnedToReverse = Math.max(
+          0,
+          Math.floor(Number(transaction.loyaltyPointsEarned || 0)) - priorEarnedReversed
+        );
+
         await cloudUpdateDoc('transactions', params.transactionId, {
           status: newStatus,
           serverTimestamp: timestamp,
@@ -1344,9 +1380,8 @@ export class TransactionEngine {
         }
 
         // Subtract any cash refunds already issued via prior QuickRefund RETURN transactions
-        const priorReturns = await db.transactions
-          .filter((t) => t.type === 'RETURN' && t.originalTransactionId === params.transactionId)
-          .toArray();
+        // (priorReturns sudah diambil di awal transaksi ini, dipakai juga
+        // untuk koreksi poin loyalti di atas).
         for (const pr of priorReturns) {
           const prOutEvents = await db.financeEvents
             .where('referenceId')
@@ -1380,13 +1415,39 @@ export class TransactionEngine {
           await cloudSetDoc('financeEvents', reverseFinance.financeEventId, reverseFinance);
         }
 
-        // Reverse Loyalty Points if earned
-        if (transaction.loyaltyPointsEarned > 0 && transaction.customerId) {
+        // Reverse Loyalty Points if earned — hanya sisa yang belum dibalik
+        // oleh QuickRefund sebelumnya (earnedToReverse sudah dikurangi
+        // priorEarnedReversed di awal transaksi ini).
+        if (earnedToReverse > 0 && transaction.customerId) {
           await LoyaltyEngine.recordReversalEvent(
             transaction.customerId,
-            transaction.loyaltyPointsEarned,
+            earnedToReverse,
             params.transactionId
           );
+          earnedReversedPoints = earnedToReverse;
+        }
+
+        // Kembalikan poin yang dulu ditukar (follow-up Batch 3: poin
+        // tukar hangus saat void/return). Full void/return: semua sisa
+        // poin tukar kembali ke saldo pelanggan. Atomik di dalam
+        // transaksi Dexie yang sama via refundRedeemedPointsInTx —
+        // bila void gagal, poin tidak berubah. Counter kumulatif
+        // loyaltyPointsRefunded diperbarui agar retur berikutnya
+        // (bila ada) tidak mengembalikan poin yang sama dua kali.
+        if (pointsToRefundRedeemed > 0 && transaction.customerId) {
+          refundedRedeemedPoints = await LoyaltyEngine.refundRedeemedPointsInTx({
+            customerId: transaction.customerId,
+            points: pointsToRefundRedeemed,
+            transactionId: params.transactionId,
+            returnTransactionId: params.transactionId,
+            receiptNumber: transaction.receiptNumber,
+            timestamp,
+          });
+          if (refundedRedeemedPoints > 0) {
+            await cloudUpdateDoc('transactions', params.transactionId, {
+              loyaltyPointsRefunded: alreadyRefundedPoints + refundedRedeemedPoints,
+            });
+          }
         }
       }
     );
@@ -1424,6 +1485,28 @@ export class TransactionEngine {
       reason: params.reason,
       after: { ...transaction, status: newStatus },
     });
+
+    // Audit pengembalian poin tukar (ditulis setelah commit; pengembalian
+    // poin sendiri sudah terjadi atomik di dalam transaksi di atas).
+    if (refundedRedeemedPoints > 0 && transaction.customerId) {
+      await AuditEngine.log({
+        userId: actor.userId,
+        role: actor.role,
+        deviceId: transaction.deviceId,
+        action: 'LOYALTY_POINTS_REFUNDED',
+        module: 'CUSTOMERS',
+        referenceId: params.transactionId,
+        after: {
+          customerId: transaction.customerId,
+          loyaltyPointsRefunded: refundedRedeemedPoints,
+          loyaltyPointsRefundedCumulative:
+            Math.floor(Number(transaction.loyaltyPointsRefunded || 0)) + refundedRedeemedPoints,
+          loyaltyPointsRedeemed: transaction.loyaltyPointsRedeemed || 0,
+          loyaltyPointsEarnedReversed: earnedReversedPoints,
+          receiptNumber: transaction.receiptNumber,
+        },
+      });
+    }
   }
 
   static async voidTransaction(
@@ -1569,6 +1652,13 @@ export class TransactionEngine {
     const returnTxId = uuidv4();
     const shortCode = Date.now().toString().slice(-4);
     const returnReceiptNumber = `RET-${originalTx.receiptNumber.replace(/^INV-/, '')}-${shortCode}`;
+
+    // Poin tukar yang sudah dikembalikan oleh retur sebelumnya (kumulatif
+    // di originalTx.loyaltyPointsRefunded) dan jumlah poin tukar yang
+    // dikembalikan oleh retur ini — dipakai update kumulatif di langkah 5
+    // dan audit log pasca-commit.
+    const alreadyRefundedRedeemedPoints = Math.floor(Number(originalTx.loyaltyPointsRefunded || 0));
+    let refundedRedeemedPoints = 0;
 
     const activeShift = await db.shifts
       .filter((s) => s.status === 'OPEN' && s.userId === actor.userId)
@@ -1774,10 +1864,40 @@ export class TransactionEngine {
           await cloudSetDoc('financeEvents', refundFinance.financeEventId, refundFinance);
         }
 
+        // Refund ini melunasi transaksi bila kumulatif uang yang sudah
+        // dikembalikan (nota retur sebelumnya + refund ini) mencapai
+        // total transaksi asal. Dipakai juga di langkah 3b: pada refund
+        // pelunasan, semua sisa poin (tukar maupun earned) dikembalikan
+        // agar tidak ada sisa pembulatan yang hangus.
+        const isCumulativeFullRefund =
+          priorReturnedAmount + params.refundAmount >= Number(originalTx.total || 0) - 1;
+
         // 3. Proportional Loyalty Reversal
         if (originalTx.loyaltyPointsEarned > 0 && originalTx.customerId) {
           const ratio = Math.min(1, params.refundAmount / Math.max(1, originalTx.total));
-          const pointsToReverse = Math.round(originalTx.loyaltyPointsEarned * ratio);
+          // Cap kumulatif: retur kedua/ketiga tidak boleh membalik earned
+          // melebihi yang pernah diperoleh (pembulatan Math.round di tiap
+          // retur bisa menjumlah melebihi earned). Sisa yang belum dibalik
+          // dihitung dari event REVERSAL retur sebelumnya.
+          let priorEarnedReversed = 0;
+          if (pastReturns.length > 0) {
+            const priorReversalEvents = await db.loyaltyEvents
+              .where('referenceId')
+              .anyOf(pastReturns.map((t) => t.transactionId))
+              .filter((ev) => ev.type === 'REVERSAL')
+              .toArray();
+            priorEarnedReversed = priorReversalEvents.reduce(
+              (sum, ev) => sum + Math.abs(Number(ev.points || 0)),
+              0
+            );
+          }
+          const earnedRemaining = Math.max(
+            0,
+            Math.floor(Number(originalTx.loyaltyPointsEarned)) - priorEarnedReversed
+          );
+          const pointsToReverse = isCumulativeFullRefund
+            ? earnedRemaining
+            : Math.min(earnedRemaining, Math.round(originalTx.loyaltyPointsEarned * ratio));
           if (pointsToReverse > 0) {
             await LoyaltyEngine.recordReversalEvent(
               originalTx.customerId,
@@ -1787,15 +1907,54 @@ export class TransactionEngine {
           }
         }
 
+        // 3b. Pengembalian poin yang ditukar (follow-up Batch 3: poin
+        // tukar hangus saat retur sebagian).
+        // Rumus proporsional: refundAmount / total transaksi asal —
+        // SAMA dengan rasio pembalikan earned di atas, karena yang
+        // dikembalikan adalah uang yang benar-benar keluar
+        // (params.refundAmount), bukan subtotal item retur (returnTotal
+        // bisa selisih pembulatan per item). floor agar tidak pernah
+        // mengembalikan poin lebih dari nilai uangnya; bila refund ini
+        // melunasi transaksi, kembalikan SEMUA sisa poin agar tidak ada
+        // sisa pembulatan yang hangus. Total kumulatif dibatasi
+        // loyaltyPointsRedeemed asli via remainingRedeemed.
+        if (Number(originalTx.loyaltyPointsRedeemed || 0) > 0 && originalTx.customerId) {
+          const remainingRedeemed = Math.max(
+            0,
+            Math.floor(Number(originalTx.loyaltyPointsRedeemed)) - alreadyRefundedRedeemedPoints
+          );
+          const ratio = Math.min(1, params.refundAmount / Math.max(1, originalTx.total));
+          let pointsToRefund = isCumulativeFullRefund
+            ? remainingRedeemed
+            : Math.floor(Number(originalTx.loyaltyPointsRedeemed) * ratio);
+          pointsToRefund = Math.max(0, Math.min(remainingRedeemed, pointsToRefund));
+          if (pointsToRefund > 0) {
+            refundedRedeemedPoints = await LoyaltyEngine.refundRedeemedPointsInTx({
+              customerId: originalTx.customerId,
+              points: pointsToRefund,
+              transactionId: originalTx.transactionId,
+              returnTransactionId: returnTxId,
+              receiptNumber: originalTx.receiptNumber,
+              timestamp,
+            });
+          }
+        }
+
         // 4. Persist Return Transaction
         await cloudSetDoc('transactions', returnTxId, returnTx);
 
         // 5. Update Original Transaction cumulatively
-        const isCumulativeFullRefund = priorReturnedAmount + params.refundAmount >= originalTx.total - 1;
+        // (isCumulativeFullRefund sudah dihitung sebelum langkah 3.)
         const updateOriginal: Partial<Transaction> = {
           voidReason: `Ada pengembalian dana: ${returnReceiptNumber} (${params.reason})`,
           voidActionType: 'REFUND',
           approvalStatus: 'APPROVED',
+          // Counter kumulatif poin tukar yang dikembalikan — retur
+          // berikutnya membaca field ini agar tidak mengembalikan poin
+          // yang sama dua kali.
+          ...(refundedRedeemedPoints > 0
+            ? { loyaltyPointsRefunded: alreadyRefundedRedeemedPoints + refundedRedeemedPoints }
+            : {}),
         };
         if (isCumulativeFullRefund) {
           updateOriginal.status = 'VOIDED';
@@ -1837,6 +1996,28 @@ export class TransactionEngine {
       reason: `${params.reason} (Otorisasi: ${params.authorizedBy})`,
       after: returnTx,
     });
+
+    // Audit pengembalian poin tukar (ditulis setelah commit; pengembalian
+    // poin sendiri sudah terjadi atomik di dalam transaksi di atas).
+    if (refundedRedeemedPoints > 0 && originalTx.customerId) {
+      await AuditEngine.log({
+        userId: actor.userId,
+        role: actor.role,
+        deviceId: originalTx.deviceId,
+        action: 'LOYALTY_POINTS_REFUNDED',
+        module: 'CUSTOMERS',
+        referenceId: returnTxId,
+        after: {
+          customerId: originalTx.customerId,
+          originalTransactionId: originalTx.transactionId,
+          loyaltyPointsRefunded: refundedRedeemedPoints,
+          loyaltyPointsRefundedCumulative:
+            alreadyRefundedRedeemedPoints + refundedRedeemedPoints,
+          loyaltyPointsRedeemed: originalTx.loyaltyPointsRedeemed || 0,
+          receiptNumber: originalTx.receiptNumber,
+        },
+      });
+    }
 
     PerformanceTracker.recordTransactionMetric({
       transactionId: returnTxId,
