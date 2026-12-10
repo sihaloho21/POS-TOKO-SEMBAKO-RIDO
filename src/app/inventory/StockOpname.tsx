@@ -33,8 +33,6 @@ export default function StockOpname() {
   const [search, setSearch] = useState('');
   const [filterType, setFilterType] = useState<'ALL' | 'FRUIT' | 'FISH' | 'SEMBAKO'>('ALL');
   const [isFinalizeModalOpen, setIsFinalizeModalOpen] = useState(false);
-  const [ownerPin, setOwnerPin] = useState('');
-  const [pinError, setPinError] = useState('');
   const [isFinalizing, setIsFinalizing] = useState(false);
   const [isScannerOpen, setIsScannerOpen] = useState(false);
 
@@ -94,28 +92,19 @@ export default function StockOpname() {
 
   const handleFinalize = () => {
     if (!activeOpname || !currentUser) return;
-    setOwnerPin('');
-    setPinError('');
     setIsFinalizeModalOpen(true);
   };
 
   const handleConfirmFinalize = async () => {
     if (!activeOpname || !currentUser) return;
-
-    let authorizedOwnerId = currentUser.userId;
     if (currentUser.role !== 'OWNER') {
-      try {
-        const ownerUser = await useAuthStore.getState().verifyRolePin(['OWNER'], ownerPin.trim(), 'stock_opname');
-        authorizedOwnerId = ownerUser.userId;
-      } catch (err: any) {
-        setPinError(err?.message || 'PIN Owner salah! Otorisasi finalisasi opname ditolak.');
-        return;
-      }
+      addToast('Finalisasi Stock Opname hanya dapat dilakukan oleh akun Google Owner.', 'error');
+      return;
     }
 
     setIsFinalizing(true);
     try {
-      await StockOpnameService.finalizeOpname(activeOpname.opnameId, currentUser.userId, deviceId, authorizedOwnerId);
+      await StockOpnameService.finalizeOpname(activeOpname.opnameId, currentUser.userId, deviceId, currentUser.userId);
       addToast('Stock Opname berhasil difinalisasi dan saldo stok diperbarui!', 'success');
       setIsFinalizeModalOpen(false);
       setIsCreating(false);
@@ -391,24 +380,13 @@ export default function StockOpname() {
             </p>
 
             {currentUser?.role !== 'OWNER' && (
-              <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl mb-4 space-y-2">
-                <label className="text-[10px] font-black uppercase tracking-wider text-amber-800 block text-center">
-                  Masukkan PIN Owner untuk Otorisasi
-                </label>
-                <input
-                  type="password"
-                  maxLength={6}
-                  placeholder="6 Digit PIN Owner"
-                  value={ownerPin ?? ''}
-                  onChange={(e) => {
-                    setOwnerPin(e.target.value);
-                    setPinError('');
-                  }}
-                  className="w-full p-2.5 bg-white border border-amber-300 rounded-xl text-center font-black text-lg tracking-widest outline-none focus:ring-2 focus:ring-amber-500"
-                />
-                {pinError && (
-                  <p className="text-[11px] font-bold text-rose-600 text-center">{pinError}</p>
-                )}
+              <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl mb-4 space-y-1">
+                <p className="text-[11px] font-black uppercase tracking-wider text-amber-800">
+                  Khusus Akun Google Owner
+                </p>
+                <p className="text-xs text-amber-800 leading-relaxed">
+                  Simpan hitungan ini sebagai Draft terlebih dahulu, lalu minta Pemilik masuk dengan akun Google Owner untuk memfinalisasi penyesuaian stok.
+                </p>
               </div>
             )}
 
@@ -423,7 +401,7 @@ export default function StockOpname() {
               <button
                 type="button"
                 onClick={handleConfirmFinalize}
-                disabled={isFinalizing || (currentUser?.role !== 'OWNER' && !ownerPin.trim())}
+                disabled={isFinalizing || currentUser?.role !== 'OWNER'}
                 className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-emerald-200 disabled:opacity-50"
               >
                 {isFinalizing ? 'Memproses...' : 'Konfirmasi Finalisasi'}

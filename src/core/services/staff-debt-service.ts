@@ -4,7 +4,6 @@ import { db } from '../database';
 import { cloudSetDoc, cloudUpdateDoc } from '../firestore-realtime';
 import type { Receivable, Customer, FinanceEvent, User, CashierShift, ReceivablePayment, MoneyStorageId } from '../types';
 import { AuditEngine } from '../audit-engine';
-import { useAuthStore } from '../auth-store';
 import { assertOwnerSession } from '../utils/security-guard';
 import { FinanceService } from './finance-service';
 import { getLocalDateString, isFutureLocalDate } from '../utils/date-helper';
@@ -17,7 +16,6 @@ export interface CreateStaffKasbonParams {
   dueDate: string;
   notes: string;
   ownerUserId: string;
-  ownerPin: string;
   moneyStorageId?: MoneyStorageId;
   deviceId?: string;
 }
@@ -38,16 +36,6 @@ export interface StaffDebtItem {
 
 export class StaffDebtService {
   /**
-   * Verifies Owner PIN using salted/hashed verification via auth store (with lockout protection).
-   */
-  static async verifyOwnerPin(pin: string): Promise<User> {
-    if (!pin || !pin.trim()) {
-      throw new Error('PIN Owner wajib diisi.');
-    }
-    return useAuthStore.getState().verifyRolePin(['OWNER'], pin.trim(), 'staff_kasbon');
-  }
-
-  /**
    * Formally creates or records a Kasbon (Cash Advance / Staff Debt)
    * assigned to a specific cashier account.
    */
@@ -59,7 +47,7 @@ export class StaffDebtService {
       params.ownerUserId,
       'Akses ditolak: Hanya Owner yang berwenang mencatat kasbon karyawan.'
     );
-    const owner = await this.verifyOwnerPin(params.ownerPin);
+    const owner = actor;
 
     const cashierUser = await db.users.get(params.cashierUserId);
     if (!cashierUser) {
@@ -364,7 +352,6 @@ export class StaffDebtService {
     paymentDate?: string;
     notes?: string;
     ownerUserId: string;
-    ownerPin: string;
     deviceId?: string;
   }): Promise<{
     payment: ReceivablePayment;
@@ -375,7 +362,6 @@ export class StaffDebtService {
       params.ownerUserId,
       'Akses ditolak: Hanya Owner yang berwenang memproses pelunasan/potong kasbon kasir.'
     );
-    await this.verifyOwnerPin(params.ownerPin);
 
     if (!params.amount || !Number.isFinite(params.amount) || params.amount <= 0) {
       throw new Error('Nominal pembayaran / cicilan harus lebih dari Rp 0.');

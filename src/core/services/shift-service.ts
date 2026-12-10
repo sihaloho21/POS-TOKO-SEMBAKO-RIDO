@@ -5,7 +5,6 @@ import { AuditEngine } from '../audit-engine';
 import { StoreStatusService } from './store-status-service';
 import { DiscrepancyNotificationService } from './discrepancy-notification-service';
 import { cloudSetDoc, cloudUpdateDoc } from '../firestore-realtime';
-import { useAuthStore } from '../auth-store';
 import { assertOwnerSession, assertSessionRole } from '../utils/security-guard';
 import { getLocalDateString } from '../utils/date-helper';
 
@@ -324,7 +323,7 @@ export class ShiftService {
    * Enforces:
    * - active session role validation
    * - discrepancy reason required
-   * - owner hashed PIN approval required if discrepancy exceeds threshold
+   * - discrepancies exceeding threshold entered by Kasir are routed to Owner audit queue (PENDING)
    * - generates reconciliation/adjustment event without directly modifying the transactions ledger
    */
   static async clockOut(params: {
@@ -333,7 +332,6 @@ export class ShiftService {
     actualCash: number;
     transactionCount?: number;
     discrepancyReason?: string;
-    ownerPinApproval?: string;
     approvedByOwner?: string;
     endNotes?: string;
     notes?: string;
@@ -373,19 +371,11 @@ export class ShiftService {
       }
 
       const threshold = await StoreStatusService.getDiscrepancyThreshold();
-      if (Math.abs(discrepancy) > threshold) {
-        if (actor.role === 'OWNER') {
-          approvedByOwner = actor.name;
-        } else {
-          if (!params.ownerPinApproval || !params.ownerPinApproval.trim()) {
-            throw new Error(`APPROVAL_REQUIRED: Selisih kas (Rp ${Math.abs(discrepancy).toLocaleString()}) melebihi toleransi (Rp ${threshold.toLocaleString()}). Memerlukan PIN Owner untuk persetujuan.`);
-          }
-
-          const ownerUser = await useAuthStore
-            .getState()
-            .verifyRolePin(['OWNER'], params.ownerPinApproval.trim(), 'shift_clockout');
-          approvedByOwner = ownerUser.name;
-        }
+      if (actor.role === 'OWNER') {
+        approvedByOwner = actor.name;
+      } else if (Math.abs(discrepancy) <= threshold) {
+        // Selisih masih di bawah toleransi operasional; tetap tercatat untuk audit
+        approvedByOwner = undefined;
       }
     }
 
@@ -633,7 +623,6 @@ export class ShiftService {
   static async resolveDiscrepancyToStaffReceivable(params: {
     shiftId: string;
     ownerUserId: string;
-    ownerPin: string;
     dueDate?: string;
     notes?: string;
   }): Promise<{ shift: CashierShift; receivable: Receivable }> {
@@ -641,13 +630,7 @@ export class ShiftService {
       params.ownerUserId,
       'Akses ditolak: Hanya Owner yang berwenang membebankan selisih kas ke kasir.'
     );
-
-    if (!params.ownerPin || !params.ownerPin.trim()) {
-      throw new Error('PIN Owner wajib diisi untuk otorisasi.');
-    }
-    const ownerUser = await useAuthStore
-      .getState()
-      .verifyRolePin(['OWNER'], params.ownerPin.trim(), 'shift_resolve_cashier');
+    const ownerUser = actor;
 
     const shift = await db.shifts.get(params.shiftId);
     if (!shift) throw new Error('Shift tidak ditemukan.');
@@ -780,20 +763,13 @@ export class ShiftService {
   static async resolveDiscrepancyToStoreExpense(params: {
     shiftId: string;
     ownerUserId: string;
-    ownerPin: string;
     notes?: string;
   }): Promise<CashierShift> {
     const actor = await assertOwnerSession(
       params.ownerUserId,
       'Akses ditolak: Hanya Owner yang berwenang menyetujui selisih sebagai beban toko.'
     );
-
-    if (!params.ownerPin || !params.ownerPin.trim()) {
-      throw new Error('PIN Owner wajib diisi untuk otorisasi.');
-    }
-    const ownerUser = await useAuthStore
-      .getState()
-      .verifyRolePin(['OWNER'], params.ownerPin.trim(), 'shift_resolve_expense');
+    const ownerUser = actor;
 
     const shift = await db.shifts.get(params.shiftId);
     if (!shift) throw new Error('Shift tidak ditemukan.');

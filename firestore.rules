@@ -85,9 +85,9 @@ service cloud.firestore {
         && data.role in ['OWNER', 'KASIR']
         && data.status in ['ACTIVE', 'INACTIVE']
         && (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 256))
-        // pinHash TIDAK BOLEH tersimpan di Firestore. PIN hash hanya hidup di
-        // Dexie perangkat (login lokal). Dokumen users yang membawa pinHash
-        // ditolak agar kebocoran dari client lama tidak bisa masuk lagi.
+        && (!('invitedFromId' in data) || data.invitedFromId == null || isValidId(data.invitedFromId))
+        // pinHash TIDAK BOLEH tersimpan di Firestore. Akses aplikasi hanya
+        // melalui login Google (tanpa PIN). Dokumen yang membawa pinHash ditolak.
         && (!('pinHash' in data) || data.pinHash == null);
     }
 
@@ -391,7 +391,14 @@ service cloud.firestore {
 
     // 1. USERS
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwner() || (isSignedIn() && request.auth.uid == userId));
+      allow get: if isValidId(userId)
+        && (isOwner()
+            || (isVerifiedEmail() && request.auth.uid == userId)
+            || (isVerifiedEmail()
+                && userId.matches('^invite_[a-f0-9]{64}$')
+                && resource != null
+                && 'email' in existing()
+                && existing().email == request.auth.token.email.lower()));
       allow list: if isOwner();
       allow create: if isValidId(userId)
         && isValidUser(incoming())
@@ -407,15 +414,30 @@ service cloud.firestore {
                 && incoming().role == 'OWNER'
                 && incoming().status == 'ACTIVE'
                 && 'email' in incoming()
-                && incoming().email == request.auth.token.email.lower()));
+                && incoming().email == request.auth.token.email.lower())
+            // Undangan staf resmi yang dibuat Owner di users/invite_<sha256(email)>:
+            || (isVerifiedEmail()
+                && userId == request.auth.uid
+                && incoming().userId == request.auth.uid
+                && incoming().status == 'ACTIVE'
+                && 'email' in incoming()
+                && incoming().email == request.auth.token.email.lower()
+                && 'invitedFromId' in incoming()
+                && incoming().invitedFromId is string
+                && incoming().invitedFromId.matches('^invite_[a-f0-9]{64}$')
+                && exists(/databases/$(database)/documents/users/$(incoming().invitedFromId))
+                && get(/databases/$(database)/documents/users/$(incoming().invitedFromId)).data.status == 'ACTIVE'
+                && get(/databases/$(database)/documents/users/$(incoming().invitedFromId)).data.email == request.auth.token.email.lower()
+                && incoming().role == get(/databases/$(database)/documents/users/$(incoming().invitedFromId)).data.role));
       allow update: if isValidId(userId)
         && isValidUser(incoming())
         && (!('userId' in existing()) || incoming().userId == existing().userId)
         && (isOwner()
-            || (isSignedIn()
+            || (isVerifiedEmail()
                 && request.auth.uid == userId
                 && incoming().role == existing().role
-                && incoming().status == existing().status));
+                && incoming().status == existing().status
+                && (!('email' in incoming()) || incoming().email == request.auth.token.email.lower())));
       allow delete: if isValidId(userId) && isOwner() && userId != request.auth.uid;
     }
 

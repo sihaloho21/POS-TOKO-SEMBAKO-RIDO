@@ -362,7 +362,7 @@ export default function DashboardLayout({
           </div>
           <button
             type="button"
-            onClick={logout}
+            onClick={() => logout().catch((err) => console.warn('Logout warning:', err))}
             className="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-rose-700 hover:bg-rose-50 transition-all text-sm font-bold cursor-pointer"
           >
             <LogOut size={18} />
@@ -484,15 +484,14 @@ export default function DashboardLayout({
           </div>
         </header>
 
-        {/* Mode Lokal — jujur soal status cloud (bukan "internet putus") */}
+        {/* Banner status Cloud jika koneksi Google Cloud belum aktif */}
         {isLocalOnlyMode && (
           <div className="bg-slate-100 border-b border-slate-300 text-slate-800 px-3 sm:px-5 py-1.5 text-[11px] font-medium flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <AlertCircle size={14} className="text-slate-600 shrink-0" />
               <span className="truncate sm:whitespace-normal">
-                <strong>Mode Lokal — data cloud tidak tersedia.</strong>{' '}
-                Login PIN saja tidak menghubungkan Cloud. Sinkronisasi, data cloud, dan HPP
-                cloud tidak aktif; transaksi kasir tetap berjalan offline di perangkat ini.
+                <strong>Sesi Cloud perlu disambungkan ulang.</strong>{' '}
+                Hubungkan ulang akun Google Anda untuk melanjutkan sinkronisasi database cloud.
               </span>
             </div>
             <button
@@ -605,7 +604,7 @@ export default function DashboardLayout({
               <div className="pt-4 mt-3 border-t border-slate-100">
                 <button
                   type="button"
-                  onClick={logout}
+                  onClick={() => logout().catch((err) => console.warn('Logout warning:', err))}
                   className="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-rose-700 hover:bg-rose-50 transition-all text-sm font-bold cursor-pointer"
                 >
                   <LogOut size={18} />

@@ -61,7 +61,7 @@ const DEFAULT_SETTINGS: ReceiptSettingsType = {
 
 export default function ReceiptSettings() {
   const { addToast } = useToastStore();
-  const { currentUser, verifyRolePin } = useAuthStore();
+  const { currentUser } = useAuthStore();
   const { firebaseUser, isCloudConnected } = useCloudAuthStore();
   const deviceId = useDeviceId();
   const [formData, setFormData] = useState<ReceiptSettingsType>(DEFAULT_SETTINGS);
@@ -76,7 +76,6 @@ export default function ReceiptSettings() {
   const [guideInitialStep, setGuideInitialStep] = useState(1);
   const [isGlobalResetModalOpen, setIsGlobalResetModalOpen] = useState(false);
   const [resetConfirmWord, setResetConfirmWord] = useState('');
-  const [globalResetOwnerPin, setGlobalResetOwnerPin] = useState('');
   const [globalResetBackupDone, setGlobalResetBackupDone] = useState(false);
   const [isGlobalResetting, setIsGlobalResetting] = useState(false);
   const [resetProgressText, setResetProgressText] = useState('');
@@ -91,7 +90,6 @@ export default function ReceiptSettings() {
   const [isLedgerResetModalOpen, setIsLedgerResetModalOpen] = useState(false);
   const [ledgerResetBackupDone, setLedgerResetBackupDone] = useState(false);
   const [ledgerResetConfirmWord, setLedgerResetConfirmWord] = useState('');
-  const [ledgerResetOwnerPin, setLedgerResetOwnerPin] = useState('');
   const [isResettingLedger, setIsResettingLedger] = useState(false);
 
   const isOwner = currentUser?.role === 'OWNER';
@@ -169,15 +167,9 @@ export default function ReceiptSettings() {
       addToast('Ketik kata "RESET" dengan tepat untuk konfirmasi.', 'warning');
       return;
     }
-    if (!/^\d{6}$/.test(globalResetOwnerPin.trim())) {
-      addToast('Masukkan PIN Owner 6 digit untuk otorisasi reset sistem.', 'warning');
-      return;
-    }
     setIsGlobalResetting(true);
-    setResetProgressText('Memverifikasi PIN Owner...');
+    setResetProgressText('Memulai pembersihan data sistem & database...');
     try {
-      await verifyRolePin(['OWNER'], globalResetOwnerPin.trim(), 'factory_reset');
-      setResetProgressText('Memulai pembersihan data sistem & database...');
       const result = await DataResetService.resetAllExceptInventoryAndPayroll(
         currentUser.userId,
         currentUser.role,
@@ -187,7 +179,6 @@ export default function ReceiptSettings() {
       addToast(result.message, 'success');
       setIsGlobalResetModalOpen(false);
       setResetConfirmWord('');
-      setGlobalResetOwnerPin('');
       setGlobalResetBackupDone(false);
       setTimeout(() => window.location.reload(), 1500);
     } catch (err: any) {
@@ -247,13 +238,8 @@ export default function ReceiptSettings() {
       addToast('Ketik "RESET KAS" dengan tepat untuk konfirmasi.', 'warning');
       return;
     }
-    if (!/^\d{6}$/.test(ledgerResetOwnerPin.trim())) {
-      addToast('Masukkan PIN Pemilik 6 digit untuk otorisasi.', 'warning');
-      return;
-    }
     setIsResettingLedger(true);
     try {
-      await verifyRolePin(['OWNER'], ledgerResetOwnerPin.trim(), 'reset_finance_ledger');
       const res = await DataResetService.resetFinanceLedger(
         currentUser.userId,
         currentUser.role,
@@ -263,7 +249,6 @@ export default function ReceiptSettings() {
       setIsLedgerResetModalOpen(false);
       setLedgerResetBackupDone(false);
       setLedgerResetConfirmWord('');
-      setLedgerResetOwnerPin('');
     } catch (err: any) {
       addToast(err?.message || 'Gagal mengosongkan buku kas.', 'error');
     } finally {
@@ -734,13 +719,12 @@ export default function ReceiptSettings() {
                       onClick={() => {
                         setLedgerResetBackupDone(false);
                         setLedgerResetConfirmWord('');
-                        setLedgerResetOwnerPin('');
                         setIsLedgerResetModalOpen(true);
                       }}
                       className="w-full flex items-center justify-center gap-2 px-5 py-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-sm cursor-pointer"
                     >
                       <RotateCcw size={15} />
-                      <span>Kosongkan Buku Kas ke Rp 0 (Wajib Backup &amp; PIN)</span>
+                      <span>Kosongkan Buku Kas ke Rp 0 (Wajib Backup)</span>
                     </button>
                   </div>
 
@@ -786,7 +770,6 @@ export default function ReceiptSettings() {
                       type="button"
                       onClick={() => {
                         setResetConfirmWord('');
-                        setGlobalResetOwnerPin('');
                         setGlobalResetBackupDone(false);
                         setIsGlobalResetModalOpen(true);
                       }}
@@ -946,22 +929,6 @@ export default function ReceiptSettings() {
                 />
               </div>
 
-              <div>
-                <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">
-                  3. PIN Owner (6 Digit):
-                </label>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={6}
-                  value={globalResetOwnerPin}
-                  onChange={(e) => setGlobalResetOwnerPin(e.target.value.replace(/\D/g, ''))}
-                  disabled={isGlobalResetting}
-                  placeholder="••••••"
-                  className="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl font-black text-sm text-slate-900 tracking-[0.4em] outline-none focus:ring-2 focus:ring-rose-500"
-                />
-              </div>
-
               {resetProgressText && (
                 <p className="text-[11px] font-bold text-indigo-700 animate-pulse pt-1">
                   {resetProgressText}
@@ -976,7 +943,6 @@ export default function ReceiptSettings() {
                 onClick={() => {
                   setIsGlobalResetModalOpen(false);
                   setResetConfirmWord('');
-                  setGlobalResetOwnerPin('');
                   setGlobalResetBackupDone(false);
                 }}
                 className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-black text-xs uppercase tracking-widest transition-all disabled:opacity-50"
@@ -988,8 +954,7 @@ export default function ReceiptSettings() {
                 disabled={
                   isGlobalResetting ||
                   !globalResetBackupDone ||
-                  resetConfirmWord.trim().toUpperCase() !== 'RESET' ||
-                  !/^\d{6}$/.test(globalResetOwnerPin.trim())
+                  resetConfirmWord.trim().toUpperCase() !== 'RESET'
                 }
                 onClick={handleGlobalSelectiveReset}
                 className="flex-1 py-3 bg-rose-600 hover:bg-rose-500 disabled:bg-slate-300 text-white rounded-xl font-black text-xs uppercase tracking-widest transition-all shadow-lg shadow-rose-200 flex items-center justify-center gap-2 cursor-pointer"
@@ -1076,21 +1041,6 @@ export default function ReceiptSettings() {
                 />
               </div>
 
-              <div>
-                <label className="block text-[10px] font-black text-slate-600 uppercase tracking-widest mb-1">
-                  3. PIN Pemilik (6 Digit):
-                </label>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={6}
-                  value={ledgerResetOwnerPin}
-                  onChange={(e) => setLedgerResetOwnerPin(e.target.value.replace(/\D/g, ''))}
-                  disabled={isResettingLedger}
-                  placeholder="••••••"
-                  className="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl font-black text-sm text-slate-900 tracking-[0.4em] outline-none focus:ring-2 focus:ring-amber-500"
-                />
-              </div>
             </div>
 
             <div className="flex gap-3 pt-1">
@@ -1101,7 +1051,6 @@ export default function ReceiptSettings() {
                   setIsLedgerResetModalOpen(false);
                   setLedgerResetBackupDone(false);
                   setLedgerResetConfirmWord('');
-                  setLedgerResetOwnerPin('');
                 }}
                 className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-black text-xs uppercase tracking-widest transition-all disabled:opacity-50 cursor-pointer"
               >
@@ -1112,8 +1061,7 @@ export default function ReceiptSettings() {
                 disabled={
                   isResettingLedger ||
                   !ledgerResetBackupDone ||
-                  ledgerResetConfirmWord.trim().toUpperCase() !== 'RESET KAS' ||
-                  !/^\d{6}$/.test(ledgerResetOwnerPin.trim())
+                  ledgerResetConfirmWord.trim().toUpperCase() !== 'RESET KAS'
                 }
                 onClick={handleResetFinanceLedger}
                 className="flex-1 py-3 bg-amber-600 hover:bg-amber-700 disabled:bg-slate-300 text-white rounded-xl font-black text-xs uppercase tracking-widest transition-all shadow-lg flex items-center justify-center gap-2 cursor-pointer"

@@ -63,12 +63,6 @@ export function QuickRefundModal({
   const [refundPaymentMethod, setRefundPaymentMethod] = useState<string>('TUNAI');
   const [refundStorageId, setRefundStorageId] = useState<MoneyStorageId>('WARUNG');
 
-  // PIN Authorization for Cashier/Staff
-  const [supervisorPin, setSupervisorPin] = useState<string>('');
-  const [isPinVerified, setIsPinVerified] = useState<boolean>(false);
-  const [verifiedAuthorizerName, setVerifiedAuthorizerName] = useState<string>('');
-  const [pinError, setPinError] = useState<string>('');
-
   // Execution state
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string>('');
@@ -147,10 +141,6 @@ export function QuickRefundModal({
         setReasonCategory('Barang Rusak / Cacat');
         setCustomReason('');
         setNotes('');
-        setSupervisorPin('');
-        setIsPinVerified(isDirectlyAuthorized);
-        setVerifiedAuthorizerName(isDirectlyAuthorized ? (currentUser?.name || 'Owner') : '');
-        setPinError('');
         setErrorMessage('');
         setCompletedReturnTx(null);
       };
@@ -213,27 +203,6 @@ export function QuickRefundModal({
     }));
   };
 
-  // Verify supervisor PIN
-  const handleVerifyPin = async () => {
-    setPinError('');
-    const cleanPin = supervisorPin.trim();
-    if (!cleanPin) {
-      setPinError('Masukkan PIN 6-digit.');
-      return;
-    }
-
-    try {
-      const supervisor = await useAuthStore
-        .getState()
-        .verifyRolePin(['OWNER'], cleanPin, 'quick_refund');
-      setIsPinVerified(true);
-      setVerifiedAuthorizerName(`${supervisor.name} (${supervisor.role})`);
-      setPinError('');
-    } catch (err: any) {
-      setPinError(err?.message || 'PIN Otorisasi salah! Hanya Owner yang dapat menyetujui refund.');
-    }
-  };
-
   // Selected items calculation (proportional discount + remaining refundable cap)
   const selectedItems = returnItems.filter(i => i.selected);
   const selectedGrossRefund = selectedItems.reduce((acc, i) => acc + i.subtotal, 0);
@@ -254,8 +223,8 @@ export function QuickRefundModal({
       return;
     }
 
-    if (!isPinVerified && !isDirectlyAuthorized) {
-      setErrorMessage('Otorisasi Owner diperlukan sebelum memproses refund.');
+    if (!isDirectlyAuthorized) {
+      setErrorMessage('Quick Refund hanya dapat dilakukan menggunakan akun Google Owner.');
       return;
     }
 
@@ -263,9 +232,7 @@ export function QuickRefundModal({
       ? (customReason.trim() || 'Pengembalian barang')
       : reasonCategory + (customReason.trim() ? ` - ${customReason.trim()}` : '');
 
-    const authorizer = isDirectlyAuthorized 
-      ? `${currentUser?.name || 'Authorized'} (${currentUser?.role || 'STAFF'})`
-      : verifiedAuthorizerName;
+    const authorizer = `${currentUser?.name || 'Owner'} (${currentUser?.role || 'OWNER'})`;
 
     setIsSubmitting(true);
     setErrorMessage('');
@@ -700,14 +667,14 @@ export function QuickRefundModal({
               </div>
 
               {/* Staff Authorization Section */}
-              <div className="p-4 rounded-2xl border transition-all ${
-                isPinVerified
+              <div className={`p-4 rounded-2xl border transition-all ${
+                isDirectlyAuthorized
                   ? 'bg-emerald-50/60 border-emerald-200'
                   : 'bg-amber-50/60 border-amber-200'
-              }">
+              }`}>
                 <div className="flex items-center justify-between mb-2">
                   <div className="flex items-center gap-2">
-                    {isPinVerified ? (
+                    {isDirectlyAuthorized ? (
                       <ShieldCheck size={18} className="text-emerald-600" />
                     ) : (
                       <Lock size={18} className="text-amber-600" />
@@ -716,7 +683,7 @@ export function QuickRefundModal({
                       Otorisasi Staf / Supervisor
                     </span>
                   </div>
-                  {isPinVerified && (
+                  {isDirectlyAuthorized && (
                     <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase">
                       ✓ Terotorisasi
                     </span>
@@ -729,36 +696,10 @@ export function QuickRefundModal({
                     <strong className="underline">{currentUser?.name}</strong>
                     <span>({currentUser?.role})</span>
                   </p>
-                ) : isPinVerified ? (
-                  <p className="text-xs text-emerald-800 font-medium">
-                    Diotorisasi oleh: <strong>{verifiedAuthorizerName}</strong>
-                  </p>
                 ) : (
-                  <div className="space-y-2">
-                    <p className="text-[11px] text-amber-800 font-medium">
-                      Sebagai Kasir, proses Quick Refund membutuhkan verifikasi PIN Owner.
-                    </p>
-                    <div className="flex gap-2">
-                      <input
-                        type="password"
-                        maxLength={6}
-                        placeholder="Masukkan PIN Owner"
-                        value={supervisorPin}
-                        onChange={(e) => setSupervisorPin(e.target.value)}
-                        className="p-2 bg-white border border-amber-300 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:ring-2 focus:ring-amber-500 flex-1 max-w-[200px]"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleVerifyPin}
-                        className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer shadow-sm"
-                      >
-                        Verifikasi PIN
-                      </button>
-                    </div>
-                    {pinError && (
-                      <p className="text-[11px] text-rose-600 font-bold">{pinError}</p>
-                    )}
-                  </div>
+                  <p className="text-xs text-amber-800 font-medium leading-relaxed">
+                    Quick Refund hanya diizinkan melalui akun Google Owner yang sedang masuk (tanpa PIN). Silakan login menggunakan akun Google Owner untuk memproses refund ini.
+                  </p>
                 )}
               </div>
 
@@ -801,7 +742,7 @@ export function QuickRefundModal({
                   <button
                     type="button"
                     onClick={handleProcessRefund}
-                    disabled={isSubmitting || selectedItems.length === 0 || isFullyRefunded || (!isPinVerified && !isDirectlyAuthorized)}
+                    disabled={isSubmitting || selectedItems.length === 0 || isFullyRefunded || !isDirectlyAuthorized}
                     className="flex-1 sm:flex-none px-6 py-3 bg-purple-600 hover:bg-purple-500 disabled:bg-slate-800 disabled:text-slate-600 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-purple-600/30 transition-all flex items-center justify-center gap-2 cursor-pointer"
                   >
                     {isSubmitting ? (

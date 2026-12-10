@@ -201,7 +201,6 @@ export class PayrollService {
     isBackdated: boolean;
     affectCashBalance: boolean;
     settleStaffKasbon?: boolean;
-    ownerPin?: string;
     currentUserId: string;
     deviceId?: string;
   }): Promise<PayrollRecord> {
@@ -290,21 +289,13 @@ export class PayrollService {
       }
     }
 
-    // Pra-validasi pelunasan kasbon (baca saja, di luar transaksi). Verifikasi
-    // PIN Owner cukup sekali untuk seluruh operasi potong gaji ini, bukan per
-    // kasbon. Penulisan kasbon dilakukan di dalam db.transaction di bawah
-    // (inline, meniru StaffDebtService.recordStaffKasbonPayment untuk
-    // POTONG_GAJI) karena service itu membuka transaksi + AuditEngine.log
-    // sendiri dan tidak boleh dipanggil dari dalam transaksi luar.
+    // Pra-validasi pelunasan kasbon (baca saja, di luar transaksi). Otorisasi
+    // Owner sudah diverifikasi melalui sesi Google terverifikasi (assertOwnerSession).
     let staffDebts: Awaited<ReturnType<typeof StaffDebtService.getStaffDebts>> = [];
     if (params.settleStaffKasbon && deductions > 0) {
       if (!params.employeeId) {
         throw new Error('Pelunasan otomatis kasbon membutuhkan karyawan terdaftar.');
       }
-      if (!params.ownerPin || !params.ownerPin.trim()) {
-        throw new Error('PIN Owner wajib diisi untuk memproses pelunasan kasbon potong gaji.');
-      }
-      await StaffDebtService.verifyOwnerPin(params.ownerPin.trim());
 
       staffDebts = (await StaffDebtService.getStaffDebts())
         .filter(

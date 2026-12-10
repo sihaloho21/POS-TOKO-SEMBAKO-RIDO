@@ -209,7 +209,6 @@ export default function POS() {
   const [isQuickAddCustomerInCheckout, setIsQuickAddCustomerInCheckout] = useState(false);
   const [selectedCustomerIdInCheckout, setSelectedCustomerIdInCheckout] = useState<string>('');
   const [partialDebtNotes, setPartialDebtNotes] = useState<string>('');
-  const [partialOwnerPin, setPartialOwnerPin] = useState<string>('');
   const [partialPinError, setPartialPinError] = useState<string>('');
 
   // Retroactive Debt Correction Modal (Transaksi Terlanjur Selesai / Terlanjur Lunas)
@@ -224,7 +223,6 @@ export default function POS() {
   const [newProductHpp, setNewProductHpp] = useState('');
   const [newProductCategory, setNewProductCategory] = useState<'SEMBAKO' | 'FISH' | 'MINUMAN' | 'LAINNYA'>('SEMBAKO');
   const [newProductUnit, setNewProductUnit] = useState('PCS');
-  const [quickAddOwnerPin, setQuickAddOwnerPin] = useState('');
   const [quickAddPinError, setQuickAddPinError] = useState('');
 
   // Camera Barcode Scanner
@@ -238,12 +236,10 @@ export default function POS() {
 
   // Gajian Owner Approval Modal
   const [isGajianApprovalOpen, setIsGajianApprovalOpen] = useState(false);
-  const [ownerPinInput, setOwnerPinInput] = useState('');
   const [approvalError, setApprovalError] = useState('');
 
   // Owner Stock Override Modal
   const [overrideStockPrompt, setOverrideStockPrompt] = useState<{ message: string; method: string } | null>(null);
-  const [overrideOwnerPin, setOverrideOwnerPin] = useState('');
   const [overridePinError, setOverridePinError] = useState('');
 
   // Bundle Availability & Preview
@@ -861,7 +857,6 @@ export default function POS() {
       if (!hasPermission) {
         // Requires Owner Approval
         setApprovalError('');
-        setOwnerPinInput('');
         setIsGajianApprovalOpen(true);
         return;
       }
@@ -886,13 +881,12 @@ export default function POS() {
   }, [cart, pendingExpressCheckout]);
 
   const handleOwnerApproveGajian = async () => {
-    try {
-      const owner = await useAuthStore.getState().verifyRolePin(['OWNER'], ownerPinInput, 'pos_gajian');
-      setIsGajianApprovalOpen(false);
-      await executeFinalSale('GAJIAN', false, undefined, true, owner.userId);
-    } catch (err: any) {
-      setApprovalError(err?.message || 'PIN Owner salah! Otorisasi gajian ditolak.');
+    if (!currentUser || currentUser.role !== 'OWNER') {
+      setApprovalError('Transaksi Gajian di atas limit hanya dapat disetujui menggunakan akun Google Owner.');
+      return;
     }
+    setIsGajianApprovalOpen(false);
+    await executeFinalSale('GAJIAN', false, undefined, true, currentUser.userId);
   };
 
   const executeFinalSale = async (
@@ -991,7 +985,6 @@ export default function POS() {
       setAllowPartialDebt(false);
       setPartialDebtCustomerName('');
       setPartialDebtCustomerPhone('');
-      setPartialOwnerPin('');
       setSelectedCustomerIdInCheckout('');
       setOverrideStockPrompt(null);
       setMoneyStorageId('WARUNG');
@@ -1009,7 +1002,6 @@ export default function POS() {
           message: errMsg,
           method: finalMethod
         });
-        setOverrideOwnerPin('');
         setOverridePinError('');
       } else {
         console.error('Checkout failed:', error);
@@ -1037,21 +1029,13 @@ export default function POS() {
       return;
     }
 
-    // Mandatory Owner PIN for non-Owner when creating partial debt (verify BEFORE writing customer record)
+    // Partial debt requires Owner Google account
     let partialOverrideAuthorizerId: string | undefined;
     if (currentUser.role !== 'OWNER') {
-      if (!partialOwnerPin.trim()) {
-        setPartialPinError('PIN Owner wajib diisi kasir untuk mencatat transaksi hutang sebagian.');
-        return;
-      }
-      try {
-        const owner = await useAuthStore.getState().verifyRolePin(['OWNER'], partialOwnerPin.trim(), 'pos_partial_debt');
-        partialOverrideAuthorizerId = owner.userId;
-      } catch (err: any) {
-        setPartialPinError(err?.message || 'PIN Owner salah! Otorisasi ditolak.');
-        return;
-      }
+      setPartialPinError('Pencatatan bon / piutang sebagian hanya dapat diotorisasi menggunakan akun Google Owner.');
+      return;
     }
+    partialOverrideAuthorizerId = currentUser.userId;
 
     // Resolve Customer
     let custId = selectedCustomer?.customerId || selectedCustomerIdInCheckout;
@@ -1106,35 +1090,14 @@ export default function POS() {
     }, shouldPrint, partialOverrideAuthorizerId);
   };
 
-  const handleKasirStockOverride = async () => {
-    if (!overrideStockPrompt) return;
-    try {
-      const owner = await useAuthStore.getState().verifyRolePin(['OWNER'], overrideOwnerPin, 'pos_stock_override');
-      const method = overrideStockPrompt.method;
-      setOverrideStockPrompt(null);
-      await executeFinalSale(method, true, undefined, true, owner.userId);
-    } catch (err: any) {
-      setOverridePinError(err?.message || 'PIN Owner salah! Otorisasi ditolak.');
-    }
-  };
-
   const handleQuickRestockFromModal = async () => {
     if (!overrideStockPrompt || !currentUser || isProcessingRef.current) return;
 
-    let authorizerId = currentUser.userId;
     if (currentUser.role !== 'OWNER') {
-      if (!overrideOwnerPin.trim()) {
-        setOverridePinError('Masukkan PIN Owner terlebih dahulu untuk melakukan restock cepat.');
-        return;
-      }
-      try {
-        const owner = await useAuthStore.getState().verifyRolePin(['OWNER'], overrideOwnerPin, 'pos_quick_restock');
-        authorizerId = owner.userId;
-      } catch (err: any) {
-        setOverridePinError(err?.message || 'PIN Owner salah! Restock ditolak.');
-        return;
-      }
+      setOverridePinError('Restock cepat hanya diizinkan saat masuk menggunakan akun Google Owner.');
+      return;
     }
+    const authorizerId = currentUser.userId;
 
     isProcessingRef.current = true;
     setIsProcessing(true);
@@ -1314,8 +1277,6 @@ export default function POS() {
 
         addToast(`Produk atau barcode "${val}" tidak ditemukan.`, 'warning');
         setNewProductBarcode(val);
-        setQuickAddOwnerPin('');
-        setQuickAddPinError('');
         setIsQuickAddProductOpen(true);
       }
     }
@@ -1362,8 +1323,6 @@ export default function POS() {
 
     addToast(`Barcode "${scannedCode}" tidak ditemukan. Silakan daftarkan produk.`, 'warning');
     setNewProductBarcode(scannedCode);
-    setQuickAddOwnerPin('');
-    setQuickAddPinError('');
     setIsQuickAddProductOpen(true);
   };
 
@@ -1447,20 +1406,11 @@ export default function POS() {
       return;
     }
 
-    let authorizedOwnerId = currentUser.userId;
     if (currentUser.role !== 'OWNER') {
-      if (!quickAddOwnerPin.trim()) {
-        setQuickAddPinError('PIN Owner wajib diisi untuk mendaftarkan produk baru.');
-        return;
-      }
-      try {
-        const ownerActor = await useAuthStore.getState().verifyRolePin(['OWNER'], quickAddOwnerPin.trim(), 'pos_quick_add_product');
-        authorizedOwnerId = ownerActor.userId;
-      } catch (err: any) {
-        setQuickAddPinError(err?.message || 'PIN Owner salah! Pendaftaran produk ditolak.');
-        return;
-      }
+      setQuickAddPinError('Penambahan produk baru ke katalog hanya dapat dilakukan dengan akun Google Owner.');
+      return;
     }
+    const authorizedOwnerId = currentUser.userId;
 
     try {
       const barcodeVal = newProductBarcode.trim() || undefined;
@@ -1489,7 +1439,6 @@ export default function POS() {
       setNewProductBarcode('');
       setNewProductPrice('');
       setNewProductHpp('');
-      setQuickAddOwnerPin('');
       setQuickAddPinError('');
       setIsQuickAddProductOpen(false);
     } catch (err: any) {
@@ -1751,8 +1700,6 @@ export default function POS() {
             onInspectBundle={handleInspectBundle}
             onQuickAddMissingProduct={(q) => {
               setNewProductBarcode(q);
-              setQuickAddOwnerPin('');
-              setQuickAddPinError('');
               setIsQuickAddProductOpen(true);
             }}
           />
@@ -2419,25 +2366,14 @@ export default function POS() {
                           </div>
                         </div>
 
-                        {/* PIN Owner wajib jika Kasir */}
+                        {/* Khusus Owner untuk catatan bon sebagian */}
                         {currentUser?.role !== 'OWNER' && (
                           <div className="pt-2 border-t border-amber-200">
-                            <label className="text-[10px] font-bold text-slate-700 block mb-1">
-                              PIN Owner Wajib (Otorisasi Kasir Mencatat Bon / Piutang) *
-                            </label>
-                            <input
-                              type="password"
-                              maxLength={6}
-                              placeholder="6 Digit PIN Owner"
-                              value={partialOwnerPin}
-                              onChange={(e) => {
-                                setPartialOwnerPin(e.target.value);
-                                setPartialPinError('');
-                              }}
-                              className="w-full px-3 py-1.5 bg-white border border-amber-300 rounded-lg text-xs font-mono text-center tracking-widest outline-none focus:border-amber-500"
-                            />
+                            <p className="text-[11px] font-bold text-amber-900 leading-relaxed">
+                              Pencatatan bon / piutang sebagian hanya diizinkan melalui akun Google Owner yang sedang masuk.
+                            </p>
                             {partialPinError && (
-                              <p className="text-[10px] text-rose-600 font-bold text-center mt-1">{partialPinError}</p>
+                              <p className="text-[10px] text-rose-600 font-bold mt-1">{partialPinError}</p>
                             )}
                           </div>
                         )}
@@ -2711,23 +2647,12 @@ export default function POS() {
               </div>
 
               {currentUser?.role !== 'OWNER' && (
-                <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl space-y-1.5">
-                  <label className="text-[10px] font-black uppercase tracking-wider text-amber-800 block">
-                    PIN Owner Wajib (Otorisasi Tambah Produk Katalog) *
-                  </label>
-                  <input
-                    type="password"
-                    maxLength={6}
-                    placeholder="6 Digit PIN Owner"
-                    value={quickAddOwnerPin}
-                    onChange={(e) => {
-                      setQuickAddOwnerPin(e.target.value);
-                      setQuickAddPinError('');
-                    }}
-                    className="w-full p-2 bg-white border border-amber-300 rounded-xl text-center font-black tracking-widest outline-none focus:border-amber-500"
-                  />
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl space-y-1">
+                  <p className="text-[11px] font-bold text-amber-800 leading-relaxed">
+                    Penambahan produk baru ke katalog hanya dapat dilakukan saat masuk menggunakan akun Google Owner.
+                  </p>
                   {quickAddPinError && (
-                    <p className="text-[10px] text-rose-600 font-bold text-center">{quickAddPinError}</p>
+                    <p className="text-[10px] text-rose-600 font-bold">{quickAddPinError}</p>
                   )}
                 </div>
               )}
@@ -2742,7 +2667,7 @@ export default function POS() {
               </button>
               <button
                 onClick={handleQuickAddProduct}
-                disabled={!newProductName.trim() || !newProductPrice || (currentUser?.role !== 'OWNER' && !quickAddOwnerPin.trim())}
+                disabled={!newProductName.trim() || !newProductPrice || currentUser?.role !== 'OWNER'}
                 className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-emerald-200 disabled:bg-slate-200 disabled:text-slate-400 disabled:shadow-none transition-all flex items-center justify-center gap-1.5"
               >
                 <Plus size={16} />
@@ -2854,17 +2779,15 @@ export default function POS() {
             </div>
 
             <div className="space-y-2 mb-5">
-              <label className="text-[10px] font-black uppercase tracking-wider text-slate-400 block text-center">
-                Masukkan PIN Owner
-              </label>
-              <input
-                type="password"
-                maxLength={6}
-                value={ownerPinInput ?? ''}
-                onChange={(e) => setOwnerPinInput(e.target.value)}
-                placeholder="6 Digit PIN Owner"
-                className="w-full p-3 bg-slate-50 border border-amber-300 rounded-xl text-center font-black text-lg tracking-widest outline-none focus:ring-2 focus:ring-amber-500"
-              />
+              {currentUser?.role === 'OWNER' ? (
+                <p className="text-xs text-emerald-700 font-bold bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-center">
+                  Terotorisasi sebagai Owner ({currentUser.name}). Klik tombol di bawah untuk menyetujui limit gajian.
+                </p>
+              ) : (
+                <p className="text-xs text-amber-800 font-bold bg-amber-50 border border-amber-200 rounded-xl p-3 text-center leading-relaxed">
+                  Limit gajian terlampaui. Hanya akun Google Owner yang dapat menyetujui transaksi ini.
+                </p>
+              )}
 
               {approvalError && (
                 <p className="text-rose-600 text-[11px] font-bold text-center">
@@ -2882,7 +2805,8 @@ export default function POS() {
               </button>
               <button
                 onClick={handleOwnerApproveGajian}
-                className="flex-1 py-3 bg-amber-500 hover:bg-amber-600 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-amber-200 transition-all"
+                disabled={currentUser?.role !== 'OWNER'}
+                className="flex-1 py-3 bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-amber-200 transition-all"
               >
                 Setujui Transaksi
               </button>
@@ -2949,31 +2873,20 @@ export default function POS() {
               </div>
 
               {currentUser?.role === 'KASIR' ? (
-                <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl space-y-2">
-                  <label className="text-[10px] font-black uppercase tracking-wider text-slate-500 block">
-                    Masukkan PIN Owner untuk Otorisasi
-                  </label>
-                  <input
-                    type="password"
-                    maxLength={6}
-                    placeholder="PIN Owner"
-                    value={overrideOwnerPin ?? ''}
-                    onChange={(e) => {
-                      setOverrideOwnerPin(e.target.value);
-                      setOverridePinError('');
-                    }}
-                    className="w-full text-center tracking-widest text-xl font-black py-2.5 bg-white border border-slate-200 rounded-xl outline-none focus:border-amber-500"
-                  />
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl space-y-1.5">
+                  <p className="text-xs font-bold text-slate-800 text-center">
+                    Izin Akun Google Owner Diperlukan
+                  </p>
+                  <p className="text-[11px] text-slate-600 text-center leading-relaxed">
+                    Untuk melindungi keakuratan stok, override stok minus maupun restock cepat hanya dapat dijalankan oleh akun Google Owner yang sedang masuk.
+                  </p>
                   {overridePinError && (
                     <p className="text-[11px] text-rose-600 font-bold text-center">{overridePinError}</p>
                   )}
-                  <p className="text-[10px] text-slate-400 text-center">
-                    Minta Owner untuk memasukkan PIN otorisasi langsung di kasir.
-                  </p>
                 </div>
               ) : (
                 <p className="text-xs text-slate-600 italic">
-                  Sebagai Owner, Anda dapat langsung mengonfirmasi override ini.
+                  Sebagai Owner, Anda dapat langsung mengonfirmasi override ini atau melakukan restock cepat sesuai kekurangan.
                 </p>
               )}
             </div>
@@ -2986,36 +2899,29 @@ export default function POS() {
                 >
                   Batal
                 </button>
-                {currentUser?.role === 'KASIR' ? (
-                  <button
-                    disabled={isProcessing || !overrideOwnerPin}
-                    onClick={handleKasirStockOverride}
-                    className="flex-1 py-3 bg-amber-600 hover:bg-amber-500 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-amber-200 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
-                  >
-                    <ShieldCheck size={16} />
-                    <span>Verifikasi & Proses</span>
-                  </button>
-                ) : (
+                {currentUser?.role === 'OWNER' && (
                   <button
                     disabled={isProcessing}
                     onClick={() => executeFinalSale(overrideStockPrompt.method, true)}
                     className="flex-1 py-3 bg-amber-600 hover:bg-amber-500 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-lg shadow-amber-200 transition-all flex items-center justify-center gap-2"
                   >
                     <ShieldCheck size={16} />
-                    <span>Izinkan & Proses</span>
+                    <span>Izinkan &amp; Proses</span>
                   </button>
                 )}
               </div>
 
               {/* Quick Restock Option */}
-              <button
-                disabled={isProcessing || (currentUser?.role !== 'OWNER' && !overrideOwnerPin.trim())}
-                onClick={handleQuickRestockFromModal}
-                className="w-full py-2.5 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 border border-emerald-200 text-emerald-800 font-black text-xs uppercase tracking-wider rounded-xl transition-all flex items-center justify-center gap-1.5"
-              >
-                <Plus size={15} />
-                <span>Restock Sesuai Kekurangan & Selesaikan</span>
-              </button>
+              {currentUser?.role === 'OWNER' && (
+                <button
+                  disabled={isProcessing}
+                  onClick={handleQuickRestockFromModal}
+                  className="w-full py-2.5 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 border border-emerald-200 text-emerald-800 font-black text-xs uppercase tracking-wider rounded-xl transition-all flex items-center justify-center gap-1.5"
+                >
+                  <Plus size={15} />
+                  <span>Restock Sesuai Kekurangan &amp; Selesaikan</span>
+                </button>
+              )}
             </div>
           </div>
         </div>

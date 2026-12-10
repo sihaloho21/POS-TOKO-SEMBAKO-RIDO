@@ -81,7 +81,6 @@ export function PayrollInputModal({
 
   // Staff Kasbon settlement state
   const [settleStaffKasbon, setSettleStaffKasbon] = useState(false);
-  const [ownerPin, setOwnerPin] = useState('');
 
   // Historical / Backdated state
   const [isBackdated, setIsBackdated] = useState(false);
@@ -255,7 +254,6 @@ export function PayrollInputModal({
         isBackdated,
         affectCashBalance: Boolean(affectCashBalance),
         settleStaffKasbon: Boolean(!isManualEmployee && settleStaffKasbon && numDeductions > 0),
-        ownerPin: settleStaffKasbon ? ownerPin : undefined,
         currentUserId,
         deviceId
       });
@@ -287,7 +285,6 @@ export function PayrollInputModal({
     setDeductions('0');
     setNotes('');
     setSettleStaffKasbon(false);
-    setOwnerPin('');
     setIsBackdated(false);
     setAffectCashBalance(true);
     setPaymentDate(getLocalDateString());
@@ -561,17 +558,6 @@ export function PayrollInputModal({
                     />
                     Lunasi / Cicil otomatis kasbon karyawan via Potong Gaji
                   </label>
-                  {settleStaffKasbon && (
-                    <input
-                      type="password"
-                      inputMode="numeric"
-                      maxLength={6}
-                      placeholder="Masukkan PIN Owner untuk otorisasi potong kasbon"
-                      value={ownerPin}
-                      onChange={(e) => setOwnerPin(e.target.value)}
-                      className="w-full px-3 py-1.5 bg-white border border-rose-300 rounded-lg text-xs font-bold text-slate-900"
-                    />
-                  )}
                 </div>
               )}
             </div>

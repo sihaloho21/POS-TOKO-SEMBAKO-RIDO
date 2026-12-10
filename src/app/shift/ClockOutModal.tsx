@@ -46,7 +46,6 @@ export default function ClockOutModal({ isOpen, shiftId, onClose, onSuccess }: C
   const [metrics, setMetrics] = useState<ShiftClosingMetrics | null>(null);
   const [actualCashInput, setActualCashInput] = useState<string>('');
   const [discrepancyReason, setDiscrepancyReason] = useState<string>('');
-  const [ownerPin, setOwnerPin] = useState<string>('');
   const [endNotes, setEndNotes] = useState<string>('');
   const [threshold, setThreshold] = useState<number>(25000);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -90,7 +89,6 @@ export default function ClockOutModal({ isOpen, shiftId, onClose, onSuccess }: C
       setMetrics(null);
       setActualCashInput('');
       setDiscrepancyReason('');
-      setOwnerPin('');
       setIsSuccess(false);
       setShowShareModal(false);
       setErrorMsg('');
@@ -141,23 +139,13 @@ export default function ClockOutModal({ isOpen, shiftId, onClose, onSuccess }: C
       return;
     }
 
-    if (hasDiscrepancy && requiresOwnerApproval && !ownerPin.trim()) {
-      setErrorMsg(`Selisih kas (Rp ${Math.abs(discrepancy).toLocaleString()}) melebihi toleransi (Rp ${threshold.toLocaleString()}). Masukkan PIN Owner untuk otorisasi.`);
-      return;
-    }
-
     setIsSubmitting(true);
     try {
-      if (requiresOwnerApproval) {
-        await useAuthStore.getState().verifyRolePin(['OWNER'], ownerPin.trim(), 'shift_clockout');
-      }
-
       const updatedShift = await ShiftService.clockOut({
         shiftId: targetShift.shiftId,
         callerUserId: currentUser?.userId || targetShift.userId,
         actualCash: actualCashNum,
         discrepancyReason: discrepancyReason.trim(),
-        ownerPinApproval: ownerPin.trim(),
         endNotes: endNotes.trim(),
         currentDeviceId: deviceId,
         cashDenominations: Object.keys(cashDenominations).length > 0 ? cashDenominations : undefined
@@ -466,26 +454,18 @@ export default function ClockOutModal({ isOpen, shiftId, onClose, onSuccess }: C
                     />
                   </div>
 
-                  {/* Owner Approval Section when discrepancy > threshold */}
+                  {/* Notice when discrepancy exceeds threshold */}
                   {requiresOwnerApproval && (
-                    <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl space-y-2">
+                    <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl space-y-1.5">
                       <div className="flex items-center gap-2 text-rose-800 text-xs font-bold">
                         <ShieldCheck size={16} className="text-rose-600 shrink-0" />
-                        <span>Otorisasi PIN Owner Diperlukan (Batas Toleransi: Rp {threshold.toLocaleString()})</span>
+                        <span>Selisih Melebihi Batas Toleransi (Rp {threshold.toLocaleString()})</span>
                       </div>
-                      <div className="flex items-center gap-3">
-                        <div className="relative flex-1">
-                          <KeyRound size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                          <input
-                            type="password"
-                            maxLength={6}
-                            placeholder="Masukkan 6 Digit PIN Owner"
-                            value={ownerPin ?? ''}
-                            onChange={(e) => setOwnerPin(e.target.value)}
-                            className="w-full pl-9 pr-3 py-2.5 bg-white border border-rose-300 rounded-xl text-center font-black tracking-widest text-slate-900 outline-none focus:ring-2 focus:ring-rose-500 text-sm shadow-sm"
-                          />
-                        </div>
-                      </div>
+                      <p className="text-[11px] text-rose-800 leading-relaxed">
+                        {currentUser?.role === 'OWNER'
+                          ? 'Karena Anda login sebagai Owner, selisih ini akan disetujui otomatis saat shift ditutup.'
+                          : 'Penutupan shift akan tetap dicatat dan dikirim otomatis ke daftar Persetujuan & Audit Owner.'}
+                      </p>
                       <p className="text-[10px] text-slate-500 italic">
                         * Penyesuaian selisih akan dicatat sebagai rekonsiliasi kas terpisah dan tidak mengubah transaksi penjualan di buku besar (ledger).
                       </p>

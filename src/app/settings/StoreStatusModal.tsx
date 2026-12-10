@@ -206,7 +206,7 @@ export default function StoreStatusModal({ isOpen, onClose }: StoreStatusModalPr
                 <span className="text-[10px] font-bold text-indigo-600">Rule Approval</span>
               </div>
               <p className="text-[10px] text-slate-500">
-                Jika selisih kas saat clock out melebihi nominal ini, sistem mewajibkan PIN Owner untuk approval.
+                Jika selisih kas saat tutup shift melebihi nominal ini, selisih akan ditandai untuk persetujuan dan audit Owner.
               </p>
               <div className="relative">
                 <span className="absolute left-3 top-1/2 -translate-y-1/2 font-bold text-slate-400 text-xs">Rp</span>

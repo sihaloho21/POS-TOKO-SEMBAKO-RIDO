@@ -26,7 +26,6 @@ import {
   UserMinus,
   Store,
   Calendar,
-  Lock,
   ChevronRight,
   Info
 } from 'lucide-react';
@@ -49,7 +48,6 @@ export function CashDiscrepancyAuditModal({ shiftId, onClose, onSuccess }: CashD
   const [actionType, setActionType] = useState<'CHARGE_CASHIER' | 'STORE_EXPENSE' | null>(null);
 
   // Form states for Owner Resolution
-  const [ownerPin, setOwnerPin] = useState('');
   const [resolutionNotes, setResolutionNotes] = useState('');
   const [dueDate, setDueDate] = useState<string>(() => {
     const d = new Date();
@@ -124,17 +122,11 @@ export function CashDiscrepancyAuditModal({ shiftId, onClose, onSuccess }: CashD
     if (!currentUser) return;
     setErrorMsg('');
 
-    if (!ownerPin.trim()) {
-      setErrorMsg('Masukkan PIN Owner untuk mengotorisasi pembebanan ke kasir.');
-      return;
-    }
-
     setIsSubmitting(true);
     try {
       await ShiftService.resolveDiscrepancyToStaffReceivable({
         shiftId,
         ownerUserId: currentUser.userId,
-        ownerPin: ownerPin.trim(),
         dueDate,
         notes: resolutionNotes.trim()
       });
@@ -154,17 +146,11 @@ export function CashDiscrepancyAuditModal({ shiftId, onClose, onSuccess }: CashD
     if (!currentUser) return;
     setErrorMsg('');
 
-    if (!ownerPin.trim()) {
-      setErrorMsg('Masukkan PIN Owner untuk konfirmasi beban toko.');
-      return;
-    }
-
     setIsSubmitting(true);
     try {
       await ShiftService.resolveDiscrepancyToStoreExpense({
         shiftId,
         ownerUserId: currentUser.userId,
-        ownerPin: ownerPin.trim(),
         notes: resolutionNotes.trim()
       });
 
@@ -483,7 +469,7 @@ export function CashDiscrepancyAuditModal({ shiftId, onClose, onSuccess }: CashD
         {!isResolved && hasDiscrepancy && !isOwner && (
           <div className="pt-4 border-t border-slate-200 flex-shrink-0">
             <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs font-bold text-amber-900">
-              Menunggu tindakan dan otorisasi PIN dari Owner untuk menyelesaikan selisih kas ini.
+              Menunggu persetujuan dan audit dari Owner untuk menyelesaikan selisih kas ini.
             </div>
           </div>
         )}
@@ -543,7 +529,7 @@ export function CashDiscrepancyAuditModal({ shiftId, onClose, onSuccess }: CashD
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="text-[10px] font-black uppercase text-slate-600 block mb-1">
                       Nominal Piutang yang Dibebankan
@@ -566,21 +552,6 @@ export function CashDiscrepancyAuditModal({ shiftId, onClose, onSuccess }: CashD
                       value={dueDate}
                       onChange={(e) => setDueDate(e.target.value)}
                       className="w-full bg-white border border-slate-300 font-bold text-slate-900 px-3 py-2 rounded-xl text-xs outline-none focus:ring-2 focus:ring-rose-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="text-[10px] font-black uppercase text-slate-600 block mb-1">
-                      PIN Owner (Otorisasi) *
-                    </label>
-                    <input
-                      type="password"
-                      maxLength={6}
-                      required
-                      placeholder="Masukkan PIN Owner"
-                      value={ownerPin}
-                      onChange={(e) => setOwnerPin(e.target.value)}
-                      className="w-full bg-white border border-slate-300 font-black text-slate-900 px-3 py-2 rounded-xl text-xs outline-none focus:ring-2 focus:ring-rose-500"
                     />
                   </div>
                 </div>
@@ -631,34 +602,17 @@ export function CashDiscrepancyAuditModal({ shiftId, onClose, onSuccess }: CashD
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="text-[10px] font-black uppercase text-slate-600 block mb-1">
-                      Catatan Toleransi Toko
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="Contoh: Selisih uang koin/kembalian pembulatan receh"
-                      value={resolutionNotes}
-                      onChange={(e) => setResolutionNotes(e.target.value)}
-                      className="w-full bg-white border border-slate-300 font-medium text-slate-900 px-3 py-2 rounded-xl text-xs outline-none focus:ring-2 focus:ring-indigo-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="text-[10px] font-black uppercase text-slate-600 block mb-1">
-                      PIN Owner (Otorisasi) *
-                    </label>
-                    <input
-                      type="password"
-                      maxLength={6}
-                      required
-                      placeholder="Masukkan PIN Owner"
-                      value={ownerPin}
-                      onChange={(e) => setOwnerPin(e.target.value)}
-                      className="w-full bg-white border border-slate-300 font-black text-slate-900 px-3 py-2 rounded-xl text-xs outline-none focus:ring-2 focus:ring-indigo-500"
-                    />
-                  </div>
+                <div>
+                  <label className="text-[10px] font-black uppercase text-slate-600 block mb-1">
+                    Catatan Toleransi Toko
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Contoh: Selisih uang koin/kembalian pembulatan receh"
+                    value={resolutionNotes}
+                    onChange={(e) => setResolutionNotes(e.target.value)}
+                    className="w-full bg-white border border-slate-300 font-medium text-slate-900 px-3 py-2 rounded-xl text-xs outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
                 </div>
 
                 <div className="flex justify-end gap-2 pt-2">

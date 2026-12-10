@@ -5,7 +5,6 @@ import {
   CheckCircle2, 
   User as UserIcon, 
   Calendar, 
-  Lock, 
   Wallet, 
   Receipt, 
   ShieldCheck, 
@@ -51,7 +50,6 @@ export function DebtCorrectionModal({
   const [customDueDate, setCustomDueDate] = useState<string>('');
   const [notes, setNotes] = useState<string>('Uang fisik pembeli kurang saat transaksi, dicatat sebagai bon piutang.');
   
-  const [ownerPinInput, setOwnerPinInput] = useState('');
   const [pinError, setPinError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [customerSearch, setCustomerSearch] = useState('');
@@ -77,7 +75,6 @@ export function DebtCorrectionModal({
       setDueDateOption(1); // default besok
       setCustomDueDate(format(addDays(new Date(), 1), 'yyyy-MM-dd'));
       setNotes('Uang fisik pembeli kurang saat transaksi, dicatat sebagai bon piutang.');
-      setOwnerPinInput('');
       setPinError('');
     }
   }, [transaction, isOpen]);
@@ -159,18 +156,9 @@ export function DebtCorrectionModal({
       }
     }
 
-    // If Kasir, check Owner PIN
     if (!isOwner) {
-      if (!ownerPinInput.trim()) {
-        setPinError('PIN Owner diperlukan untuk otorisasi koreksi transaksi ke piutang.');
-        return;
-      }
-      try {
-        await useAuthStore.getState().verifyRolePin(['OWNER'], ownerPinInput.trim(), 'debt_correction');
-      } catch (err: any) {
-        setPinError(err?.message || 'PIN Owner salah! Otorisasi koreksi piutang ditolak.');
-        return;
-      }
+      setPinError('Koreksi transaksi ke piutang hanya dapat dilakukan melalui akun Google Owner.');
+      return;
     }
 
     // Determine Due Date
@@ -454,29 +442,18 @@ export function DebtCorrectionModal({
           />
         </div>
 
-        {/* Owner PIN Authorization for Kasir */}
+        {/* Owner-only notice for Kasir */}
         {!isOwner && (
-          <div className="p-3.5 bg-slate-50 border border-amber-300/80 rounded-2xl mb-5 space-y-2">
+          <div className="p-3.5 bg-amber-50 border border-amber-300/80 rounded-2xl mb-5 space-y-1.5">
             <div className="flex items-center gap-2 text-amber-800">
               <ShieldCheck size={16} />
-              <span className="text-xs font-black uppercase tracking-wider">Otorisasi Owner Diperlukan</span>
+              <span className="text-xs font-black uppercase tracking-wider">Khusus Akun Google Owner</span>
             </div>
-            <p className="text-[11px] text-slate-600">
-              Koreksi transaksi mengubah saldo kas laci kasir dan mencatat piutang baru. Masukkan 6 digit PIN Owner.
+            <p className="text-[11px] text-amber-900 leading-relaxed">
+              Koreksi transaksi mengubah saldo kas laci kasir dan mencatat piutang baru, sehingga hanya dapat dijalankan oleh akun Google Owner yang sedang masuk.
             </p>
-            <input
-              type="password"
-              maxLength={6}
-              placeholder="PIN Owner"
-              value={ownerPinInput}
-              onChange={(e) => {
-                setOwnerPinInput(e.target.value);
-                setPinError('');
-              }}
-              className="w-full text-center py-2 bg-white border border-slate-300 rounded-xl font-mono text-lg font-black tracking-widest outline-none focus:border-amber-500"
-            />
             {pinError && (
-              <p className="text-rose-600 text-[11px] font-bold text-center">{pinError}</p>
+              <p className="text-rose-600 text-[11px] font-bold">{pinError}</p>
             )}
           </div>
         )}

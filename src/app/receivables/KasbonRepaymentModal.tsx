@@ -6,7 +6,6 @@ import {
   Calendar,
   AlertCircle,
   CheckCircle2,
-  Lock,
   ArrowRight,
   ShieldCheck,
   Building,
@@ -42,7 +41,6 @@ export const KasbonRepaymentModal: React.FC<KasbonRepaymentModalProps> = ({
   const [moneyStorageId, setMoneyStorageId] = useState<'WARUNG' | 'IKAN' | 'UANG_DIGITAL'>('WARUNG');
   const [paymentDate, setPaymentDate] = useState<string>(() => format(new Date(), 'yyyy-MM-dd'));
   const [notes, setNotes] = useState<string>('');
-  const [ownerPin, setOwnerPin] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string>('');
 
@@ -52,7 +50,6 @@ export const KasbonRepaymentModal: React.FC<KasbonRepaymentModalProps> = ({
       setPaymentMethod('POTONG_GAJI');
       setMoneyStorageId('WARUNG');
       setPaymentDate(format(new Date(), 'yyyy-MM-dd'));
-      setOwnerPin('');
       setErrorMessage('');
 
       const isShift = staffDebt.sourceType === 'SHIFT_DISCREPANCY';
@@ -89,11 +86,6 @@ export const KasbonRepaymentModal: React.FC<KasbonRepaymentModalProps> = ({
       return;
     }
 
-    if (!ownerPin.trim()) {
-      setErrorMessage('Masukkan PIN Owner untuk mengotorisasi pembayaran/potong gaji.');
-      return;
-    }
-
     setIsSubmitting(true);
     try {
       await StaffDebtService.recordStaffKasbonPayment({
@@ -104,7 +96,6 @@ export const KasbonRepaymentModal: React.FC<KasbonRepaymentModalProps> = ({
         paymentDate,
         notes: notes.trim(),
         ownerUserId: currentUser.userId,
-        ownerPin: ownerPin.trim(),
         deviceId
       });
 
@@ -420,26 +411,6 @@ export const KasbonRepaymentModal: React.FC<KasbonRepaymentModalProps> = ({
                 className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-medium text-slate-900 outline-none focus:ring-2 focus:ring-indigo-500"
               />
             </div>
-          </div>
-
-          {/* Owner PIN Authorization */}
-          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl space-y-2">
-            <div className="flex items-center gap-1.5 text-xs font-black uppercase tracking-wider text-slate-800">
-              <Lock size={14} className="text-emerald-600" />
-              Otorisasi PIN Owner *
-            </div>
-            <input
-              type="password"
-              maxLength={6}
-              required
-              placeholder="Masukkan 6-digit PIN Owner"
-              value={ownerPin}
-              onChange={(e) => setOwnerPin(e.target.value)}
-              className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-black text-slate-900 outline-none focus:ring-2 focus:ring-emerald-500 tracking-widest text-center"
-            />
-            <p className="text-[10px] text-slate-400 text-center">
-              Pembayaran dan pemotongan kasbon kasir wajib diotorisasi oleh Owner toko.
-            </p>
           </div>
 
           {/* Action Buttons */}

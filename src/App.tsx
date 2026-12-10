@@ -52,10 +52,19 @@ function RealtimeCloudBridge({ isOwner }: { isOwner: boolean }) {
 export default function App() {
   const { currentUser, isAuthenticated, initializeAuth } = useAuthStore();
   const [currentTab, setCurrentTab] = useState('dashboard');
-  // Cloud owner = PIN lokal + Google terverifikasi. Dipakai untuk hal yang
-  // bergantung cloud (mis. HPP cloud), bukan untuk kasir lokal offline.
   const cloudRole = useCloudAuthStore((s) => s.cloudRole);
   const firebaseUser = useCloudAuthStore((s) => s.firebaseUser);
+  const isAuthInitialized = useCloudAuthStore((s) => s.isAuthInitialized);
+
+  const hasVerifiedGoogleSession = Boolean(
+    isAuthenticated &&
+      currentUser &&
+      firebaseUser &&
+      !firebaseUser.isAnonymous &&
+      firebaseUser.emailVerified &&
+      (cloudRole === 'OWNER' || cloudRole === 'KASIR')
+  );
+
   const isVerifiedCloudOwner =
     currentUser?.role === 'OWNER' &&
     !!firebaseUser &&
@@ -64,12 +73,11 @@ export default function App() {
     cloudRole === 'OWNER';
 
   useEffect(() => {
-    // Ensure Firebase Auth is ready
-    initializeAuth().catch(err => console.warn('Auth init failed:', err));
+    initializeAuth().catch((err) => console.warn('Auth init failed:', err));
   }, [initializeAuth]);
 
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!hasVerifiedGoogleSession) return;
 
     // Direct Cloud Realtime Architecture: Two-way sync with Firestore cloud immediately
     SyncEngine.start();
@@ -78,7 +86,13 @@ export default function App() {
       if (navigator.onLine) {
         CloudMigrationService.syncAllBiDirectional()
           .then((res) => {
-            if (!res.success && res.error && res.error !== 'ALREADY_RUNNING' && res.error !== 'OFFLINE' && res.error !== 'AUTH_REQUIRED') {
+            if (
+              !res.success &&
+              res.error &&
+              res.error !== 'ALREADY_RUNNING' &&
+              res.error !== 'OFFLINE' &&
+              res.error !== 'AUTH_REQUIRED'
+            ) {
               console.warn('Cloud bi-directional sync issue:', res.error);
             }
             return StockService.syncDerivedStocksToProducts();
@@ -95,9 +109,9 @@ export default function App() {
     window.addEventListener('online', runCloudAndStockSync);
 
     // Check low stock
-    ProductService.checkLowStock().catch(err => console.warn('checkLowStock failed:', err));
+    ProductService.checkLowStock().catch((err) => console.warn('checkLowStock failed:', err));
     const stockInterval = setInterval(() => {
-      ProductService.checkLowStock().catch(err => console.warn('checkLowStock failed:', err));
+      ProductService.checkLowStock().catch((err) => console.warn('checkLowStock failed:', err));
     }, 5 * 60 * 1000);
 
     return () => {
@@ -106,9 +120,20 @@ export default function App() {
       SyncEngine.stop();
       clearInterval(stockInterval);
     };
-  }, [isAuthenticated]);
+  }, [hasVerifiedGoogleSession]);
 
-  if (!isAuthenticated) {
+  if (!isAuthInitialized) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-6 text-center">
+        <div className="w-10 h-10 border-4 border-blue-600 border-t-transparent rounded-full animate-spin mb-3" />
+        <p className="text-xs font-bold text-slate-600 uppercase tracking-wider">
+          Memverifikasi sesi Google...
+        </p>
+      </div>
+    );
+  }
+
+  if (!hasVerifiedGoogleSession) {
     return <Login />;
   }
 

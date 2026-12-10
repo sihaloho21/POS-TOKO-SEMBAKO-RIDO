@@ -3,9 +3,9 @@ import ReceiptSettings from './ReceiptSettings';
 import PaymentMethods from './PaymentMethods';
 import LoyaltySettings from './LoyaltySettings';
 import DigitalFeeSettings from './DigitalFeeSettings';
-import PinSettings from './PinSettings';
+import AccountSettings from './AccountSettings';
 import SystemHealth from '../system/SystemHealth';
-import { Printer, CreditCard, Trophy, Cpu, Sliders, KeyRound } from 'lucide-react';
+import { Printer, CreditCard, Trophy, Cpu, Sliders, ShieldCheck } from 'lucide-react';
 import { useDevModeStore } from '@/core/dev-mode-store';
 
 export default function Settings() {
@@ -103,8 +103,8 @@ export default function Settings() {
           }`}
         >
           <div className="flex items-center gap-2">
-            <KeyRound size={16} />
-            Keamanan & PIN
+            <ShieldCheck size={16} />
+            Akun &amp; Akses Google
           </div>
           {activeTab === 'SECURITY' && (
             <div className="absolute bottom-0 left-0 right-0 h-1 bg-blue-600 rounded-t-full" />
@@ -139,7 +139,7 @@ export default function Settings() {
         ) : activeTab === 'DIGITAL_FEES' ? (
           <DigitalFeeSettings />
         ) : activeTab === 'SECURITY' ? (
-          <PinSettings />
+          <AccountSettings />
         ) : isDevMode ? (
           <SystemHealth />
         ) : (

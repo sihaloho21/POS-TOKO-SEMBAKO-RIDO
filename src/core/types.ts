@@ -3,9 +3,11 @@ export type UserRole = 'OWNER' | 'KASIR';
 export interface User {
   userId: string;
   name: string;
+  email?: string;
   role: UserRole;
-  pinHash: string; // 6 digit hashed
+  pinHash?: string; // Legacy field only; website access uses Google Login exclusively
   status: 'ACTIVE' | 'INACTIVE';
+  invitedFromId?: string;
   permissions?: string[]; // Granular permissions if needed
   createdAt: string;
   updatedAt: string;

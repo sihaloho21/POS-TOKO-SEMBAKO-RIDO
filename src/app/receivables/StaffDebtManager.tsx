@@ -21,7 +21,6 @@ import {
   User as UserIcon,
   Users,
   FileText,
-  Lock,
   ArrowRight,
   ShieldCheck,
   ChevronRight,
@@ -84,7 +83,6 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
     return getLocalDateString(d);
   });
   const [formNotes, setFormNotes] = useState('');
-  const [formOwnerPin, setFormOwnerPin] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
 
@@ -436,7 +434,6 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
     setFormShiftId(shift.shiftId);
     setFormAmount(Math.abs(shift.discrepancy || 0));
     setFormNotes(`Selisih kas laci shift ${shift.shiftId.slice(-6).toUpperCase()} tanggal ${format(new Date(shift.startTime), 'dd/MM/yyyy')}`);
-    setFormOwnerPin('');
     setFormError('');
     setIsCreateModalOpen(true);
   };
@@ -452,7 +449,6 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
     setFormShiftId('');
     setFormAmount(0);
     setFormNotes('');
-    setFormOwnerPin('');
     setFormError('');
     setIsCreateModalOpen(true);
   };
@@ -476,11 +472,6 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
       return;
     }
 
-    if (!formOwnerPin.trim()) {
-      setFormError('Masukkan PIN Owner untuk mengotorisasi kasbon.');
-      return;
-    }
-
     setIsSubmitting(true);
     try {
       await StaffDebtService.createStaffKasbon({
@@ -491,7 +482,6 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
         dueDate: formDueDate,
         notes: formNotes.trim() || (formSourceType === 'SHIFT_DISCREPANCY' ? 'Beban selisih kas laci' : 'Kasbon pinjaman karyawan'),
         ownerUserId: currentUser.userId,
-        ownerPin: formOwnerPin.trim(),
         deviceId
       });
 
@@ -1402,24 +1392,8 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
                 />
               </div>
 
-              {/* Owner PIN Authorization */}
-              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl space-y-2">
-                <div className="flex items-center gap-1.5 text-xs font-black uppercase tracking-wider text-slate-800">
-                  <Lock size={14} className="text-indigo-600" />
-                  Otorisasi PIN Owner *
-                </div>
-                <input
-                  type="password"
-                  maxLength={6}
-                  required
-                  placeholder="Masukkan 6-digit PIN Owner"
-                  value={formOwnerPin}
-                  onChange={(e) => setFormOwnerPin(e.target.value)}
-                  className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-black text-slate-900 outline-none focus:ring-2 focus:ring-indigo-500 tracking-widest text-center"
-                />
-                <p className="text-[10px] text-slate-400 text-center">
-                  Hanya Owner toko yang berwenang mencatat dan membebankan kasbon kasir.
-                </p>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-[11px] text-slate-600 text-center">
+                Otorisasi otomatis menggunakan akun Google Owner yang sedang masuk.
               </div>
 
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">

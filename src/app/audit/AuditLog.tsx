@@ -15,7 +15,6 @@ import {
   ChevronRight,
   ShieldCheck,
   Download,
-  Lock,
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { DataResetService } from '@/core/services/data-reset-service';
@@ -27,14 +26,13 @@ import { useToastStore } from '@/core/toast-store';
 const PAGE_SIZE = 50;
 
 export default function AuditLog() {
-  const { currentUser, verifyRolePin } = useAuthStore();
+  const { currentUser } = useAuthStore();
   const deviceId = useDeviceId();
   const { addToast } = useToastStore();
   const isOwner = currentUser?.role === 'OWNER';
 
   const [isResetModalOpen, setIsResetModalOpen] = useState(false);
   const [resetConfirmText, setResetConfirmText] = useState('');
-  const [ownerPin, setOwnerPin] = useState('');
   const [backupConfirmed, setBackupConfirmed] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -85,20 +83,14 @@ export default function AuditLog() {
       addToast('Ketik kata "RESET" untuk mengonfirmasi.', 'warning');
       return;
     }
-    if (!ownerPin.trim()) {
-      addToast('Masukkan PIN Owner untuk otorisasi.', 'warning');
-      return;
-    }
 
     setIsSubmitting(true);
     try {
-      await verifyRolePin(['OWNER'], ownerPin, 'reset_audit_logs');
       const res = await DataResetService.resetAuditLogs(currentUser.userId, currentUser.role, deviceId);
       if (res.success) {
         addToast(res.message, 'success');
         setIsResetModalOpen(false);
         setResetConfirmText('');
-        setOwnerPin('');
         setBackupConfirmed(false);
       }
     } catch (err) {
@@ -121,7 +113,6 @@ export default function AuditLog() {
           <button
             onClick={() => {
               setResetConfirmText('');
-              setOwnerPin('');
               setBackupConfirmed(false);
               setIsResetModalOpen(true);
             }}
@@ -147,7 +138,7 @@ export default function AuditLog() {
                 </h3>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed">
                   Untuk mencegah hilangnya bukti operasional, Anda wajib mengunduh backup terlebih
-                  dahulu, mengetik <strong>RESET</strong>, dan memasukkan PIN Owner.
+                  dahulu dan mengetik <strong>RESET</strong> sebagai konfirmasi akun Owner.
                 </p>
               </div>
 
@@ -179,20 +170,6 @@ export default function AuditLog() {
                 />
               </div>
 
-              <div className="space-y-2">
-                <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex items-center gap-1">
-                  <Lock size={11} /> 3. PIN Owner
-                </label>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  value={ownerPin}
-                  onChange={(e) => setOwnerPin(e.target.value)}
-                  placeholder="Masukkan PIN Owner"
-                  className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold text-sm tracking-widest outline-none focus:ring-2 focus:ring-red-500"
-                />
-              </div>
-
               <div className="grid grid-cols-2 gap-3 pt-2">
                 <button
                   onClick={() => setIsResetModalOpen(false)}
@@ -206,8 +183,7 @@ export default function AuditLog() {
                   disabled={
                     isSubmitting ||
                     !backupConfirmed ||
-                    resetConfirmText.trim().toUpperCase() !== 'RESET' ||
-                    !ownerPin.trim()
+                    resetConfirmText.trim().toUpperCase() !== 'RESET'
                   }
                   className="px-4 py-3 bg-red-600 text-white rounded-2xl font-bold text-sm hover:bg-red-700 shadow-lg shadow-red-200 transition-all uppercase tracking-wider disabled:opacity-50 flex items-center justify-center gap-2"
                 >
