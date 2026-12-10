@@ -6,9 +6,10 @@ import { cloudDeleteDoc, cloudSetDoc, cloudUpdateDoc } from '../firestore-realti
 import { AuditEngine } from '../audit-engine';
 import { SyncEngine } from '../sync-engine';
 import { CloudAuthService } from './cloud-auth-service';
+import { CostingEngine } from '../costing-engine';
 import { PerformanceTracker } from './performance-tracker';
 import { assertOwnerSession } from '../utils/security-guard';
-import type { StockMovement } from '../types';
+import type { FinanceEvent, StockMovement } from '../types';
 
 export interface DataResetResult {
   success: boolean;
@@ -37,6 +38,165 @@ export class DataResetService {
       console.warn('Cloud operation warning:', msg);
       cloudErrors.push(msg);
     }
+  }
+
+  /**
+   * Builds the reversal of one ledger entry: same amount/storage, opposite
+   * direction, referenceType ADJUSTMENT, referencing the original event.
+   * The original entry is KEPT — the ledger stays an immutable audit trail
+   * and the reversal nets its cash effect to zero. Returns null for
+   * entries with no usable amount.
+   */
+  private static buildReversalEvent(
+    original: FinanceEvent,
+    actorUserId: string,
+    deviceId: string,
+    reason: string
+  ): FinanceEvent | null {
+    const amount = Number(original.amount || 0);
+    if (!Number.isFinite(amount) || amount <= 0) return null;
+    return {
+      financeEventId: uuidv4(),
+      amount,
+      storageId: original.storageId,
+      direction: original.direction === 'IN' ? 'OUT' : 'IN',
+      referenceId: original.financeEventId,
+      referenceType: 'ADJUSTMENT',
+      description: `Reversal reset (${reason}): ${original.description || original.referenceType} #${original.financeEventId.slice(0, 8)} Rp ${amount.toLocaleString('id-ID')}`,
+      userId: actorUserId,
+      deviceId,
+      ...(original.shiftId ? { shiftId: original.shiftId } : {}),
+      ...(original.isNonCash ? { isNonCash: true } : {}),
+      timestamp: new Date().toISOString()
+    };
+  }
+
+  /**
+   * Writes a reversal entry per original event via cloudSetDoc (local +
+   * sync queue). Failures are collected in cloudErrors, never thrown.
+   * Returns how many reversals were actually written/queued.
+   */
+  private static async reverseFinanceEvents(
+    events: FinanceEvent[],
+    actorUserId: string,
+    deviceId: string,
+    reason: string,
+    cloudErrors: string[]
+  ): Promise<number> {
+    let reversed = 0;
+    for (const evt of events) {
+      const reversal = this.buildReversalEvent(evt, actorUserId, deviceId, reason);
+      if (!reversal) continue;
+      const errorsBefore = cloudErrors.length;
+      await this.safeCloudOp(
+        () => cloudSetDoc('financeEvents', reversal.financeEventId, reversal),
+        cloudErrors,
+        `financeEvents/reversal-${reversal.financeEventId}`
+      );
+      if (cloudErrors.length === errorsBefore) reversed++;
+    }
+    return reversed;
+  }
+
+  /**
+   * Recomputes WAC/HPP for the given products by replaying their REMAINING
+   * stock movements in chronological order (opening balance + purchases at
+   * costSnapshot; OUT movements consume stock at the running WAC; zero-qty
+   * official cost adjustments re-base the WAC). Only writes when the
+   * recomputed HPP differs from the stored one. A product left without any
+   * cost basis keeps its current HPP — it is never zeroed blindly.
+   * Failures are collected in cloudErrors, never thrown.
+   */
+  private static async recalculateWacForProducts(
+    productIds: Iterable<string>,
+    callerUserId: string,
+    cloudErrors: string[]
+  ): Promise<{ recalculated: number; changed: number }> {
+    const inTypes = new Set([
+      'OPENING_BALANCE',
+      'PURCHASE_IN',
+      'SALE_RETURN_IN',
+      'BUNDLE_RETURN_COMPONENT_IN',
+      'STOCK_OPNAME_IN',
+      'ADJUSTMENT_IN',
+      'VOID_REVERSAL_IN',
+      'IN'
+    ]);
+    const outTypes = new Set([
+      'SALE_OUT',
+      'SALE',
+      'BUNDLE_COMPONENT_OUT',
+      'STOCK_OPNAME_OUT',
+      'DAMAGED_OUT',
+      'LOST_OUT',
+      'EXPIRED_OUT',
+      'FISH_DEAD_OUT',
+      'ADJUSTMENT_OUT',
+      'VOID_REVERSAL_OUT',
+      'SUPPLIER_RETURN_OUT',
+      'OUT'
+    ]);
+    let recalculated = 0;
+    let changed = 0;
+
+    for (const productId of new Set(productIds)) {
+      const product = await db.products.get(productId);
+      if (!product || product.productType === 'BUNDLE') continue;
+      const cost = await db.productCosts.get(productId);
+      const currentHpp = cost?.hpp ?? product.hpp ?? 0;
+
+      const movements = await db.stockMovements.where('productId').equals(productId).toArray();
+      movements.sort((a, b) => {
+        const ta = a.clientTimestamp || a.createdAt || a.timestamp || '';
+        const tb = b.clientTimestamp || b.createdAt || b.timestamp || '';
+        return ta < tb ? -1 : ta > tb ? 1 : 0;
+      });
+
+      let qty = 0;
+      let value = 0;
+      let wac = currentHpp;
+      for (const m of movements) {
+        const mType = (m.movementType || '').toUpperCase();
+        const rawBase = m.baseQty ?? m.qty ?? (m.quantity !== undefined ? Math.abs(m.quantity) : 0);
+        const base = Math.abs(Number(rawBase) || 0);
+        const snapshot = Number(m.costSnapshot || 0);
+        if (base <= 0) {
+          // Zero-qty official HPP correction re-bases the running WAC.
+          if ((mType === 'ADJUSTMENT_IN' || mType === 'ADJUSTMENT_OUT') && snapshot > 0) {
+            wac = snapshot;
+            value = qty * wac;
+          }
+          continue;
+        }
+        if (inTypes.has(mType)) {
+          const unitCost = snapshot > 0 ? snapshot : wac;
+          value += base * unitCost;
+          qty += base;
+          wac = qty > 0 ? value / qty : unitCost;
+        } else if (outTypes.has(mType)) {
+          const consumed = Math.min(base, qty);
+          value -= consumed * wac;
+          qty -= consumed;
+          if (qty <= 0) {
+            qty = 0;
+            value = 0;
+          }
+        }
+      }
+
+      const newHpp = qty > 0 ? Math.round(value / qty) : Math.round(wac);
+      recalculated++;
+      if (newHpp !== currentHpp) {
+        const errorsBefore = cloudErrors.length;
+        try {
+          await CostingEngine.updateHpp(productId, newHpp, callerUserId);
+        } catch (err: any) {
+          cloudErrors.push(`wac/${productId}: ${err?.message || String(err)}`);
+        }
+        if (cloudErrors.length === errorsBefore) changed++;
+      }
+    }
+    return { recalculated, changed };
   }
 
   private static calculateDerivedStockFromMovements(movements: StockMovement[]): number {
@@ -734,14 +894,55 @@ export class DataResetService {
     const count = allEvents.length;
     const cloudErrors: string[] = [];
 
+    // Reversal instead of silent delete: every original entry is KEPT and
+    // gets an opposite-direction ADJUSTMENT entry, so net balances return
+    // to zero while the audit trail survives. Re-running the reset stays
+    // net-zero (it reverses originals and prior reversals alike).
+    const reversalCount = await this.reverseFinanceEvents(
+      allEvents,
+      actor.userId,
+      deviceId,
+      'reset buku kas',
+      cloudErrors
+    );
+
+    // WAC/HPP for products whose purchase cash was reversed (their purchase
+    // records stay, so the replay should reproduce the current HPP and
+    // normally writes nothing — it only corrects drift).
+    const affectedProductIds = new Set<string>();
     for (const evt of allEvents) {
-      await db.financeEvents.delete(evt.financeEventId);
-      await this.safeCloudOp(
-        () => cloudDeleteDoc('financeEvents', evt.financeEventId),
-        cloudErrors,
-        `financeEvents/${evt.financeEventId}`
-      );
+      if (evt.referenceType !== 'PURCHASE') continue;
+      const purchase = await db.purchases.get(evt.referenceId);
+      if (purchase) {
+        for (const item of purchase.items || []) {
+          if (item.productId) affectedProductIds.add(item.productId);
+        }
+        continue;
+      }
+      const inst = await db.payLaterInstallments.get(evt.referenceId);
+      if (inst) {
+        const bill = await db.payLaterBills.get(inst.billId);
+        const linked = bill ? await db.purchases.get(bill.purchaseId) : undefined;
+        if (linked) {
+          for (const item of linked.items || []) {
+            if (item.productId) affectedProductIds.add(item.productId);
+          }
+        }
+        continue;
+      }
+      const sr = await db.supplierReturns.get(evt.referenceId);
+      if (sr) {
+        for (const item of sr.items || []) {
+          if (item.productId) affectedProductIds.add(item.productId);
+        }
+      }
     }
+    const wacResult =
+      affectedProductIds.size > 0
+        ? await this.recalculateWacForProducts(affectedProductIds, actor.userId, cloudErrors)
+        : { recalculated: 0, changed: 0 };
+
+    const hasCloudErrors = cloudErrors.length > 0;
 
     await AuditEngine.log({
       userId: actor.userId,
@@ -749,14 +950,20 @@ export class DataResetService {
       deviceId,
       action: 'RESET_FINANCE_LEDGER',
       module: 'FINANCE_LEDGER',
-      after: { count, cloudErrorsCount: cloudErrors.length },
+      after: {
+        count,
+        reversalCount,
+        wacRecalculated: wacResult.recalculated,
+        wacChanged: wacResult.changed,
+        cloudErrorsCount: cloudErrors.length
+      },
     });
 
     return {
-      success: true,
+      success: !hasCloudErrors,
       count,
-      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
-      message: `Seluruh buku kas (${count} transaksi finansial) berhasil di-reset bersih ke saldo awal.`,
+      cloudErrors: hasCloudErrors ? cloudErrors : undefined,
+      message: `Buku kas di-reset dengan reversal: ${count} entri asli dipertahankan dan ${reversalCount} entri reversal dibuat sehingga saldo kembali nol.${wacResult.changed > 0 ? ` HPP dihitung ulang (${wacResult.changed} produk berubah).` : ''}${hasCloudErrors ? ` PERHATIAN: ${cloudErrors.length} operasi cloud gagal — saldo lokal & cloud bisa berbeda, periksa antrean sync.` : ''}`,
     };
   }
 
@@ -933,12 +1140,43 @@ export class DataResetService {
     const allPurchases = await db.purchases.toArray();
     const count = allPurchases.length;
     const cloudErrors: string[] = [];
+    const affectedProductIds = new Set<string>();
+    let reversalCount = 0;
 
     for (const p of allPurchases) {
+      for (const item of p.items || []) {
+        if (item.productId) affectedProductIds.add(item.productId);
+      }
+
+      // Reverse the cash tied to this purchase BEFORE deleting its records
+      // (original entries are kept; the reversal nets their cash effect):
+      // - purchase payment / additional-cost expense (referenceId = purchaseId)
+      // - PayLater installment payments (referenceId = installmentId)
+      const purchaseEvents = await db.financeEvents
+        .filter((fe) => fe.referenceId === p.purchaseId)
+        .toArray();
+      reversalCount += await this.reverseFinanceEvents(
+        purchaseEvents,
+        actor.userId,
+        deviceId,
+        `reset pembelian #${p.invoiceNumber || p.purchaseId.slice(0, 8)}`,
+        cloudErrors
+      );
+
       const bills = await db.payLaterBills.filter((b) => b.purchaseId === p.purchaseId).toArray();
       for (const b of bills) {
         const insts = await db.payLaterInstallments.filter((i) => i.billId === b.billId).toArray();
         for (const inst of insts) {
+          const instEvents = await db.financeEvents
+            .filter((fe) => fe.referenceId === inst.installmentId)
+            .toArray();
+          reversalCount += await this.reverseFinanceEvents(
+            instEvents,
+            actor.userId,
+            deviceId,
+            `reset cicilan SPayLater #${p.invoiceNumber || p.purchaseId.slice(0, 8)}`,
+            cloudErrors
+          );
           await db.payLaterInstallments.delete(inst.installmentId);
           await this.safeCloudOp(
             () => cloudDeleteDoc('payLaterInstallments', inst.installmentId),
@@ -977,6 +1215,20 @@ export class DataResetService {
 
     const allReturns = await db.supplierReturns.toArray();
     for (const sr of allReturns) {
+      for (const item of sr.items || []) {
+        if (item.productId) affectedProductIds.add(item.productId);
+      }
+      // Reverse cash refunds tied to the return (referenceId = returnId).
+      const refundEvents = await db.financeEvents
+        .filter((fe) => fe.referenceId === sr.returnId)
+        .toArray();
+      reversalCount += await this.reverseFinanceEvents(
+        refundEvents,
+        actor.userId,
+        deviceId,
+        `reset retur supplier #${sr.invoiceNumber || sr.returnId.slice(0, 8)}`,
+        cloudErrors
+      );
       await db.supplierReturns.delete(sr.returnId);
       await this.safeCloudOp(
         () => cloudDeleteDoc('supplierReturns', sr.returnId),
@@ -987,20 +1239,36 @@ export class DataResetService {
 
     await this.reconcileAllStocks(cloudErrors);
 
+    // Recompute WAC/HPP from the remaining cost basis (opening balance /
+    // surviving purchases). Purchases just deleted no longer contribute.
+    const wacResult = await this.recalculateWacForProducts(
+      affectedProductIds,
+      actor.userId,
+      cloudErrors
+    );
+
+    const hasCloudErrors = cloudErrors.length > 0;
+
     await AuditEngine.log({
       userId: actor.userId,
       role: actor.role,
       deviceId,
       action: 'RESET_ALL_PURCHASES',
       module: 'PURCHASES',
-      after: { count, cloudErrorsCount: cloudErrors.length },
+      after: {
+        count,
+        reversalCount,
+        wacRecalculated: wacResult.recalculated,
+        wacChanged: wacResult.changed,
+        cloudErrorsCount: cloudErrors.length
+      },
     });
 
     return {
-      success: true,
+      success: !hasCloudErrors,
       count,
-      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
-      message: `Seluruh riwayat pembelian (${count} faktur) dan mutasi stok terkait berhasil di-reset bersih.`,
+      cloudErrors: hasCloudErrors ? cloudErrors : undefined,
+      message: `Seluruh riwayat pembelian (${count} faktur) di-reset: ${reversalCount} mutasi kas dibalik (reversal) dan HPP dihitung ulang (${wacResult.changed} produk berubah).${hasCloudErrors ? ` PERHATIAN: ${cloudErrors.length} operasi cloud gagal — data lokal & cloud bisa berbeda, periksa antrean sync.` : ''}`,
     };
   }
 

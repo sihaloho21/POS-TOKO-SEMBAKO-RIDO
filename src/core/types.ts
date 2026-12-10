@@ -181,6 +181,17 @@ export interface Transaction {
   paidAmount?: number;
   remainingDebtAmount?: number;
   receivableId?: string;
+  /**
+   * Idempotensi penjualan (Batch 2 Grup A).
+   * Dihasilkan pemanggil (POS) per percobaan checkout, atau dibuat di
+   * TransactionEngine.createSale bila pemanggil tidak mengirimkannya.
+   * Nilai ini juga dipakai sebagai batchId antrean sync penjualan ini,
+   * sehingga seluruh dokumen penjualan (transaction + stockMovements +
+   * financeEvents + receivables + receivablePayments) terkirim sebagai
+   * satu batch atomik. Retry dengan key yang sama mengembalikan
+   * transactionId yang sudah ada, bukan membuat penjualan baru.
+   */
+  idempotencyKey?: string;
 }
 
 export interface Receivable {
@@ -198,6 +209,8 @@ export interface Receivable {
   isStaffDebt?: boolean;
   sourceType?: 'POS_SALE' | 'GAJIAN' | 'SHIFT_DISCREPANCY' | 'DIRECT_CASH_ADVANCE';
   shiftId?: string;
+  /** Kunci idempotensi pembuatan piutang (Batch 2 Grup A). Opsional, untuk dedup retry. */
+  idempotencyKey?: string;
 }
 
 export interface ReceivablePayment {
@@ -213,6 +226,8 @@ export interface ReceivablePayment {
   deviceId?: string;
   shiftId?: string;
   financeEventId?: string;
+  /** Kunci idempotensi pembayaran. Retry dengan key yang sama mengembalikan pembayaran yang sudah ada; pemanggil boleh memakai key deterministik (mis. bulkId + receivableId). */
+  idempotencyKey?: string;
 }
 
 export interface Purchase {
@@ -249,6 +264,8 @@ export interface FinanceEvent {
   shiftId?: string;
   isNonCash?: boolean;
   timestamp: string;
+  /** Kunci idempotensi event kas (Batch 2 Grup A). Opsional, untuk dedup retry. */
+  idempotencyKey?: string;
 }
 
 export type StockMovementType =
@@ -300,6 +317,8 @@ export interface StockMovement {
   reason: string;
   costSnapshot?: number;
   createdAt: string;
+  /** Kunci idempotensi pergerakan stok (Batch 2 Grup A). Retry dengan key yang sama mengembalikan movement yang sudah ada. */
+  idempotencyKey?: string;
 
   // Backward compatibility fields
   quantity?: number;
@@ -429,6 +448,16 @@ export interface SyncQueueItem {
   nextRetryAt?: string;
   baseUpdatedAt?: string;
   createdAt: string;
+  /**
+   * Batch atomik sync cloud (Batch 2 Grup A).
+   * Semua item antrean dari satu penjualan membawa batchId yang sama
+   * (= idempotencyKey penjualan) dan dikirim SyncEngine sebagai satu
+   * Firestore writeBatch. Item tanpa batchId (antrean lama & koleksi
+   * master) tetap disinkronkan satu per satu seperti sebelumnya.
+   */
+  batchId?: string;
+  /** Kunci idempotensi record yang diantrekan (Batch 2 Grup A). Dipakai untuk dedup retry di sisi lokal. */
+  idempotencyKey?: string;
 }
 
 export type DigitalServiceType = 'PULSA' | 'PAKET_DATA' | 'TOKEN_LISTRIK' | 'TOPUP' | 'TRANSFER' | 'TARIK_TUNAI';

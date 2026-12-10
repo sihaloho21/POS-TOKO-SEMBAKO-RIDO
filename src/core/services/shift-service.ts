@@ -281,15 +281,26 @@ export class ShiftService {
     }
 
     // Cash out: expenses or petty cash out from drawer during this shift (excluding closing reconciliation adjustment)
-    const expenses = allFinanceEvents.filter(
-      e =>
-        Boolean(e.shiftId === shiftId || e.referenceId === shiftId) &&
+    // Events recorded without a shiftId (legacy / manual entries) fall back to
+    // the shift time window for the same cashier, mirroring the receivable
+    // payments fallback above — otherwise expectedCash is overstated.
+    const expenses = allFinanceEvents.filter(e => {
+      const linkedToShift = e.shiftId
+        ? e.shiftId === shiftId || e.referenceId === shiftId
+        : Boolean(
+            e.userId === shift.userId &&
+            e.timestamp >= shift.startTime &&
+            (!shift.endTime || e.timestamp <= shift.endTime)
+          );
+      return (
+        linkedToShift &&
         e.direction === 'OUT' &&
         !e.isNonCash &&
         e.referenceType !== 'ADJUSTMENT' &&
         e.financeEventId !== shift.reconciliationEventId &&
         isDrawerStorage(e.storageId)
-    );
+      );
+    });
     const cashOut = expenses.reduce((acc, e) => acc + Number(e.amount || 0), 0);
 
     const cashIn = shift.startingCash + cashSales + cashFromReceivables;
@@ -878,5 +889,21 @@ export class ShiftService {
       .where('status')
       .equals('OPEN')
       .toArray();
+  }
+
+  /**
+   * Returns the shiftId of the OPEN shift on a device (the cash-drawer shift),
+   * or undefined when no shift is open. Never throws: callers use it only to
+   * attribute ledger entries, so a lookup failure must not block the entry.
+   */
+  static async getActiveShiftId(deviceId?: string): Promise<string | undefined> {
+    try {
+      if (!deviceId) return undefined;
+      const shift = await this.getCurrentShift(deviceId);
+      return shift?.shiftId;
+    } catch (err) {
+      console.warn('Gagal membaca shift aktif untuk atribusi kas:', err);
+      return undefined;
+    }
   }
 }

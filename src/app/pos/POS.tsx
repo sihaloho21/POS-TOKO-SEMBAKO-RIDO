@@ -938,6 +938,9 @@ export default function POS() {
         allowStoreClosedOverride: currentUser.role === 'OWNER',
         overrideAuthorizedBy,
         gajianDueDate,
+        // Idempotensi (Batch 2 Grup A): satu uuid per percobaan checkout.
+        // Retry percobaan yang sama mengembalikan penjualan yang sudah ada.
+        idempotencyKey: uuidv4(),
         partialPayment: partialConfig ? {
           paidCashAmount: partialConfig.paidCashAmount,
           remainingDebtAmount: partialConfig.remainingDebtAmount,

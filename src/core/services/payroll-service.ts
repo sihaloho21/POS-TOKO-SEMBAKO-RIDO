@@ -1,11 +1,14 @@
+import { v4 as uuidv4 } from 'uuid';
+import { format } from 'date-fns';
 import { db } from '@/core/database';
-import type { PayrollRecord, BonusCategory, PayrollBonusItem, MoneyStorageId } from '@/core/types';
+import type { PayrollRecord, BonusCategory, PayrollBonusItem, MoneyStorageId, FinanceEvent, ReceivablePayment } from '@/core/types';
 import { cloudSetDoc, cloudDeleteDoc, cloudUpdateDoc } from '@/core/firestore-realtime';
 import { AuditEngine } from '@/core/audit-engine';
 import { assertOwnerSession } from '@/core/utils/security-guard';
 import { getLocalDateString, isFutureLocalDate } from '@/core/utils/date-helper';
 import { FinanceService } from './finance-service';
 import { StaffDebtService } from './staff-debt-service';
+import { ShiftService } from './shift-service';
 
 export const DEFAULT_BONUS_CATEGORIES: Array<{ name: string; description: string }> = [];
 
@@ -261,22 +264,9 @@ export class PayrollService {
       throw new Error('Tanggal pembayaran gaji tidak boleh di masa depan.');
     }
 
-    // Duplicate period check per employee
-    const existingPeriod = await db.payrolls
-      .filter(r => {
-        if (r.periodMonth !== periodMonth || r.periodYear !== periodYear) return false;
-        if (params.employeeId && r.employeeId) {
-          return r.employeeId === params.employeeId;
-        }
-        return r.employeeName.trim().toLowerCase() === trimmedName.toLowerCase();
-      })
-      .first();
-
-    if (existingPeriod) {
-      throw new Error(
-        `Penggajian untuk ${trimmedName} pada periode ${String(periodMonth).padStart(2, '0')}/${periodYear} sudah pernah dicatat.`
-      );
-    }
+    // Duplicate period check per employee — WAJIB di dalam transaksi yang sama
+    // (lihat blok db.transaction di bawah), bukan check-then-act di luar, agar
+    // dua proses penggajian bersamaan tidak lolos berdua. Cek di sini dihapus.
 
     const now = new Date().toISOString();
     const payrollId = `pr-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
@@ -300,7 +290,13 @@ export class PayrollService {
       }
     }
 
-    // Optional automatic staff kasbon settlement via POTONG_GAJI before disbursing payroll
+    // Pra-validasi pelunasan kasbon (baca saja, di luar transaksi). Verifikasi
+    // PIN Owner cukup sekali untuk seluruh operasi potong gaji ini, bukan per
+    // kasbon. Penulisan kasbon dilakukan di dalam db.transaction di bawah
+    // (inline, meniru StaffDebtService.recordStaffKasbonPayment untuk
+    // POTONG_GAJI) karena service itu membuka transaksi + AuditEngine.log
+    // sendiri dan tidak boleh dipanggil dari dalam transaksi luar.
+    let staffDebts: Awaited<ReturnType<typeof StaffDebtService.getStaffDebts>> = [];
     if (params.settleStaffKasbon && deductions > 0) {
       if (!params.employeeId) {
         throw new Error('Pelunasan otomatis kasbon membutuhkan karyawan terdaftar.');
@@ -308,8 +304,9 @@ export class PayrollService {
       if (!params.ownerPin || !params.ownerPin.trim()) {
         throw new Error('PIN Owner wajib diisi untuk memproses pelunasan kasbon potong gaji.');
       }
+      await StaffDebtService.verifyOwnerPin(params.ownerPin.trim());
 
-      const staffDebts = (await StaffDebtService.getStaffDebts())
+      staffDebts = (await StaffDebtService.getStaffDebts())
         .filter(
           d =>
             d.cashierUser?.userId === params.employeeId &&
@@ -328,75 +325,229 @@ export class PayrollService {
           `Nominal potongan kasbon (Rp ${deductions.toLocaleString('id-ID')}) melebihi total sisa kasbon aktif karyawan (Rp ${totalActiveKasbon.toLocaleString('id-ID')}).`
         );
       }
-
-      let remainingToAllocate = deductions;
-      for (const debt of staffDebts) {
-        if (remainingToAllocate <= 0) break;
-        const payAmt = Math.min(remainingToAllocate, debt.remainingAmount);
-        await StaffDebtService.recordStaffKasbonPayment({
-          receivableId: debt.receivable.receivableId,
-          amount: payAmt,
-          paymentMethod: 'POTONG_GAJI',
-          paymentDate: cleanPaymentDate,
-          notes: `Potong Gaji periode ${String(periodMonth).padStart(2, '0')}/${periodYear} (Ref Payroll #${payrollId.slice(-6).toUpperCase()})`,
-          ownerUserId: actor.userId,
-          ownerPin: params.ownerPin.trim(),
-          deviceId: params.deviceId || 'main-pos'
-        });
-        remainingToAllocate -= payAmt;
-      }
     }
 
+    // Satu transaksi Dexie atomik: cek duplikat periode + cek saldo + pelunasan
+    // kasbon (POTONG_GAJI) + kas keluar + record payroll. Gagal di satu langkah
+    // membatalkan semuanya. Tulis lokal memakai cloudSetDoc/cloudUpdateDoc
+    // langsung (tanpa transaksi sendiri); FinanceService.recordLedgerEntry dan
+    // StaffDebtService.recordStaffKasbonPayment TIDAK dipanggil di sini karena
+    // keduanya membuka db.transaction + AuditEngine.log sendiri. Audit tetap
+    // dicatat setelah commit (AuditEngine memakai crypto.subtle).
     let financeEventId: string | undefined = undefined;
-    if (params.affectCashBalance && totalAmount > 0) {
-      const eventTimestamp =
-        cleanPaymentDate === getLocalDateString()
-          ? now
-          : new Date(`${cleanPaymentDate}T12:00:00`).toISOString();
+    let record: PayrollRecord | undefined = undefined;
+    const pendingKasbonAudits: Array<{
+      paymentId: string;
+      financeEventId: string;
+      amount: number;
+      paidAmount: number;
+      remainingAmount: number;
+      status: 'PARTIAL' | 'PAID';
+      receivableId: string;
+      isFullSettlement: boolean;
+    }> = [];
 
-      const financeEvent = await FinanceService.recordLedgerEntry({
-        amount: totalAmount,
-        storageId,
-        direction: 'OUT',
-        referenceId: payrollId,
-        referenceType: 'EXPENSE',
-        description: `Penggajian ${trimmedName} (${periodMonth}/${periodYear}) - ${params.isBackdated ? 'Histori Lampau' : 'Reguler'} [${params.paymentMethod}]`,
+    // Shift aktif perangkat (bila ada) untuk atribusi kas keluar gaji.
+    const payrollShiftId = await ShiftService.getActiveShiftId(params.deviceId || 'main-pos');
+
+    await db.transaction(
+      'rw',
+      [db.payrolls, db.financeEvents, db.receivables, db.receivablePayments, db.shifts, db.syncQueue],
+      async () => {
+        // 1. Cek duplikat periode DI DALAM transaksi yang sama.
+        const existingPeriod = await db.payrolls
+          .filter(r => {
+            if (r.periodMonth !== periodMonth || r.periodYear !== periodYear) return false;
+            if (params.employeeId && r.employeeId) {
+              return r.employeeId === params.employeeId;
+            }
+            return r.employeeName.trim().toLowerCase() === trimmedName.toLowerCase();
+          })
+          .first();
+        if (existingPeriod) {
+          throw new Error(
+            `Penggajian untuk ${trimmedName} pada periode ${String(periodMonth).padStart(2, '0')}/${periodYear} sudah pernah dicatat.`
+          );
+        }
+
+        // 2. Cek saldo ulang DI DALAM transaksi (saldo bisa berubah sejak cek awal).
+        if (params.affectCashBalance && totalAmount > 0) {
+          const balances = await FinanceService.getLedgerBalances();
+          const available = balances[storageId] || 0;
+          if (available < totalAmount) {
+            throw new Error(
+              `Saldo ${storageId.replace('_', ' ')} (Rp ${available.toLocaleString('id-ID')}) tidak mencukupi untuk membayar gaji Rp ${totalAmount.toLocaleString('id-ID')}.`
+            );
+          }
+        }
+
+        // 3. Pelunasan kasbon otomatis via POTONG_GAJI (inline).
+        if (params.settleStaffKasbon && deductions > 0) {
+          let remainingToAllocate = deductions;
+          for (const debt of staffDebts) {
+            if (remainingToAllocate <= 0) break;
+            const fresh = await db.receivables.get(debt.receivable.receivableId);
+            if (!fresh || fresh.status === 'PAID' || fresh.status === 'VOIDED' || fresh.remainingAmount <= 0) {
+              continue;
+            }
+            const payAmt = Math.min(remainingToAllocate, fresh.remainingAmount);
+            const newPaidAmount = fresh.paidAmount + payAmt;
+            const newRemainingAmount = Math.max(0, fresh.totalAmount - newPaidAmount);
+            const isFullSettlement = newRemainingAmount <= 0;
+            const newStatus: 'PARTIAL' | 'PAID' = isFullSettlement ? 'PAID' : 'PARTIAL';
+
+            const linkedShift = (await db.shifts.toArray()).find(
+              s =>
+                s.staffReceivableId === fresh.receivableId ||
+                (fresh.shiftId && s.shiftId === fresh.shiftId) ||
+                (s.shiftId && fresh.transactionId.includes(s.shiftId.slice(-8).toUpperCase()))
+            );
+
+            const paymentId = uuidv4();
+            const kasbonFinanceEventId = uuidv4();
+            const paymentRecord: ReceivablePayment = {
+              paymentId,
+              receivableId: fresh.receivableId,
+              amount: payAmt,
+              paymentMethodId: 'POTONG_GAJI',
+              moneyStorageId: 'UANG_DIGITAL',
+              userId: actor.userId,
+              deviceId: params.deviceId || 'main-pos',
+              ...(linkedShift ? { shiftId: linkedShift.shiftId } : {}),
+              financeEventId: kasbonFinanceEventId,
+              timestamp: now,
+              paymentDate: cleanPaymentDate,
+              notes: `Potong Gaji periode ${String(periodMonth).padStart(2, '0')}/${periodYear} (Ref Payroll #${payrollId.slice(-6).toUpperCase()})`
+            };
+            const kasbonFinanceEvent: FinanceEvent = {
+              financeEventId: kasbonFinanceEventId,
+              amount: payAmt,
+              storageId: 'WARUNG',
+              direction: 'OUT',
+              referenceId: fresh.receivableId,
+              referenceType: 'POTONG_GAJI',
+              isNonCash: true,
+              description: `Potong Gaji Kasbon Kasir #${fresh.transactionId}${
+                linkedShift ? ` [Shift #${linkedShift.shiftId.slice(-6).toUpperCase()}]` : ''
+              }`,
+              userId: actor.userId,
+              deviceId: params.deviceId || 'main-pos',
+              ...(linkedShift ? { shiftId: linkedShift.shiftId } : {}),
+              timestamp: now
+            };
+
+            await cloudUpdateDoc('receivables', fresh.receivableId, {
+              paidAmount: newPaidAmount,
+              remainingAmount: newRemainingAmount,
+              status: newStatus,
+              updatedAt: now
+            });
+            await cloudSetDoc('receivablePayments', paymentId, paymentRecord);
+            await cloudSetDoc('financeEvents', kasbonFinanceEventId, kasbonFinanceEvent);
+
+            if (linkedShift) {
+              const shiftNote = `[${format(new Date(now), 'dd/MM/yyyy HH:mm')}] ${
+                isFullSettlement ? 'LUNAS' : 'Cicilan'
+              } Rp ${payAmt.toLocaleString()} (POTONG_GAJI)`;
+              await cloudUpdateDoc('shifts', linkedShift.shiftId, {
+                endNotes: linkedShift.endNotes ? `${linkedShift.endNotes} | ${shiftNote}` : shiftNote
+              });
+            }
+
+            pendingKasbonAudits.push({
+              paymentId,
+              financeEventId: kasbonFinanceEventId,
+              amount: payAmt,
+              paidAmount: newPaidAmount,
+              remainingAmount: newRemainingAmount,
+              status: newStatus,
+              receivableId: fresh.receivableId,
+              isFullSettlement
+            });
+            remainingToAllocate -= payAmt;
+          }
+          if (remainingToAllocate > 0) {
+            throw new Error(
+              `Sisa kasbon aktif karyawan berubah saat pemrosesan (kurang Rp ${remainingToAllocate.toLocaleString('id-ID')}). Penggajian dibatalkan; silakan ulangi.`
+            );
+          }
+        }
+
+        // 4. Kas keluar penggajian (inline, meniru FinanceService.recordLedgerEntry).
+        if (params.affectCashBalance && totalAmount > 0) {
+          const eventTimestamp =
+            cleanPaymentDate === getLocalDateString()
+              ? now
+              : new Date(`${cleanPaymentDate}T12:00:00`).toISOString();
+          const financeEvent: FinanceEvent = {
+            financeEventId: uuidv4(),
+            amount: totalAmount,
+            storageId,
+            direction: 'OUT',
+            referenceId: payrollId,
+            referenceType: 'EXPENSE',
+            description: `Penggajian ${trimmedName} (${periodMonth}/${periodYear}) - ${params.isBackdated ? 'Histori Lampau' : 'Reguler'} [${params.paymentMethod}]`,
+            userId: actor.userId,
+            deviceId: params.deviceId || 'main-pos',
+            ...(payrollShiftId ? { shiftId: payrollShiftId } : {}),
+            timestamp: eventTimestamp
+          };
+          await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent);
+          financeEventId = financeEvent.financeEventId;
+        }
+
+        // 5. Record payroll.
+        record = {
+          id: payrollId,
+          employeeId: params.employeeId,
+          employeeName: trimmedName,
+          periodMonth,
+          periodYear,
+          paymentDate: cleanPaymentDate,
+          baseSalary,
+          bonuses: (params.bonuses || []).map(b => ({
+            categoryId: b.categoryId,
+            categoryName: b.categoryName,
+            amount: Number(b.amount) || 0,
+            notes: b.notes?.trim()
+          })),
+          totalBonus,
+          deductions,
+          totalAmount,
+          paymentMethod: params.paymentMethod,
+          notes: params.notes?.trim(),
+          isBackdated: Boolean(params.isBackdated),
+          affectCashBalance: Boolean(params.affectCashBalance),
+          financeEventId,
+          createdBy: actor.userId,
+          createdAt: now,
+          updatedAt: now
+        };
+        await cloudSetDoc('payrolls', payrollId, record);
+      }
+    );
+
+    // Post-commit: audit log (di luar transaksi).
+    for (const ka of pendingKasbonAudits) {
+      await AuditEngine.log({
         userId: actor.userId,
         role: actor.role,
         deviceId: params.deviceId || 'main-pos',
-        timestamp: eventTimestamp
+        action: ka.isFullSettlement ? 'FULL_SETTLE_STAFF_KASBON' : 'PARTIAL_REPAY_STAFF_KASBON',
+        module: 'KASBON_MANAGEMENT',
+        referenceId: ka.receivableId,
+        after: {
+          paymentId: ka.paymentId,
+          financeEventId: ka.financeEventId,
+          amount: ka.amount,
+          paymentMethod: 'POTONG_GAJI',
+          paidAmount: ka.paidAmount,
+          remainingAmount: ka.remainingAmount,
+          status: ka.status
+        }
+
       });
-      financeEventId = financeEvent.financeEventId;
     }
-
-    const record: PayrollRecord = {
-      id: payrollId,
-      employeeId: params.employeeId,
-      employeeName: trimmedName,
-      periodMonth,
-      periodYear,
-      paymentDate: cleanPaymentDate,
-      baseSalary,
-      bonuses: (params.bonuses || []).map(b => ({
-        categoryId: b.categoryId,
-        categoryName: b.categoryName,
-        amount: Number(b.amount) || 0,
-        notes: b.notes?.trim()
-      })),
-      totalBonus,
-      deductions,
-      totalAmount,
-      paymentMethod: params.paymentMethod,
-      notes: params.notes?.trim(),
-      isBackdated: Boolean(params.isBackdated),
-      affectCashBalance: Boolean(params.affectCashBalance),
-      financeEventId,
-      createdBy: actor.userId,
-      createdAt: now,
-      updatedAt: now
-    };
-
-    await cloudSetDoc('payrolls', payrollId, record);
 
     await AuditEngine.log({
       userId: actor.userId,
@@ -408,8 +559,9 @@ export class PayrollService {
       after: record
     });
 
-    return record;
+    return record!;
   }
+
 
   /**
    * Delete a payroll record and roll back any associated financeEvent from both Cloud & Local.
