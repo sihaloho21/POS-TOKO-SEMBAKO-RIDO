@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { doc, onSnapshot, enableNetwork, getDocFromServer } from 'firebase/firestore';
+import { doc, onSnapshot, getDocFromServer } from 'firebase/firestore';
 import { db as firestoreDb, auth } from '@/firebase/config';
 import { useCloudAuthStore } from '@/core/services/cloud-auth-service';
 
@@ -16,6 +16,25 @@ export interface FirestoreConnectionInfo {
   errorMessage: string | null;
   isFromCache: boolean;
   retryConnection: () => Promise<boolean>;
+}
+
+let inflightServerPing: Promise<{ ok: boolean; latencyMs: number | null; error?: string }> | null = null;
+
+async function runSingleServerPing(): Promise<{ ok: boolean; latencyMs: number | null; error?: string }> {
+  if (inflightServerPing) return inflightServerPing;
+  inflightServerPing = (async () => {
+    const start = performance.now();
+    try {
+      await getDocFromServer(doc(firestoreDb, 'settings', 'store'));
+      const ping = Math.max(1, Math.round(performance.now() - start));
+      return { ok: true, latencyMs: ping };
+    } catch (err: any) {
+      return { ok: false, latencyMs: null, error: err?.message || String(err) };
+    } finally {
+      inflightServerPing = null;
+    }
+  })();
+  return inflightServerPing;
 }
 
 export function useFirestoreConnection(): FirestoreConnectionInfo {
@@ -54,31 +73,28 @@ export function useFirestoreConnection(): FirestoreConnectionInfo {
       return false;
     }
 
-    try {
-      await enableNetwork(firestoreDb);
-      const start = performance.now();
-      await getDocFromServer(doc(firestoreDb, 'settings', 'store'));
-      const ping = Math.max(1, Math.round(performance.now() - start));
-      setLatencyMs(ping);
+    const result = await runSingleServerPing();
+    if (result.ok) {
+      setLatencyMs(result.latencyMs);
       setIsFromCache(false);
       setState('ONLINE');
       setErrorMessage(null);
       setLastConnectedAt(new Date());
       return true;
-    } catch (err: any) {
-      const msg = err?.message || String(err);
-      if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
-        setState('OFFLINE');
-        setErrorMessage('Izin sinkronisasi cloud ditolak. Periksa akun Google yang terhubung.');
-      } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        setState('OFFLINE');
-        setErrorMessage('Koneksi internet terputus. Data tetap tersimpan aman di perangkat.');
-      } else {
-        setState('RECONNECTING');
-        setErrorMessage('Menunggu respons server Cloud Firestore...');
-      }
-      return false;
     }
+
+    const msg = result.error || '';
+    if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
+      setState('OFFLINE');
+      setErrorMessage('Izin sinkronisasi cloud ditolak. Periksa akun Google yang terhubung.');
+    } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setState('OFFLINE');
+      setErrorMessage('Koneksi internet terputus. Data tetap tersimpan aman di perangkat.');
+    } else {
+      setState('RECONNECTING');
+      setErrorMessage('Menunggu respons server Cloud Firestore...');
+    }
+    return false;
   }, [isCloudAuthenticated]);
 
   const retryConnection = useCallback(async (): Promise<boolean> => {
@@ -87,14 +103,7 @@ export function useFirestoreConnection(): FirestoreConnectionInfo {
     setErrorMessage('Menyambungkan kembali ke Cloud Firestore...');
 
     try {
-      await enableNetwork(firestoreDb);
       return await measureServerPing();
-    } catch (err: any) {
-      console.warn('Firestore enableNetwork retry error:', err);
-      const online = typeof navigator !== 'undefined' ? navigator.onLine : true;
-      setState(online ? 'RECONNECTING' : 'OFFLINE');
-      setErrorMessage(err?.message || 'Gagal menyambungkan kembali ke Cloud Firestore.');
-      return false;
     } finally {
       setIsRetrying(false);
     }
@@ -105,12 +114,7 @@ export function useFirestoreConnection(): FirestoreConnectionInfo {
       setIsBrowserOnline(true);
       if (!isCloudAuthenticated) return;
       setState('RECONNECTING');
-      try {
-        await enableNetwork(firestoreDb);
-        await measureServerPing();
-      } catch (err) {
-        console.warn('Auto enableNetwork upon online event error:', err);
-      }
+      await measureServerPing();
     };
 
     const handleOffline = () => {

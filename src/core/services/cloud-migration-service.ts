@@ -2,6 +2,7 @@ import { doc, writeBatch, collection, getDocs } from 'firebase/firestore';
 import { db as firestoreDb, auth } from '@/firebase/config';
 import { db as localDb } from '@/core/database';
 import { useAuthStore } from '@/core/auth-store';
+import { SyncEngine } from '@/core/sync-engine';
 
 export interface SyncStats {
   downloaded: number;
@@ -89,6 +90,11 @@ export class CloudMigrationService {
     const failedCollections: string[] = [];
 
     try {
+      // Flush and await any active SyncEngine writes first so queue items aren't double-written concurrently
+      await SyncEngine.waitForIdle();
+      await SyncEngine.processQueue().catch((err) => console.warn('Pre-sync queue flush warning:', err));
+      await SyncEngine.waitForIdle();
+
       for (const map of this.SYNC_MAPPINGS) {
         if (map.ownerOnly && !isOwner) continue;
 
@@ -137,8 +143,9 @@ export class CloudMigrationService {
             const id = String(item[idField] || item.id || '');
             if (!id || cloudIdSet.has(id) || pendingDeleteIds.has(id)) return false;
             if (colName === 'settings' && !SHARED_SETTINGS_IDS.has(id)) return false;
-            // If pending upsert exists in syncQueue or record has never been synced to cloud, upload safely
-            return pendingUpsertIds.has(id) || !item.syncStatus || item.syncStatus !== 'SYNCED';
+            // Queued items in syncQueue are owned by SyncEngine; only upload unqueued legacy local-only records
+            if (pendingUpsertIds.has(id)) return false;
+            return !item.syncStatus || item.syncStatus !== 'SYNCED';
           });
 
           if (localOnlyToUpload.length > 0 && isOwner) {

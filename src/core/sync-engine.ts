@@ -172,6 +172,12 @@ export class SyncEngine {
     return Boolean(user && !user.isAnonymous && user.emailVerified);
   }
 
+  static async waitForIdle(): Promise<void> {
+    if (this.activeLock) {
+      await this.activeLock.catch(() => undefined);
+    }
+  }
+
   static async processQueue(): Promise<void> {
     if (!navigator.onLine) return;
     if (this.activeLock) return; // Avoid queueing duplicate periodic background cycles

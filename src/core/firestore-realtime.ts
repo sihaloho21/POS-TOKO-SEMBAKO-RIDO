@@ -9,6 +9,7 @@ import {
 import { db as firestoreDb, auth } from '@/firebase/config';
 import { db as localDb } from '@/core/database';
 import { SyncEngine } from './sync-engine';
+import { useCloudAuthStore } from './services/cloud-auth-service';
 
 export { firestoreDb, auth };
 
@@ -58,6 +59,9 @@ export function useFirestoreCollection<T = any>(
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<Error | null>(null);
   const snapshotGenRef = useRef<number>(0);
+  const isCloudReady = useCloudAuthStore((s) =>
+    Boolean(s.isCloudConnected && s.firebaseUser && !s.firebaseUser.isAnonymous && s.firebaseUser.emailVerified)
+  );
 
   // Prefill from local Dexie for instant UI rendering
   useEffect(() => {
@@ -72,23 +76,33 @@ export function useFirestoreCollection<T = any>(
             if (localItems && localItems.length > 0) {
               setData((prev) => (prev.length === 0 ? localItems : prev));
               setLoading(false);
+            } else if (!isCloudReady) {
+              setLoading(false);
             }
           })
           .catch((err: any) => {
             console.warn(`Local Dexie prefill failed for [${collectionName}]:`, err);
+            if (active && !isCloudReady) setLoading(false);
           });
+      } else if (!isCloudReady) {
+        setLoading(false);
       }
     } catch (err: any) {
       console.warn(`Prefill setup error for [${collectionName}]:`, err);
+      if (active && !isCloudReady) setLoading(false);
     }
     return () => {
       active = false;
     };
-  }, [collectionName]);
+  }, [collectionName, isCloudReady]);
 
   const constraintSignature = JSON.stringify(constraints.map((c) => c.type));
 
   useEffect(() => {
+    if (!isCloudReady) {
+      return;
+    }
+
     let isMounted = true;
     try {
       const colRef = collection(firestoreDb, collectionName);
@@ -235,7 +249,7 @@ export function useFirestoreCollection<T = any>(
       setError(err);
       setLoading(false);
     }
-  }, [collectionName, constraintSignature, syncToLocal]);
+  }, [collectionName, constraintSignature, syncToLocal, isCloudReady]);
 
   return { data, loading, error };
 }
@@ -247,10 +261,13 @@ export function useFirestoreDoc<T = any>(collectionName: string, docId?: string 
   const [docData, setDocData] = useState<T | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<Error | null>(null);
+  const isCloudReady = useCloudAuthStore((s) =>
+    Boolean(s.isCloudConnected && s.firebaseUser && !s.firebaseUser.isAnonymous && s.firebaseUser.emailVerified)
+  );
 
   useEffect(() => {
-    if (!docId) {
-      setDocData(null);
+    if (!docId || !isCloudReady) {
+      if (!docId) setDocData(null);
       setLoading(false);
       return;
     }
@@ -286,7 +303,7 @@ export function useFirestoreDoc<T = any>(collectionName: string, docId?: string 
       setError(err);
       setLoading(false);
     }
-  }, [collectionName, docId]);
+  }, [collectionName, docId, isCloudReady]);
 
   return { data: docData, loading, error };
 }
