@@ -101,6 +101,30 @@ export default function AccountSettings() {
         updatedAt: new Date().toISOString(),
       };
       await cloudSetDoc('users', target.userId, updated);
+      // Nonaktifkan juga undangannya saat akun dinonaktifkan: bila dokumen
+      // akun dihapus belakangan selagi undangan masih ACTIVE, login Google
+      // berikutnya membuat ulang akun itu. Saat akun diaktifkan kembali,
+      // undangan dibiarkan apa adanya (dokumen akun yang sudah ada yang
+      // menentukan akses).
+      if (nextStatus === 'INACTIVE') {
+        const inviteId =
+          target.userId.startsWith('invite_')
+            ? null
+            : target.invitedFromId ||
+              (target.email ? await getStaffInviteDocId(target.email) : null);
+        if (inviteId) {
+          const inviteDoc: User = {
+            userId: inviteId,
+            name: target.name,
+            email: target.email,
+            role: target.role,
+            status: 'INACTIVE',
+            createdAt: target.createdAt,
+            updatedAt: new Date().toISOString(),
+          };
+          await cloudSetDoc('users', inviteId, inviteDoc).catch(() => {});
+        }
+      }
       await AuditEngine.log({
         userId: currentUser.userId,
         role: currentUser.role,
@@ -122,6 +146,20 @@ export default function AccountSettings() {
   const handleDeleteUser = async (target: User) => {
     if (!isOwner || !currentUser || target.userId === currentUser.userId) return;
     try {
+      // Cabut dulu undangannya (fail-closed): bila akun dihapus tapi undangan
+      // tetap ACTIVE, login Google berikutnya membuat ulang akun staf itu
+      // otomatis dengan role yang sama. Hapus dokumen invite_ agar akses
+      // benar-benar tercabut.
+      let revokedInviteId: string | null = null;
+      const inviteId =
+        target.userId.startsWith('invite_')
+          ? target.userId
+          : target.invitedFromId ||
+            (target.email ? await getStaffInviteDocId(target.email) : null);
+      if (inviteId && inviteId !== target.userId) {
+        await cloudDeleteDoc('users', inviteId);
+        revokedInviteId = inviteId;
+      }
       await cloudDeleteDoc('users', target.userId);
       await AuditEngine.log({
         userId: currentUser.userId,
@@ -130,11 +168,35 @@ export default function AccountSettings() {
         action: 'DELETE_USER',
         module: 'AUTH',
         referenceId: target.userId,
-        before: { name: target.name, email: target.email, role: target.role },
+        before: { name: target.name, email: target.email, role: target.role, revokedInviteId },
       }).catch(() => {});
-      addToast(`Akses untuk ${target.name} telah dihapus.`, 'info');
+      addToast(
+        `Akses untuk ${target.name} telah dihapus${revokedInviteId ? ' dan undangannya dicabut' : ''}.`,
+        'info'
+      );
     } catch (err: any) {
       addToast(err?.message || 'Gagal menghapus akun pengguna.', 'error');
+    }
+  };
+
+  // Cabut satu undangan Google (termasuk yang sudah diklaim) tanpa menghapus
+  // akun UID-nya — dipakai dari daftar undangan di bawah.
+  const handleRevokeInvite = async (invite: User) => {
+    if (!isOwner || !currentUser) return;
+    try {
+      await cloudDeleteDoc('users', invite.userId);
+      await AuditEngine.log({
+        userId: currentUser.userId,
+        role: currentUser.role,
+        deviceId,
+        action: 'REVOKE_STAFF_INVITE',
+        module: 'AUTH',
+        referenceId: invite.userId,
+        before: { name: invite.name, email: invite.email, role: invite.role },
+      }).catch(() => {});
+      addToast(`Undangan untuk ${invite.email} telah dicabut.`, 'info');
+    } catch (err: any) {
+      addToast(err?.message || 'Gagal mencabut undangan.', 'error');
     }
   };
 
@@ -365,6 +427,93 @@ export default function AccountSettings() {
               <p className="text-xs text-slate-500 py-4 text-center">
                 Belum ada data akun pengguna tersinkronisasi.
               </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Daftar Undangan Google — termasuk yang sudah diklaim.
+          Undangan yang sudah diklaim sengaja ditampilkan di sini agar Owner
+          bisa mencabutnya: menghapus akun UID saja tidak cukup, karena
+          undangan ACTIVE membuat akun itu terlahir kembali saat login. */}
+      {isOwner && (
+        <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-xs">
+          <div className="flex items-center gap-3 mb-4">
+            <div className="p-2.5 rounded-2xl bg-amber-50 text-amber-600">
+              <Mail size={20} />
+            </div>
+            <div>
+              <h3 className="text-base font-black text-slate-900 uppercase tracking-tight">
+                Undangan Google
+              </h3>
+              <p className="text-xs text-slate-500">
+                Semua undangan yang pernah dibuat, termasuk yang sudah diklaim. Cabut undangan di sini agar akses
+                benar-benar berhenti — menghapus akun saja tidak cukup.
+              </p>
+            </div>
+          </div>
+
+          <div className="divide-y divide-slate-100">
+            {users
+              .filter((u) => u.userId.startsWith('invite_'))
+              .map((invite) => {
+                const claimedBy = users.find((u) => u.invitedFromId === invite.userId);
+                return (
+                  <div
+                    key={invite.userId}
+                    className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm text-slate-900">{invite.name}</span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider ${
+                            invite.role === 'OWNER'
+                              ? 'bg-blue-100 text-blue-800'
+                              : 'bg-emerald-100 text-emerald-800'
+                          }`}
+                        >
+                          {invite.role}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider ${
+                            invite.status === 'ACTIVE'
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : 'bg-slate-100 text-slate-500 border border-slate-200'
+                          }`}
+                        >
+                          {invite.status === 'ACTIVE' ? 'Aktif' : 'Nonaktif'}
+                        </span>
+                        {claimedBy ? (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 text-indigo-700">
+                            Sudah diklaim oleh {claimedBy.name}
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                            Menunggu Login Pertama
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs font-mono text-slate-500 mt-0.5 truncate">
+                        {invite.email || 'Belum tertaut email Google'}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleRevokeInvite(invite)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-rose-200 hover:bg-rose-50 text-xs font-bold text-rose-700 cursor-pointer shrink-0"
+                      title="Cabut undangan"
+                    >
+                      <Trash2 size={13} />
+                      <span>Cabut Undangan</span>
+                    </button>
+                  </div>
+                );
+              })}
+
+            {users.filter((u) => u.userId.startsWith('invite_')).length === 0 && (
+              <p className="text-xs text-slate-500 py-4 text-center">Belum ada undangan yang dibuat.</p>
             )}
           </div>
         </div>

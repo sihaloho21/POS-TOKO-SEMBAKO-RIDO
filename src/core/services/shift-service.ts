@@ -12,6 +12,7 @@ const RESOLVED_DISCREPANCY_STATUSES = new Set([
   'APPROVED',
   'CHARGED_TO_CASHIER',
   'STORE_EXPENSE',
+  'REJECTED',
 ]);
 
 export interface ShiftClosingMetrics {
@@ -319,11 +320,54 @@ export class ShiftService {
   }
 
   /**
+   * Books the reconciliation FinanceEvent for a shift discrepancy.
+   * The event adjusts the WARUNG drawer by |discrepancy| and must only be
+   * booked once a discrepancy is accepted (Owner approval, within-tolerance
+   * close, charge to cashier, or store expense) — never while it is still
+   * PENDING. Returns the event id, or undefined when there is no discrepancy
+   * or one was already booked for this shift.
+   */
+  private static async bookReconciliationEvent(params: {
+    shift: CashierShift;
+    discrepancy: number;
+    endTimestamp: string;
+    deviceId?: string;
+    actorUserId: string;
+  }): Promise<string | undefined> {
+    const { shift, discrepancy } = params;
+    if (discrepancy === 0 || shift.reconciliationEventId) return shift.reconciliationEventId;
+
+    const reconciliationEventId = uuidv4();
+    const reconciliationEvent: FinanceEvent = {
+      financeEventId: reconciliationEventId,
+      amount: Math.abs(discrepancy),
+      storageId: 'WARUNG',
+      direction: discrepancy > 0 ? 'IN' : 'OUT',
+      referenceId: shift.shiftId,
+      referenceType: 'ADJUSTMENT',
+      description: `Rekonsiliasi selisih tutup shift #${shift.shiftId.slice(-6).toUpperCase()} (${discrepancy > 0 ? 'Surplus' : 'Defisit'})`,
+      userId: params.actorUserId,
+      deviceId: params.deviceId || shift.deviceId,
+      shiftId: shift.shiftId,
+      timestamp: params.endTimestamp
+    };
+
+    await db.financeEvents.add(reconciliationEvent);
+    await cloudSetDoc('financeEvents', reconciliationEvent.financeEventId, reconciliationEvent);
+    return reconciliationEventId;
+  }
+
+  /**
    * Performs clock out / closing with full discrepancy audit and reconciliation.
    * Enforces:
    * - active session role validation
    * - discrepancy reason required
    * - discrepancies exceeding threshold entered by Kasir are routed to Owner audit queue (PENDING)
+   * - the reconciliation/adjustment event is booked ONLY when the discrepancy
+   *   is accepted at close time (Owner closing, or within tolerance). A PENDING
+   *   over-threshold discrepancy books nothing until the Owner approves it
+   *   (approveShiftDiscrepancy) or accepts it as a charge/store expense —
+   *   so a cashier cannot unilaterally write a large deficit into the books.
    * - generates reconciliation/adjustment event without directly modifying the transactions ledger
    */
   static async clockOut(params: {
@@ -385,26 +429,20 @@ export class ShiftService {
       ? (endNotes ? `${shift.notes} | Tutup: ${endNotes}` : shift.notes)
       : endNotes;
 
-    // Generate reconciliation/adjustment event if discrepancy !== 0
+    // Generate reconciliation/adjustment event ONLY when the discrepancy is
+    // accepted at close time (Owner closing, or within tolerance). A PENDING
+    // over-threshold discrepancy entered by a cashier books nothing yet —
+    // the event is created later by approveShiftDiscrepancy /
+    // resolveDiscrepancyToStaffReceivable / resolveDiscrepancyToStoreExpense.
     let reconciliationEventId: string | undefined;
-    if (discrepancy !== 0) {
-      reconciliationEventId = uuidv4();
-      const reconciliationEvent: FinanceEvent = {
-        financeEventId: reconciliationEventId,
-        amount: Math.abs(discrepancy),
-        storageId: 'WARUNG',
-        direction: discrepancy > 0 ? 'IN' : 'OUT',
-        referenceId: params.shiftId,
-        referenceType: 'ADJUSTMENT',
-        description: `Rekonsiliasi selisih tutup shift #${params.shiftId.slice(-6).toUpperCase()} (${discrepancy > 0 ? 'Surplus' : 'Defisit'})`,
-        userId: actor.userId,
+    if (discrepancy !== 0 && approvedByOwner) {
+      reconciliationEventId = await this.bookReconciliationEvent({
+        shift,
+        discrepancy,
+        endTimestamp,
         deviceId: params.currentDeviceId || shift.deviceId,
-        shiftId: params.shiftId,
-        timestamp: endTimestamp
-      };
-
-      await db.financeEvents.add(reconciliationEvent);
-      await cloudSetDoc('financeEvents', reconciliationEvent.financeEventId, reconciliationEvent);
+        actorUserId: actor.userId
+      });
     }
 
     const updatedShift: CashierShift = {
@@ -526,6 +564,18 @@ export class ShiftService {
         : shift.endNotes
     };
 
+    // The discrepancy was PENDING, so no reconciliation event was booked at
+    // close time. Book it now that the Owner has accepted the discrepancy.
+    if ((shift.discrepancy || 0) !== 0 && !shift.reconciliationEventId) {
+      updatedShift.reconciliationEventId = await this.bookReconciliationEvent({
+        shift,
+        discrepancy: shift.discrepancy || 0,
+        endTimestamp: timestamp,
+        deviceId: shift.deviceId,
+        actorUserId: actor.userId
+      });
+    }
+
     await db.shifts.put(updatedShift);
     await cloudSetDoc('shifts', params.shiftId, updatedShift);
 
@@ -556,6 +606,82 @@ export class ShiftService {
       module: 'SHIFT',
       referenceId: params.shiftId,
       reason: params.notes || 'Owner menyetujui selisih shift',
+      before: shift,
+      after: updatedShift
+    });
+
+    return updatedShift;
+  }
+
+  /**
+   * Rejects a shift discrepancy in the Owner Approval Workflow.
+   * The shift stays CLOSED, but the discrepancy is NOT booked to the cash
+   * book (no reconciliation FinanceEvent is created) and the cashier is not
+   * charged — the Owner refuses to accept the reported figures. The
+   * discrepancy remains visible as REJECTED with the Owner's notes, so the
+   * cashier must recount / re-close with correct figures instead.
+   */
+  static async rejectShiftDiscrepancy(params: {
+    shiftId: string;
+    ownerUserId: string;
+    ownerName: string;
+    notes?: string;
+  }): Promise<CashierShift> {
+    const actor = await assertOwnerSession(
+      params.ownerUserId,
+      'Akses ditolak: Hanya Owner yang berwenang menolak selisih shift.'
+    );
+
+    const shift = await db.shifts.get(params.shiftId);
+    if (!shift) throw new Error('Shift tidak ditemukan.');
+
+    if (RESOLVED_DISCREPANCY_STATUSES.has(shift.discrepancyApprovalStatus || '')) {
+      throw new Error('Selisih shift ini sudah selesai ditindaklanjuti sebelumnya.');
+    }
+
+    const timestamp = new Date().toISOString();
+    const rejecterName = actor.name || params.ownerName;
+    const resolutionNotes = params.notes?.trim() || 'Selisih ditolak Owner — angka tutup shift tidak diterima, hitung ulang kas.';
+    const updatedShift: CashierShift = {
+      ...shift,
+      discrepancyApprovalStatus: 'REJECTED',
+      discrepancyResolvedBy: rejecterName,
+      discrepancyResolvedAt: timestamp,
+      discrepancyResolutionNotes: resolutionNotes,
+      endNotes: shift.endNotes
+        ? `${shift.endNotes} | Ditolak Owner: ${resolutionNotes}`
+        : `Ditolak Owner: ${resolutionNotes}`
+    };
+
+    await db.shifts.put(updatedShift);
+    await cloudSetDoc('shifts', params.shiftId, updatedShift);
+
+    const conflict = await db.conflicts
+      .where('entityId')
+      .equals(params.shiftId)
+      .first();
+
+    if (conflict) {
+      await cloudUpdateDoc('conflicts', conflict.conflictId, {
+        status: 'RESOLVED',
+        resolvedBy: rejecterName,
+        resolvedAt: timestamp,
+        details: {
+          ...conflict.details,
+          resolution: 'REJECTED',
+          notes: resolutionNotes
+        }
+      });
+    }
+
+    await AuditEngine.log({
+      userId: actor.userId,
+      role: actor.role,
+      deviceId: shift.deviceId,
+      action: 'REJECT_SHIFT_DISCREPANCY',
+      module: 'SHIFT',
+      referenceId: params.shiftId,
+      reason: resolutionNotes,
       before: shift,
       after: updatedShift
     });
@@ -707,12 +833,28 @@ export class ShiftService {
     await db.receivables.add(staffReceivable);
     await cloudSetDoc('receivables', receivableId, staffReceivable);
 
+    // The discrepancy was PENDING, so no reconciliation event was booked at
+    // close time. The deficit is real cash short, so book it now that the
+    // Owner accepts it as a charge to the cashier (the receivable is the
+    // claim to recover it, the event is the cash-book adjustment).
+    let reconciliationEventId = shift.reconciliationEventId;
+    if (discrepancy !== 0 && !reconciliationEventId) {
+      reconciliationEventId = await this.bookReconciliationEvent({
+        shift,
+        discrepancy,
+        endTimestamp: timestamp,
+        deviceId: shift.deviceId,
+        actorUserId: actor.userId
+      });
+    }
+
     const updatedShift: CashierShift = {
       ...shift,
       discrepancyApprovalStatus: 'CHARGED_TO_CASHIER',
       discrepancyResolvedBy: ownerUser.name,
       discrepancyResolvedAt: timestamp,
       discrepancyResolutionNotes: resolutionNotes,
+      reconciliationEventId,
       staffReceivableId: receivableId,
       endNotes: shift.endNotes 
         ? `${shift.endNotes} | Tanggungan Kasir: Rp ${amountToCharge.toLocaleString()} (${resolutionNotes})` 
@@ -781,12 +923,27 @@ export class ShiftService {
     const timestamp = new Date().toISOString();
     const resolutionNotes = params.notes?.trim() || 'Disetujui sebagai beban toleransi operasional / pembulatan toko';
 
+    // The discrepancy was PENDING, so no reconciliation event was booked at
+    // close time. Book it now that the Owner accepts the discrepancy as a
+    // store expense.
+    let reconciliationEventId = shift.reconciliationEventId;
+    if ((shift.discrepancy || 0) !== 0 && !reconciliationEventId) {
+      reconciliationEventId = await this.bookReconciliationEvent({
+        shift,
+        discrepancy: shift.discrepancy || 0,
+        endTimestamp: timestamp,
+        deviceId: shift.deviceId,
+        actorUserId: actor.userId
+      });
+    }
+
     const updatedShift: CashierShift = {
       ...shift,
       discrepancyApprovalStatus: 'STORE_EXPENSE',
       discrepancyResolvedBy: ownerUser.name,
       discrepancyResolvedAt: timestamp,
       discrepancyResolutionNotes: resolutionNotes,
+      reconciliationEventId,
       endNotes: shift.endNotes 
         ? `${shift.endNotes} | Beban Toko: ${resolutionNotes}` 
         : `Beban Toko: ${resolutionNotes}`
