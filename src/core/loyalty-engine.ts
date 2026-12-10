@@ -283,6 +283,67 @@ export class LoyaltyEngine {
   }
 
   /**
+   * Kembalikan poin yang dulu ditukar (REDEEM) ke saldo pelanggan,
+   * di DALAM transaksi Dexie pemanggil (dipakai
+   * TransactionEngine.processReturnOrVoid / processQuickRefund —
+   * follow-up Batch 3: poin tukar hangus saat void/return).
+   *
+   * Pola sama seperti redeemPointsInTx: method ini TIDAK membuka
+   * db.transaction sendiri dan TIDAK menulis audit log; pemanggil
+   * sudah berada di dalam transaksi atomik (tabel loyaltyEvents,
+   * customers, syncQueue, transactions tercakup) dan audit ditulis
+   * pemanggil setelah commit. Bila transaksi pemanggil gagal,
+   * pengembalian poin ikut rollback — poin tidak berubah.
+   *
+   * Event memakai tipe baru 'REFUND' (poin positif: poin kembali ke
+   * saldo), BUKAN 'REDEEM' baru dan bukan 'REVERSAL': REVERSAL
+   * membalik poin EARN (poin negatif, mengurangi totalEarned di
+   * statistik), sedangkan REFUND membatalkan penukaran (mengurangi
+   * totalRedeemed di statistik). 'REFUND' juga sudah ditambahkan ke
+   * isValidLoyaltyEvent di firestore.rules/DRAFT_firestore.rules
+   * agar event ini lolos sinkronisasi cloud.
+   *
+   * Mengembalikan jumlah poin yang benar-benar dikreditkan (0 bila
+   * poin <= 0 atau pelanggan tidak ditemukan — pelanggan yang
+   * terhapus tidak boleh menggagalkan void/return).
+   */
+  static async refundRedeemedPointsInTx(params: {
+    customerId: string;
+    points: number;
+    transactionId: string;
+    returnTransactionId?: string;
+    receiptNumber?: string;
+    batchId?: string;
+    timestamp: string;
+  }): Promise<number> {
+    const cleanPoints = Math.floor(Number(params.points));
+    if (!Number.isFinite(cleanPoints) || cleanPoints <= 0) return 0;
+
+    const customer = await db.customers.get(params.customerId);
+    if (!customer) return 0;
+
+    const event: LoyaltyEvent = {
+      loyaltyEventId: uuidv4(),
+      customerId: params.customerId,
+      type: 'REFUND',
+      points: cleanPoints,
+      referenceId: params.returnTransactionId || params.transactionId,
+      referenceType: 'TRANSACTION',
+      timestamp: params.timestamp,
+      notes: `Pengembalian poin tukar (void/retur) Nota #${params.receiptNumber || params.transactionId}`,
+    };
+
+    await cloudSetDoc('loyaltyEvents', event.loyaltyEventId, event, {
+      ...(params.batchId ? { batchId: params.batchId } : {}),
+    });
+    await cloudUpdateDoc('customers', params.customerId, {
+      loyaltyPoints: (customer.loyaltyPoints || 0) + cleanPoints,
+      updatedAt: params.timestamp,
+    });
+    return cleanPoints;
+  }
+
+  /**
    * Get full audit history of loyalty events for customer.
    */
   static async getHistory(customerId: string): Promise<LoyaltyEvent[]> {
@@ -317,6 +378,10 @@ export class LoyaltyEngine {
         totalEarned = Math.max(0, totalEarned + ev.points);
       } else if (ev.type === 'REDEEM') {
         totalRedeemed += Math.abs(ev.points);
+      } else if (ev.type === 'REFUND') {
+        // Pengembalian poin tukar (void/retur): total yang "ditukar"
+        // bersih berkurang, bukan total yang "diperoleh" bertambah.
+        totalRedeemed = Math.max(0, totalRedeemed - Math.abs(ev.points));
       }
     }
 

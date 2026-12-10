@@ -172,6 +172,14 @@ export interface Transaction {
    * 0 / undefined = tidak ada penukaran poin.
    */
   loyaltyPointsRedeemed?: number;
+  /**
+   * Poin tukar yang SUDAH dikembalikan ke pelanggan lewat void/retur
+   * (follow-up Batch 3). Kumulatif; tidak pernah melebihi
+   * loyaltyPointsRedeemed. Dipakai agar retur kedua/ketiga tidak
+   * mengembalikan poin yang sama dua kali. 0 / undefined = belum ada
+   * pengembalian poin tukar untuk transaksi ini.
+   */
+  loyaltyPointsRefunded?: number;
   clientTimestamp: string;
   serverTimestamp?: string;
   approvalStatus?: 'approval_pending' | 'APPROVED' | 'REJECTED';
@@ -536,7 +544,12 @@ export interface ReceiptSettings {
 export interface LoyaltyEvent {
   loyaltyEventId: string;
   customerId: string;
-  type: 'EARN' | 'REDEEM' | 'REVERSAL';
+  /**
+   * REFUND = pengembalian poin yang dulu ditukar (REDEEM) karena
+   * transaksinya di-void/diretur. Poin REFUND selalu positif
+   * (poin kembali ke saldo). Lihat LoyaltyEngine.refundRedeemedPointsInTx.
+   */
+  type: 'EARN' | 'REDEEM' | 'REVERSAL' | 'REFUND';
   points: number;
   referenceId: string; // transactionId or redeemId
   referenceType: 'TRANSACTION' | 'REDEEM' | 'ADJUSTMENT';

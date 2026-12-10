@@ -273,18 +273,18 @@ export function LoyaltyHistory({ customerId }: LoyaltyHistoryProps) {
                     </td>
                     <td className="py-3 px-4">
                       <span className={`inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider ${
-                        h.type === 'EARN' 
-                          ? 'bg-emerald-100 text-emerald-800' 
+                        h.type === 'EARN' || h.type === 'REFUND'
+                          ? 'bg-emerald-100 text-emerald-800'
                           : h.type === 'REDEEM'
                           ? 'bg-amber-100 text-amber-800'
                           : 'bg-rose-100 text-rose-800'
                       }`}>
-                        {h.type === 'EARN' ? <ArrowUpRight size={11} /> : <ArrowDownRight size={11} />}
-                        {h.type === 'EARN' ? 'DIPEROLEH' : h.type === 'REDEEM' ? 'DITUKARKAN' : 'DIBALIKKAN'}
+                        {h.type === 'EARN' || h.type === 'REFUND' ? <ArrowUpRight size={11} /> : <ArrowDownRight size={11} />}
+                        {h.type === 'EARN' ? 'DIPEROLEH' : h.type === 'REDEEM' ? 'DITUKARKAN' : h.type === 'REFUND' ? 'DIKEMBALIKAN' : 'DIBALIKKAN'}
                       </span>
                     </td>
                     <td className="py-3 px-4 font-medium text-slate-800">
-                      {h.notes || (h.type === 'EARN' ? 'Poin dari belanja kasir POS' : h.type === 'REVERSAL' ? 'Retur pembelian' : 'Penukaran poin')}
+                      {h.notes || (h.type === 'EARN' ? 'Poin dari belanja kasir POS' : h.type === 'REVERSAL' ? 'Retur pembelian' : h.type === 'REFUND' ? 'Pengembalian poin tukar (void/retur)' : 'Penukaran poin')}
                     </td>
                     <td className="py-3 px-4 text-center">
                       <span className={`font-black tabular-nums ${
