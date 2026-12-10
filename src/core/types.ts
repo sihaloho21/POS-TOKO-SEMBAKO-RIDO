@@ -428,7 +428,7 @@ export interface CashierShift {
   actualCash?: number;
   discrepancy?: number;
   discrepancyReason?: string;
-  discrepancyApprovalStatus?: 'PENDING' | 'APPROVED' | 'INVESTIGATION_REQUESTED' | 'CHARGED_TO_CASHIER' | 'STORE_EXPENSE';
+  discrepancyApprovalStatus?: 'PENDING' | 'APPROVED' | 'INVESTIGATION_REQUESTED' | 'CHARGED_TO_CASHIER' | 'STORE_EXPENSE' | 'REJECTED';
   discrepancyApprovedBy?: string;
   discrepancyApprovedAt?: string;
   discrepancyResolvedBy?: string;

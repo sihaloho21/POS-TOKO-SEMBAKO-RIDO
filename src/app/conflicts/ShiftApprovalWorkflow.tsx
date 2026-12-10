@@ -52,6 +52,11 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
   const [approvalNotes, setApprovalNotes] = useState('');
   const [isSubmittingApproval, setIsSubmittingApproval] = useState(false);
 
+  // Rejection Modal State
+  const [rejectingShift, setRejectingShift] = useState<CashierShift | null>(null);
+  const [rejectionNotes, setRejectionNotes] = useState('');
+  const [isSubmittingRejection, setIsSubmittingRejection] = useState(false);
+
   // Browser Notification Permission State
   const [notificationPerm, setNotificationPerm] = useState<NotificationPermission | 'unsupported'>(
     DiscrepancyNotificationService.getPermissionStatus()
@@ -111,6 +116,27 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
     }
   };
 
+  const handleReject = async () => {
+    if (!rejectingShift || !currentUser) return;
+    setIsSubmittingRejection(true);
+    try {
+      await ShiftService.rejectShiftDiscrepancy({
+        shiftId: rejectingShift.shiftId,
+        ownerUserId: currentUser.userId,
+        ownerName: currentUser.name,
+        notes: rejectionNotes.trim()
+      });
+
+      addToast(`Selisih shift ${rejectingShift.shiftId.slice(-6).toUpperCase()} ditolak — tidak dibukukan ke kas.`, 'info');
+      setRejectingShift(null);
+      setRejectionNotes('');
+    } catch (err: any) {
+      addToast(err.message || 'Gagal menolak selisih shift.', 'error');
+    } finally {
+      setIsSubmittingRejection(false);
+    }
+  };
+
   const handleRequestInvestigation = async () => {
     if (!investigatingShift || !currentUser) return;
     if (!investigationNotes.trim()) {
@@ -141,7 +167,7 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
     // Status filter
     const status = shift.discrepancyApprovalStatus || 'PENDING';
     if (filterStatus === 'APPROVED') {
-      if (!['APPROVED', 'CHARGED_TO_CASHIER', 'STORE_EXPENSE'].includes(status)) {
+      if (!['APPROVED', 'CHARGED_TO_CASHIER', 'STORE_EXPENSE', 'REJECTED'].includes(status)) {
         return false;
       }
     } else if (filterStatus !== 'ALL' && status !== filterStatus) {
@@ -336,6 +362,8 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
                           ? 'bg-purple-100 text-purple-800 border border-purple-200'
                           : status === 'STORE_EXPENSE'
                           ? 'bg-slate-200 text-slate-800 border border-slate-300'
+                          : status === 'REJECTED'
+                          ? 'bg-rose-100 text-rose-800 border border-rose-200'
                           : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
                       }`}>
                         {status === 'PENDING' && <AlertTriangle size={12} />}
@@ -349,6 +377,8 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
                           ? 'Dibebankan ke Kasir (Kasbon)'
                           : status === 'STORE_EXPENSE'
                           ? 'Disetujui Beban Toko'
+                          : status === 'REJECTED'
+                          ? 'Ditolak Owner'
                           : 'Disetujui Owner'}
                       </span>
 
@@ -468,7 +498,7 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
                   )}
 
                   {/* Approval / Resolution Record if already resolved */}
-                  {['APPROVED', 'CHARGED_TO_CASHIER', 'STORE_EXPENSE'].includes(status) && (shift.discrepancyApprovedBy || shift.discrepancyResolvedBy) && (
+                  {['APPROVED', 'CHARGED_TO_CASHIER', 'STORE_EXPENSE', 'REJECTED'].includes(status) && (shift.discrepancyApprovedBy || shift.discrepancyResolvedBy) && (
                     <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-xs flex items-center gap-2">
                       <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
                       <span>
@@ -484,7 +514,7 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
 
                 {/* Owner Actions Column */}
                 <div className="lg:w-56 flex flex-col justify-center gap-2.5 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-100 pt-4 lg:pt-0 lg:pl-6">
-                  {['APPROVED', 'CHARGED_TO_CASHIER', 'STORE_EXPENSE'].includes(status) ? (
+                  {['APPROVED', 'CHARGED_TO_CASHIER', 'STORE_EXPENSE', 'REJECTED'].includes(status) ? (
                     <div className="w-full py-3 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl text-center font-black text-[11px] uppercase tracking-wider flex items-center justify-center gap-1.5">
                       <CheckCircle2 size={14} />
                       <span>Rekonsiliasi Selesai</span>
@@ -512,6 +542,17 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
                       >
                         <FileSearch size={16} />
                         <span>Minta Investigasi</span>
+                      </button>
+
+                      <button
+                        onClick={() => {
+                          setRejectingShift(shift);
+                          setRejectionNotes('');
+                        }}
+                        className="w-full py-3 bg-rose-600 hover:bg-rose-500 text-white rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-md shadow-rose-600/20 flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <X size={16} />
+                        <span>Tolak Selisih</span>
                       </button>
                     </>
                   )}
@@ -590,6 +631,80 @@ export function ShiftApprovalWorkflow({ highlightShiftId }: ShiftApprovalWorkflo
               >
                 <CheckCircle2 size={16} />
                 <span>{isSubmittingApproval ? 'Memproses...' : 'Konfirmasi Setuju'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reject Discrepancy Modal */}
+      {rejectingShift && (
+        <div className="fixed inset-0 z-[280] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-5 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex justify-between items-start">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center">
+                  <X size={24} />
+                </div>
+                <div>
+                  <h4 className="text-lg font-black text-slate-900 uppercase tracking-tight">
+                    Tolak Selisih Kasir
+                  </h4>
+                  <p className="text-xs text-slate-400 font-bold uppercase tracking-wider">
+                    Shift {rejectingShift.shiftId.slice(-6).toUpperCase()} • Kasir: {userMap[rejectingShift.userId] || rejectingShift.userId}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setRejectingShift(null)}
+                className="p-1 text-slate-400 hover:text-slate-600"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl space-y-1">
+              <span className="text-[10px] font-black uppercase tracking-wider text-rose-800">
+                Nominal Selisih Ditolak:
+              </span>
+              <p className="text-xl font-black text-rose-900 tabular-nums">
+                {(rejectingShift.discrepancy || 0) > 0 ? '+Rp ' : '-Rp '}
+                {Math.abs(rejectingShift.discrepancy || 0).toLocaleString()}
+              </p>
+              <p className="text-[10px] text-rose-700 font-medium">
+                Selisih ini TIDAK dibukukan ke buku kas. Kasir harus menghitung ulang kas dan menutup shift dengan angka yang benar.
+              </p>
+            </div>
+
+            <div>
+              <label className="text-[11px] font-black uppercase tracking-wider text-slate-600 block mb-1">
+                Alasan Penolakan Owner (Opsional)
+              </label>
+              <textarea
+                rows={2}
+                value={rejectionNotes ?? ''}
+                onChange={(e) => setRejectionNotes(e.target.value)}
+                placeholder="Contoh: Angka tidak cocok dengan hitungan ulang, mohon hitung ulang laci..."
+                className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold outline-none focus:ring-2 focus:ring-rose-500 resize-none"
+              />
+            </div>
+
+            <div className="flex gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setRejectingShift(null)}
+                className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl font-black text-xs uppercase tracking-wider transition-all"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isSubmittingRejection}
+                onClick={handleReject}
+                className="flex-1 py-3 bg-rose-600 hover:bg-rose-500 text-white rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-md shadow-rose-600/30 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <X size={16} />
+                <span>{isSubmittingRejection ? 'Memproses...' : 'Konfirmasi Tolak'}</span>
               </button>
             </div>
           </div>
