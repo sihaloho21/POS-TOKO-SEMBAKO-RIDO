@@ -1,4 +1,5 @@
 import Papa from 'papaparse';
+import { db } from '../database';
 import type { Product, ProductType } from '../types';
 import { ProductService } from './product-service';
 
@@ -23,6 +24,18 @@ export class ImportService {
 
           const seenBarcodes = new Set<string>();
           const seenSkus = new Set<string>();
+          // Dedup nama (Batch 3 Grup C, sama seperti
+          // ProductService.importFromCSV): case-insensitive + trim,
+          // mencakup produk yang sudah ada di DB dan nama yang sudah
+          // berhasil diimpor dari file ini. Baris duplikat nama gagal
+          // dan tercatat di errors, bukan membuat produk kedua.
+          // (productId tidak pernah diteruskan dari CSV di jalur ini —
+          // productData dibangun eksplisit tanpa productId.)
+          const seenNames = new Set(
+            (await db.products.toArray())
+              .map((p) => (p.name || '').trim().toLowerCase())
+              .filter(Boolean)
+          );
           const validTypes: ProductType[] = ['SEMBAKO', 'FISH', 'FRUIT', 'SIDE_PRODUCT', 'DIGITAL', 'BUNDLE', 'PACKAGE'];
 
           for (let i = 0; i < results.data.length; i++) {
@@ -31,6 +44,10 @@ export class ImportService {
               const name = String(row.name || '').trim();
               if (!name) {
                 throw new Error('Nama produk wajib diisi.');
+              }
+              const nameKey = name.toLowerCase();
+              if (seenNames.has(nameKey)) {
+                throw new Error(`Nama produk "${name}" sudah ada (duplikat nama). Baris dilewati.`);
               }
 
               const normalPriceVal = Number(row.normalPrice);
@@ -107,6 +124,7 @@ export class ImportService {
               };
 
               await ProductService.saveProduct(productData, hppVal);
+              seenNames.add(nameKey);
               result.success++;
             } catch (error: any) {
               result.failed++;

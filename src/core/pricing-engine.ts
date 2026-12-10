@@ -37,6 +37,13 @@ export class PricingEngine {
         );
         if (inverse) {
           basePrice = basePrice * Number(inverse.factor);
+        } else {
+          // Batch 3 Grup A: satuan tanpa rule konversi tidak lagi diam-diam
+          // dihargai 1:1 dengan harga satuan dasar. Tolak agar kesalahan
+          // data master tidak menjadi harga jual yang salah.
+          throw new Error(
+            `Satuan "${unit}" tidak terdaftar pada konversi produk "${product.name}" (satuan dasar: ${product.baseUnit || 'PCS'}).`
+          );
         }
       }
     }
@@ -139,7 +146,11 @@ export class PricingEngine {
       // 1. Exact tier match configured by admin takes precedence
       const exactMatch = unitTiers.find(t => t.qty === intQty);
       if (exactMatch) {
-        rawTierSubtotal = exactMatch.price;
+        // Batch 3 Grup A: tier tidak boleh lebih mahal dari harga normal.
+        // Tier lama yang sudah tersimpan dan lebih mahal TIDAK diubah harga
+        // historisnya di database; saat dipakai, subtotal di-cap ke harga
+        // normal (qty x harga satuan dasar) agar pelanggan tidak dirugikan.
+        rawTierSubtotal = Math.min(exactMatch.price, rawNormalSubtotal);
         appliedTierLabel = `Paket ${intQty} ${normUnit}`;
       } else {
         // 2. Minimum-cost decomposition over tiers + 1-unit normal price

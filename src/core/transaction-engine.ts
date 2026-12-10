@@ -15,9 +15,11 @@ import type {
 import { addDays } from 'date-fns';
 import { AuditEngine } from './audit-engine';
 import { LoyaltyEngine } from './loyalty-engine';
+import { LoyaltySettingsService } from './services/loyalty-settings-service';
 import { StockService, getMovementDelta, isMovementIn } from './services/stock-service';
 import { ProductService } from './services/product-service';
 import { BundleService } from './services/bundle-service';
+import { PricingEngine } from './pricing-engine';
 import { StoreStatusService } from './services/store-status-service';
 import { FinanceService } from './services/finance-service';
 import { PerformanceTracker } from './services/performance-tracker';
@@ -261,6 +263,16 @@ export class TransactionEngine {
     paymentMethodId: string;
     moneyStorageId: MoneyStorageId;
     type: 'SALE' | 'GAJIAN';
+    /**
+     * Penukaran poin loyalti (Batch 3 Grup C). Poin dipotong atomik di
+     * dalam transaksi ini — bukan oleh pemanggil setelah penjualan.
+     * `loyaltyDiscount` adalah porsi diskon (Rp) yang berasal dari poin
+     * dan wajib sama dengan pointsToRedeem x pointRedemptionValue.
+     * Diskon loyalti tanpa pointsRedeemed ditolak (lihat validasi di
+     * bawah). Bila tidak ada penukaran, keduanya 0 / tidak diisi.
+     */
+    loyaltyPointsToRedeem?: number;
+    loyaltyDiscount?: number;
     allowInsufficientStock?: boolean;
     allowStoreClosedOverride?: boolean;
     overrideAuthorizedBy?: string;
@@ -368,6 +380,118 @@ export class TransactionEngine {
       throw new Error(`Diskon (Rp ${discount.toLocaleString()}) tidak boleh melebihi subtotal belanja (Rp ${subtotal.toLocaleString()}).`);
     }
     const total = subtotal - discount;
+
+    // 5b. Validasi penukaran poin loyalti (Batch 3 Grup C) — di service,
+    // bukan hanya di UI POS. Cek pra-transaksi di sini; saldo dibaca
+    // ulang di dalam transaksi atomik (redeemPointsInTx) sehingga race
+    // dua checkout bersamaan tetap aman.
+    const pointsToRedeem = Math.floor(Number(params.loyaltyPointsToRedeem || 0));
+    const loyaltyDiscountParam = params.loyaltyDiscount === undefined ? 0 : Number(params.loyaltyDiscount);
+    if (!Number.isFinite(pointsToRedeem) || pointsToRedeem < 0) {
+      throw new Error('Jumlah poin yang ditukar tidak valid.');
+    }
+    if (!Number.isFinite(loyaltyDiscountParam) || loyaltyDiscountParam < 0) {
+      throw new Error('Nominal diskon poin loyalti tidak valid.');
+    }
+    // Diskon loyalti tanpa pointsRedeemed = ditolak: mencegah diskon
+    // gratis yang tidak pernah memotong poin pelanggan.
+    if (loyaltyDiscountParam > 0 && pointsToRedeem <= 0) {
+      throw new Error(
+        'LOYALTY_REDEEM_REQUIRED: Diskon loyalti (Rp ' +
+          loyaltyDiscountParam.toLocaleString() +
+          ') dikirim tanpa jumlah poin yang ditukar (pointsRedeemed). Penjualan ditolak.'
+      );
+    }
+    let minRedeemPoints = 0;
+    if (pointsToRedeem > 0) {
+      if (!params.customerId) {
+        throw new Error('Penukaran poin loyalti wajib memilih pelanggan.');
+      }
+      const loyaltySettings = await LoyaltySettingsService.getSettings();
+      if (!loyaltySettings.isEnabled) {
+        throw new Error('Program loyalitas sedang nonaktif. Penukaran poin tidak dapat dilakukan.');
+      }
+      const redeemCustomer = await db.customers.get(params.customerId);
+      if (!redeemCustomer) {
+        throw new Error('Pelanggan penukaran poin tidak ditemukan.');
+      }
+      if (loyaltySettings.excludeReseller && redeemCustomer.isReseller) {
+        throw new Error('Pelanggan reseller tidak dapat menukar poin loyalti.');
+      }
+      minRedeemPoints = loyaltySettings.minRedemptionPoints;
+      if (pointsToRedeem < minRedeemPoints) {
+        throw new Error(
+          `Minimal penukaran poin adalah ${minRedeemPoints.toLocaleString()} Pts (diminta ${pointsToRedeem.toLocaleString()} Pts).`
+        );
+      }
+      if (pointsToRedeem > (redeemCustomer.loyaltyPoints || 0)) {
+        throw new Error(
+          `Saldo poin tidak mencukupi (tersedia ${(redeemCustomer.loyaltyPoints || 0).toLocaleString()} Pts, diminta ${pointsToRedeem.toLocaleString()} Pts).`
+        );
+      }
+      const expectedLoyaltyDiscount = pointsToRedeem * loyaltySettings.pointRedemptionValue;
+      if (loyaltyDiscountParam !== expectedLoyaltyDiscount) {
+        throw new Error(
+          `Diskon poin (Rp ${loyaltyDiscountParam.toLocaleString()}) tidak sesuai dengan ${pointsToRedeem.toLocaleString()} Pts x Rp ${loyaltySettings.pointRedemptionValue.toLocaleString()} (seharusnya Rp ${expectedLoyaltyDiscount.toLocaleString()}).`
+        );
+      }
+      if (expectedLoyaltyDiscount > discount) {
+        throw new Error(
+          `Diskon poin (Rp ${expectedLoyaltyDiscount.toLocaleString()}) melebihi total diskon transaksi (Rp ${discount.toLocaleString()}).`
+        );
+      }
+    }
+
+    // Verifikasi harga via PricingEngine (Batch 3 Grup A). Batch 2 hanya
+    // menghitung ulang subtotal dari netPrice pemanggil (qty x netPrice),
+    // tanpa memeriksa apakah netPrice pemanggil itu sendiri benar — harga
+    // dari client yang dimanipulasi (mis. Rp 0 / tier palsu) akan lolos.
+    // Di sini setiap item dihitung ulang dari master produk + pelanggan
+    // (harga satuan, tier qty, diskon reseller, pembulatan GAJIAN) dan
+    // ditolak bila selisihnya material (> Rp 1 per satuan, di luar
+    // pembulatan unitPrice = round(subtotal/qty)).
+    // - Diskon per item pemanggil (item.discount) dikurangkan dari harga
+    //   satuan sistem; diskon keranjang (member/loyalty) TIDAK diperiksa
+    //   di sini karena sudah menjadi params.discount di atas.
+    // - Item titipan dilewati: harganya dari ConsignmentItem.salePrice,
+    //   bukan dari PricingEngine.
+    // - Produk yang tidak ditemukan / NONAKTIF dilewati di sini dan tetap
+    //   ditolak di langkah 8 dengan pesan yang sama seperti sebelumnya.
+    // - Tidak ada circular import: PricingEngine hanya mengimpor types.
+    // - CUSTOMER_SPECIFIC tidak diverifikasi karena tidak ada model
+    //   datanya (tidak ada harga per pelanggan di Product/Customer);
+    //   engine tidak pernah menghasilkan priceSource itu.
+    // - Satu-satunya pemanggil createSale adalah POS.executeFinalSale
+    //   yang membangun cart dengan PricingEngine yang sama, sehingga
+    //   harga yang sah selalu lolos; yang ditolak hanyalah harga yang
+    //   berubah setelah item masuk keranjang (mis. admin ubah harga) atau
+    //   harga yang tidak berasal dari engine.
+    {
+      const verifyCustomer = params.customerId
+        ? await db.customers.get(params.customerId)
+        : undefined;
+      for (const item of pricedItems) {
+        if (item.isConsignment) continue;
+        const product = await db.products.get(item.productId);
+        if (!product || product.status !== 'ACTIVE') continue;
+        const expected = PricingEngine.calculateCartItemPricing({
+          product,
+          customer: verifyCustomer,
+          transactionType: params.type,
+          unit: item.unit,
+          quantity: item.quantity,
+        });
+        const itemDiscount = Math.max(0, Number(item.discount || 0));
+        const expectedNetPrice = Math.max(0, expected.unitPrice - itemDiscount);
+        const unitPriceDiff = Math.abs(Number(item.unitPrice) - expected.unitPrice);
+        const netPriceDiff = Math.abs(Number(item.netPrice) - expectedNetPrice);
+        if (unitPriceDiff > 1 || netPriceDiff > 1) {
+          throw new Error(
+            `HARGA_TIDAK_VALID: Harga "${item.nameSnapshot}" (${item.quantity} ${item.unit}) tidak sesuai harga sistem — pemanggil: Rp ${Number(item.unitPrice).toLocaleString()}/satuan (net Rp ${Number(item.netPrice).toLocaleString()}), sistem: Rp ${expected.unitPrice.toLocaleString()}/satuan (net Rp ${expectedNetPrice.toLocaleString()}). Muat ulang keranjang / tambahkan ulang produk dan coba lagi.`
+          );
+        }
+      }
+    }
 
     // 6. Customer, Partial Payment & Credit Limit Validation
     if (params.type === 'GAJIAN' || params.partialPayment) {
@@ -506,6 +630,7 @@ export class TransactionEngine {
       paymentMethodId: params.paymentMethodId,
       moneyStorageId: params.moneyStorageId,
       loyaltyPointsEarned: 0,
+      loyaltyPointsRedeemed: pointsToRedeem,
       clientTimestamp: timestamp,
       idempotencyKey,
       paidAmount: params.partialPayment ? params.partialPayment.paidCashAmount : (params.type === 'GAJIAN' ? 0 : total),
@@ -612,7 +737,10 @@ export class TransactionEngine {
               }
             }
           } else {
-            const { baseQty } = ProductService.convertToBaseUnit(product, item.quantity, item.unit);
+            // Batch 3 Grup A: strict (satuan sudah divalidasi strict di
+            // langkah 8 sebelum transaksi; di sini penegasan ulang agar
+            // tidak ada jalur 1:1 diam-diam di dalam transaksi atomik).
+            const { baseQty } = ProductService.convertToBaseUnitStrict(product, item.quantity, item.unit);
             const derivedBefore = await this.computeDexieDerivedStock(product.productId, product);
             if (derivedBefore < baseQty && !effectiveAllowShortage) {
               throw new Error(
@@ -786,6 +914,22 @@ export class TransactionEngine {
           idempotencyKey,
         });
 
+        // Pemotongan poin penukaran atomik di dalam transaksi yang sama
+        // (Batch 3 Grup C). Gagal di sini = seluruh penjualan rollback,
+        // jadi tidak pernah ada diskon poin tanpa pemotongan poin.
+        // Saldo dibaca ulang di dalam transaksi (redeemPointsInTx).
+        if (pointsToRedeem > 0 && params.customerId) {
+          await LoyaltyEngine.redeemPointsInTx({
+            customerId: params.customerId,
+            points: pointsToRedeem,
+            transactionId,
+            receiptNumber: transaction.receiptNumber,
+            batchId,
+            timestamp,
+            minRedemptionPoints: minRedeemPoints,
+          });
+        }
+
         if (transaction.loyaltyPointsEarned > 0 && params.customerId) {
           await LoyaltyEngine.recordEarnEvent(params.customerId, transaction.loyaltyPointsEarned, transactionId);
         }
@@ -824,6 +968,25 @@ export class TransactionEngine {
       referenceId: transactionId,
       after: transaction,
     });
+
+    // Audit pemotongan poin (ditulis setelah commit; pemotongan poin
+    // sendiri sudah terjadi atomik di dalam transaksi di atas).
+    if (pointsToRedeem > 0 && params.customerId) {
+      await AuditEngine.log({
+        userId: actor.userId,
+        role: actor.role,
+        deviceId: params.deviceId,
+        action: 'LOYALTY_POINTS_REDEEMED',
+        module: 'CUSTOMERS',
+        referenceId: transactionId,
+        after: {
+          customerId: params.customerId,
+          loyaltyPointsRedeemed: pointsToRedeem,
+          loyaltyDiscount: loyaltyDiscountParam,
+          receiptNumber: transaction.receiptNumber,
+        },
+      });
+    }
 
     const durationMs = Math.round(performance.now() - startTime);
     PerformanceTracker.recordTransactionMetric({
@@ -1073,7 +1236,9 @@ export class TransactionEngine {
               const compProduct = await db.products.get(comp.componentProductId);
               if (!compProduct) continue;
 
-              const baseQty = ProductService.convertToBaseUnit(compProduct, comp.totalQty, comp.unit).baseQty;
+              // Batch 3 Grup A: strict — komponen paket void/retur tidak
+              // boleh memakai faktor 1:1 diam-diam.
+              const baseQty = ProductService.convertToBaseUnitStrict(compProduct, comp.totalQty, comp.unit).baseQty;
               await this.writeStockMovementInTx({
                 product: compProduct,
                 movementType: compReversalType,
@@ -1105,7 +1270,9 @@ export class TransactionEngine {
             const product = await db.products.get(item.productId);
             if (!product) continue;
 
-            const { baseQty } = ProductService.convertToBaseUnit(product, item.quantity, item.unit);
+            // Batch 3 Grup A: strict — void/retur tidak boleh mengembalikan
+            // stok dengan faktor 1:1 diam-diam bila satuan item tidak dikenal.
+            const { baseQty } = ProductService.convertToBaseUnitStrict(product, item.quantity, item.unit);
             const reversalType = params.actionType === 'VOID' ? 'VOID_REVERSAL_IN' : 'SALE_RETURN_IN';
             await this.writeStockMovementInTx({
               product,
@@ -1494,7 +1661,9 @@ export class TransactionEngine {
               const totalCompQty = comp.qtyPerBundle
                 ? comp.qtyPerBundle * item.quantity
                 : comp.totalQty;
-              const baseQty = ProductService.convertToBaseUnit(compProduct, totalCompQty, comp.unit).baseQty;
+              // Batch 3 Grup A: strict — komponen paket QuickRefund tidak
+              // boleh memakai faktor 1:1 diam-diam.
+              const baseQty = ProductService.convertToBaseUnitStrict(compProduct, totalCompQty, comp.unit).baseQty;
 
               await this.writeStockMovementInTx({
                 product: compProduct,
@@ -1520,7 +1689,9 @@ export class TransactionEngine {
             const product = await db.products.get(item.productId);
             if (!product) continue;
 
-            const baseQty = ProductService.convertToBaseUnit(product, item.quantity, item.unit).baseQty;
+            // Batch 3 Grup A: strict — QuickRefund tidak boleh mengembalikan
+            // stok dengan faktor 1:1 diam-diam bila satuan item tidak dikenal.
+            const baseQty = ProductService.convertToBaseUnitStrict(product, item.quantity, item.unit).baseQty;
             const segmentId =
               product.productType === 'FRUIT' || originalTx.moneyStorageId === 'BUAH'
                 ? 'BUAH'

@@ -109,20 +109,40 @@ export class IntegrityService {
     for (const p of products) {
       const derived = await StockService.getDerivedStock(p.productId);
       if (Math.abs(derived - p.stock) > 0.001) {
+        const beforeStock = Number(p.stock || 0);
         await db.products.update(p.productId, { stock: derived });
+        // Batch 3 Grup B: penimpaan product.stock hasil rekonsiliasi wajib
+        // tercatat di audit log (before/after), bukan diam-diam.
+        try {
+          await AuditEngine.log({
+            userId: 'SYSTEM',
+            role: 'SYSTEM',
+            deviceId: 'device-1',
+            action: 'RECONCILE_PRODUCT_STOCK',
+            module: 'INVENTORY',
+            referenceId: p.productId,
+            before: { productId: p.productId, productName: p.name, cachedStock: beforeStock },
+            after: { productId: p.productId, productName: p.name, derivedStock: derived },
+            reason: 'Stok cache produk dikoreksi ke total turunan ledger mutasi stok (reconcileDerivedBalances).'
+          });
+        } catch {
+          // Audit tidak boleh menggagalkan rekonsiliasi.
+        }
       }
     }
   }
 
   /**
    * Repairs missing or invalid (<= 0) historical transaction item hppSnapshot values.
-   * Existing non-zero frozen hppSnapshot values are preserved unless `forceOverwrite: true` is explicitly passed by Owner.
+   * Batch 3 Grup B: jalur forceOverwrite DIHAPUS. hppSnapshot yang sudah beku
+   * (non-nol) tidak pernah ditimpa — fungsi ini hanya memperbaiki snapshot
+   * yang kosong/nol. Bila ada HPP historis yang diyakini salah, perbaiki
+   * lewat koreksi manual per transaksi dengan audit log, bukan timpa massal.
    */
   static async recalculateHistoricalTransactionHpp(params: {
     userId: string;
     role?: string;
     deviceId: string;
-    forceOverwrite?: boolean;
   }): Promise<{ totalChecked: number; updatedTransactions: number; updatedItems: number }> {
     const actor = await assertOwnerSession(
       params.userId,
@@ -157,7 +177,8 @@ export class IntegrityService {
         const nextItem = { ...item };
         const hasFrozenSnapshot = typeof item.hppSnapshot === 'number' && Number.isFinite(item.hppSnapshot) && item.hppSnapshot > 0;
 
-        if (hasFrozenSnapshot && !params.forceOverwrite) {
+        // Snapshot beku tidak pernah ditimpa (jalur forceOverwrite sudah dihapus).
+        if (hasFrozenSnapshot) {
           updatedTxItems.push(nextItem);
           continue;
         }
@@ -187,7 +208,17 @@ export class IntegrityService {
           const prod = productMap.get(item.productId);
           if (prod) {
             const baseHpp = costMap.get(prod.productId) ?? prod.hpp ?? 0;
-            const correctUnitHpp = ProductService.calculateUnitHpp(prod, item.unit, baseHpp);
+            // Batch 3 Grup A: calculateUnitHpp kini melempar error bila
+            // satuan historis tidak punya rule konversi. Satu item seperti
+            // itu tidak boleh menggagalkan perbaikan seluruh transaksi —
+            // biarkan snapshot-nya apa adanya dan lanjut ke item berikut.
+            let correctUnitHpp: number;
+            try {
+              correctUnitHpp = ProductService.calculateUnitHpp(prod, item.unit, baseHpp);
+            } catch {
+              updatedTxItems.push(nextItem);
+              continue;
+            }
 
             if (Number(item.hppSnapshot ?? -1) !== correctUnitHpp) {
               beforeSample.push({ txId: tx.transactionId, productId: item.productId, prevHpp: item.hppSnapshot, nextHpp: correctUnitHpp });
@@ -220,10 +251,8 @@ export class IntegrityService {
       module: 'FINANCE',
       referenceId: `RECALC-${Date.now()}`,
       before: { sampleChanges: beforeSample.slice(0, 20) },
-      after: { totalChecked, updatedTransactions, updatedItems, forceOverwrite: !!params.forceOverwrite },
-      reason: params.forceOverwrite
-        ? 'Rekalkulasi paksa HPP Snapshot transaksi historis oleh Owner'
-        : 'Perbaikan HPP Snapshot transaksi yang kosong/nol tanpa menimpa snapshot historis yang sudah valid'
+      after: { totalChecked, updatedTransactions, updatedItems },
+      reason: 'Perbaikan HPP Snapshot transaksi yang kosong/nol tanpa menimpa snapshot historis yang sudah valid (snapshot beku dipertahankan)'
     });
 
     return { totalChecked, updatedTransactions, updatedItems };

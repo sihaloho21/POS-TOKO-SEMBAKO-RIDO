@@ -12,6 +12,14 @@ import { AuditEngine } from '../audit-engine';
 import { firestoreDb, cloudUpdateDoc, cloudSetDoc } from '../firestore-realtime';
 import { assertSessionRole } from '../utils/security-guard';
 
+/**
+ * Batch 3 Grup B — dedup peringatan fallback cache stok turunan.
+ * getDerivedStock dipanggil di banyak jalur panas (validasi POS, opname,
+ * integrity check), jadi satu produk hanya diperingatkan maks 1x per hari
+ * per sesi agar audit log & notifikasi tidak dibanjiri entri duplikat.
+ */
+const cacheFallbackWarned = new Set<string>();
+
 export function getMovementDelta(movement: { 
   movementType?: StockMovementType | string; 
   baseQty?: number; 
@@ -173,11 +181,17 @@ export class StockService {
       uniqueMovements.push(m);
     }
 
-    // Read-only fallback when no ledger movements exist (never auto-creates records on read)
+    // Read-only fallback when no ledger movements exist (never auto-creates records on read).
+    // Batch 3 Grup B: fallback ke cache product.stock TIDAK BOLEH diam-diam —
+    // nilai yang dikembalikan di sini bukan hasil hitung ledger, jadi dicatat
+    // ke audit log dan diberi notifikasi WARNING yang terlihat di aplikasi.
+    // Hanya bila cache > 0 (nilai fallback benar-benar dipakai); bila cache 0,
+    // hasil 0 sama dengan ledger kosong sehingga tidak ada yang menyesatkan.
     if (uniqueMovements.length === 0) {
       const product = await db.products.get(productId);
       const cachedStock = Number(product?.stock || 0);
       if (product && product.productType !== 'BUNDLE' && cachedStock > 0) {
+        void StockService.flagDerivedStockCacheFallback(productId, product.name, cachedStock);
         return Number(cachedStock.toFixed(4));
       }
       return 0;
@@ -196,20 +210,143 @@ export class StockService {
   }
 
   /**
+   * Batch 3 Grup B: tandai pemakaian fallback cache pada getDerivedStock.
+   * Audit log + notifikasi WARNING (terlihat di aplikasi, tersinkron ke cloud
+   * via cloudSetDoc seperti flagStockShortageConflict). Fire-and-forget dan
+   * tidak pernah throw — kegagalan pencatatan tidak boleh menggagalkan
+   * pembacaan stok, dan pemanggilan ini bisa terjadi di dalam transaksi
+   * Dexie lain sehingga AuditEngine.log wajib dibungkus try/catch.
+   */
+  private static async flagDerivedStockCacheFallback(
+    productId: string,
+    productName: string,
+    cachedStock: number
+  ): Promise<void> {
+    try {
+      const day = new Date().toISOString().slice(0, 10);
+      const key = `${productId}:${day}`;
+      if (cacheFallbackWarned.has(key)) return;
+      cacheFallbackWarned.add(key);
+
+      const timestamp = new Date().toISOString();
+      await AuditEngine.log({
+        userId: 'SYSTEM',
+        role: 'SYSTEM',
+        deviceId: 'device-1',
+        action: 'DERIVED_STOCK_CACHE_FALLBACK',
+        module: 'INVENTORY',
+        referenceId: productId,
+        after: {
+          productId,
+          productName,
+          cachedStock,
+          source: 'product.stock cache (ledger mutasi kosong)',
+          warning:
+            'Stok yang ditampilkan/dipakai BUKAN hasil hitung ledger mutasi stok, melainkan nilai cache lama. Lakukan opname / catat OPENING_BALANCE agar ledger menjadi sumber kebenaran.'
+        },
+        reason: 'Ledger mutasi stok kosong (lokal & cloud); stok turunan memakai cache product.stock.'
+      });
+
+      const notifId = `NOTIF_DERIVED_STOCK_${productId}_${day}`;
+      await cloudSetDoc('notifications', notifId, {
+        notificationId: notifId,
+        severity: 'WARNING',
+        referenceId: productId,
+        message: `Perhatian Stok: ${productName} belum punya riwayat mutasi stok, jadi stok ${cachedStock} yang tampil berasal dari nilai cache lama (bukan hitungan ledger). Segera lakukan opname atau catat stok awal agar tercatat benar.`,
+        isRead: false,
+        createdAt: timestamp
+      });
+    } catch {
+      // Pencatatan peringatan tidak boleh menggagalkan pembacaan stok.
+    }
+  }
+
+  /**
+   * Batch 3 Grup B: catat setiap koreksi product.stock hasil rekonsiliasi
+   * ke audit log (before/after). Tidak pernah throw.
+   */
+  private static async auditStockCorrection(params: {
+    productId: string;
+    productName?: string;
+    beforeStock: number;
+    afterStock: number;
+    source: string;
+  }): Promise<void> {
+    try {
+      await AuditEngine.log({
+        userId: 'SYSTEM',
+        role: 'SYSTEM',
+        deviceId: 'device-1',
+        action: 'RECONCILE_PRODUCT_STOCK',
+        module: 'INVENTORY',
+        referenceId: params.productId,
+        before: {
+          productId: params.productId,
+          productName: params.productName,
+          cachedStock: params.beforeStock
+        },
+        after: {
+          productId: params.productId,
+          productName: params.productName,
+          derivedStock: params.afterStock
+        },
+        reason: `Stok cache produk dikoreksi ke total turunan ledger mutasi stok (${params.source}).`
+      });
+    } catch {
+      // Audit tidak boleh menggagalkan rekonsiliasi.
+    }
+  }
+
+  /**
+   * Batch 3 Grup B: kegagalan sinkronisasi cloud hasil rekonsiliasi stok
+   * tidak lagi hanya console.warn — dicatat juga ke audit log agar terlihat
+   * dan bisa ditindaklanjuti. Nilai lokal tetap memakai total turunan ledger.
+   */
+  private static reportCloudStockSyncFailure(productId: string, err: unknown): void {
+    console.warn(`Cloud stock reconcile notice for ${productId}:`, (err as any)?.message || err);
+    void AuditEngine.log({
+      userId: 'SYSTEM',
+      role: 'SYSTEM',
+      deviceId: 'device-1',
+      action: 'RECONCILE_PRODUCT_STOCK_CLOUD_FAILED',
+      module: 'INVENTORY',
+      referenceId: productId,
+      after: { error: (err as any)?.message || String(err) },
+      reason: 'Sinkronisasi stok hasil rekonsiliasi ke cloud gagal; nilai lokal tetap memakai total turunan ledger.'
+    }).catch(() => {});
+  }
+
+  /**
    * Reconcile cached product.stock with the actual derived ledger total.
+   * Batch 3 Grup B: hanya menulis bila benar-benar berbeda, dan setiap
+   * penimpaan product.stock tercatat di audit log (bukan diam-diam).
    */
   static async reconcileProductStock(productId: string): Promise<number> {
     const derivedStock = await this.getDerivedStock(productId);
     const timestamp = new Date().toISOString();
-    
+
+    const product = await db.products.get(productId);
+    const currentStock = Number(product?.stock || 0);
+    if (Math.abs(derivedStock - currentStock) <= 0.001) {
+      return derivedStock;
+    }
+
     await db.products.update(productId, {
       stock: derivedStock,
       updatedAt: timestamp
     });
 
+    await this.auditStockCorrection({
+      productId,
+      productName: product?.name,
+      beforeStock: currentStock,
+      afterStock: derivedStock,
+      source: 'reconcileProductStock'
+    });
+
     // Update cloud Firestore directly in background
     cloudUpdateDoc('products', productId, { stock: derivedStock }).catch(err => {
-      console.warn(`Cloud stock reconcile notice for ${productId}:`, err?.message || err);
+      this.reportCloudStockSyncFailure(productId, err);
     });
 
     return derivedStock;
@@ -217,6 +354,8 @@ export class StockService {
 
   /**
    * Repair any mismatches where product.stock differs from its movement ledger (e.g. after cloud sync).
+   * Batch 3 Grup B: setiap koreksi tercatat di audit log (before/after),
+   * dan kegagalan sync cloud juga diaudit — bukan hanya console.warn / catch kosong.
    */
   static async syncDerivedStocksToProducts(): Promise<number> {
     const products = await db.products.toArray();
@@ -230,7 +369,16 @@ export class StockService {
           stock: derived,
           updatedAt: new Date().toISOString()
         });
-        cloudUpdateDoc('products', p.productId, { stock: derived }).catch(() => {});
+        await this.auditStockCorrection({
+          productId: p.productId,
+          productName: p.name,
+          beforeStock: current,
+          afterStock: derived,
+          source: 'syncDerivedStocksToProducts'
+        });
+        cloudUpdateDoc('products', p.productId, { stock: derived }).catch((err) => {
+          this.reportCloudStockSyncFailure(p.productId, err);
+        });
         updatedCount++;
       }
     }

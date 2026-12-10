@@ -127,6 +127,13 @@ export class LoyaltyEngine {
 
   /**
    * Record manual adjustment or point redemption by authorized staff or POS.
+   *
+   * Batch 3 Grup C: penukaran (REDEEM) wajib memenuhi
+   * minRedemptionPoints dari pengaturan loyalitas — cek ini sebelumnya
+   * hanya ada di UI POS, sehingga pemanggil lain bisa menukar di bawah
+   * minimum. `bypassMinRedemption` hanya untuk koreksi saldo manual
+   * oleh Owner di profil pelanggan (CustomerModal), bukan untuk
+   * penukaran diskon; pemanggil penukaran diskon tidak boleh mengisinya.
    */
   static async recordAdjustmentEvent(params: {
     customerId: string;
@@ -136,6 +143,7 @@ export class LoyaltyEngine {
     referenceId?: string;
     actorUserId?: string;
     deviceId?: string;
+    bypassMinRedemption?: boolean;
   }): Promise<void> {
     const { customerId, type, points, reason, referenceId, actorUserId, deviceId } = params;
     const cleanPoints = Math.floor(Number(points));
@@ -144,6 +152,15 @@ export class LoyaltyEngine {
     }
     if (!reason || !reason.trim()) {
       throw new Error('Alasan / keterangan penyesuaian poin wajib diisi.');
+    }
+
+    if (type === 'REDEEM' && !params.bypassMinRedemption) {
+      const settings = await LoyaltySettingsService.getSettings();
+      if (cleanPoints < settings.minRedemptionPoints) {
+        throw new Error(
+          `Minimal penukaran poin adalah ${settings.minRedemptionPoints.toLocaleString()} Pts (diminta ${cleanPoints.toLocaleString()} Pts).`
+        );
+      }
     }
 
     const actor = await assertSessionRole(
@@ -196,6 +213,72 @@ export class LoyaltyEngine {
       referenceId: event.loyaltyEventId,
       before: { customerId, loyaltyPoints: currentPoints },
       after: { customerId, loyaltyPoints: newTotal, delta: eventPoints, reason: reason.trim() }
+    });
+  }
+
+  /**
+   * Potong poin penukaran di DALAM transaksi Dexie pemanggil (dipakai
+   * TransactionEngine.createSale — Batch 3 Grup C).
+   *
+   * Berbeda dari recordAdjustmentEvent, method ini TIDAK membuka
+   * db.transaction sendiri dan TIDAK menulis audit log: pemanggil sudah
+   * berada di dalam transaksi atomik (tabel loyaltyEvents, customers,
+   * syncQueue tercakup) dan audit ditulis pemanggil setelah commit.
+   * Saldo dibaca ulang di dalam transaksi, jadi dua checkout bersamaan
+   * untuk pelanggan yang sama tidak bisa sama-sama lolos dari cek saldo
+   * pra-transaksi. Bila saldo/minimum tidak terpenuhi, method ini throw
+   * dan SELURUH penjualan (termasuk diskonnya) dibatalkan — tidak ada
+   * lagi diskon gratis karena pemotongan gagal setelah penjualan.
+   * `minRedemptionPoints` dikirim pemanggil (sudah dibaca sebelum
+   * transaksi) agar method ini tidak membaca tabel settings di dalam
+   * transaksi.
+   */
+  static async redeemPointsInTx(params: {
+    customerId: string;
+    points: number;
+    transactionId: string;
+    receiptNumber?: string;
+    batchId?: string;
+    timestamp: string;
+    minRedemptionPoints: number;
+  }): Promise<void> {
+    const cleanPoints = Math.floor(Number(params.points));
+    if (!Number.isFinite(cleanPoints) || cleanPoints <= 0) {
+      throw new Error('Jumlah poin yang ditukar harus lebih besar dari 0.');
+    }
+    if (cleanPoints < params.minRedemptionPoints) {
+      throw new Error(
+        `Minimal penukaran poin adalah ${params.minRedemptionPoints.toLocaleString()} Pts (diminta ${cleanPoints.toLocaleString()} Pts). Penjualan dibatalkan.`
+      );
+    }
+    const customer = await db.customers.get(params.customerId);
+    if (!customer) {
+      throw new Error('Pelanggan tidak ditemukan. Penjualan dibatalkan.');
+    }
+    const currentPoints = customer.loyaltyPoints || 0;
+    if (currentPoints < cleanPoints) {
+      throw new Error(
+        `Saldo poin tidak mencukupi (tersedia ${currentPoints.toLocaleString()} Pts, diminta ${cleanPoints.toLocaleString()} Pts). Penjualan dibatalkan — diskon poin tidak diberikan.`
+      );
+    }
+
+    const event: LoyaltyEvent = {
+      loyaltyEventId: uuidv4(),
+      customerId: params.customerId,
+      type: 'REDEEM',
+      points: -cleanPoints,
+      referenceId: params.transactionId,
+      referenceType: 'REDEEM',
+      timestamp: params.timestamp,
+      notes: `Tukar poin diskon belanja Nota #${params.receiptNumber || params.transactionId}`,
+    };
+
+    await cloudSetDoc('loyaltyEvents', event.loyaltyEventId, event, {
+      ...(params.batchId ? { batchId: params.batchId } : {}),
+    });
+    await cloudUpdateDoc('customers', params.customerId, {
+      loyaltyPoints: currentPoints - cleanPoints,
+      updatedAt: params.timestamp,
     });
   }
 

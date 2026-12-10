@@ -134,8 +134,13 @@ export default function ConsignmentPage() {
     : 0;
   const rackDeltaPreview = Math.max(0, currentStock - remainingStockInput);
   const soldQtyPreview = Number((unsettledPosSoldPreview + rackDeltaPreview).toFixed(4));
-  const totalPaymentPreview = selectedItem ? Math.round(soldQtyPreview * selectedItem.costPrice) : 0;
-  const totalProfitPreview = selectedItem ? Math.round(soldQtyPreview * (selectedItem.salePrice - selectedItem.costPrice)) : 0;
+  // Batch 3 Grup B: preview memakai harga modal beku (snapshot) yang sama
+  // dengan yang dipakai processSettlement, bukan costPrice saat ini.
+  const effectiveCostPricePreview = selectedItem
+    ? (selectedItem.costPriceSnapshot ?? selectedItem.costPrice)
+    : 0;
+  const totalPaymentPreview = selectedItem ? Math.round(soldQtyPreview * effectiveCostPricePreview) : 0;
+  const totalProfitPreview = selectedItem ? Math.round(soldQtyPreview * (selectedItem.salePrice - effectiveCostPricePreview)) : 0;
   const nextCycleStockPreview = (keepRemaining ? remainingStockInput : 0) + newStockInput;
 
   // Stats
@@ -1334,7 +1339,7 @@ Terima kasih atas kerja samanya.`;
                 <div className="flex justify-between items-center">
                   <div className="flex flex-col">
                     <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Total Bayar ke Sales</span>
-                    <span className="text-[9px] text-slate-400">({soldQtyPreview} pcs × Rp{selectedItem.costPrice.toLocaleString()})</span>
+                    <span className="text-[9px] text-slate-400">({soldQtyPreview} pcs × Rp{effectiveCostPricePreview.toLocaleString()})</span>
                   </div>
                   <span className="text-lg font-black text-amber-400">Rp {totalPaymentPreview.toLocaleString()}</span>
                 </div>
@@ -1342,7 +1347,7 @@ Terima kasih atas kerja samanya.`;
                 <div className="flex justify-between items-center">
                   <div className="flex flex-col">
                     <span className="text-[10px] font-black text-emerald-400 uppercase tracking-widest">Laba Bersih Toko</span>
-                    <span className="text-[9px] text-slate-400">({soldQtyPreview} pcs × Rp{(selectedItem.salePrice - selectedItem.costPrice).toLocaleString()})</span>
+                    <span className="text-[9px] text-slate-400">({soldQtyPreview} pcs × Rp{(selectedItem.salePrice - effectiveCostPricePreview).toLocaleString()})</span>
                   </div>
                   <span className="text-lg font-black text-emerald-400">Rp {totalProfitPreview.toLocaleString()}</span>
                 </div>
