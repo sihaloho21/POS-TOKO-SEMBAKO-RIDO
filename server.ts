@@ -20,7 +20,7 @@ function loadFirebaseWebApiKey(): string | null {
   }
 }
 
-async function verifyFirebaseIdToken(idToken: string, firebaseApiKey: string): Promise<{ uid: string; emailVerified: boolean }> {
+async function verifyFirebaseIdToken(idToken: string, firebaseApiKey: string): Promise<{ uid: string; emailVerified: boolean; email: string }> {
   const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -30,7 +30,7 @@ async function verifyFirebaseIdToken(idToken: string, firebaseApiKey: string): P
     throw new Error('Token sesi Cloud tidak valid atau sudah kedaluwarsa.');
   }
   const data = (await resp.json()) as {
-    users?: Array<{ localId?: string; emailVerified?: boolean; providerUserInfo?: Array<{ providerId?: string }> }>;
+    users?: Array<{ localId?: string; email?: string; emailVerified?: boolean; providerUserInfo?: Array<{ providerId?: string }> }>;
   };
   const user = data?.users?.[0];
   if (!user || !user.localId) {
@@ -40,8 +40,24 @@ async function verifyFirebaseIdToken(idToken: string, firebaseApiKey: string): P
   if (isAnon || !user.emailVerified) {
     throw new Error('Hanya akun terverifikasi yang dapat menggunakan pemindaian struk.');
   }
-  return { uid: user.localId, emailVerified: true };
+  return { uid: user.localId, emailVerified: true, email: (user.email || '').toLowerCase() };
 }
+
+// Email yang boleh memakai /api/scan-receipt (endpoint OCR Gemini berbayar).
+// Sumber utama: env OWNER_EMAILS (daftar dipisah koma). Bila env tidak diisi,
+// fallback ke daftar owner yang sudah ada di cloud-auth-service.ts — TIDAK
+// ada email baru yang di-hardcode di sini. Tambahkan email staf ke
+// OWNER_EMAILS bila staf non-owner perlu memakai fitur ini.
+const ALLOWED_SCAN_EMAILS: ReadonlySet<string> = new Set(
+  (process.env.OWNER_EMAILS || 'ridohaloho1@gmail.com,ridohaloho@gmail.com')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+// Batas ukuran gambar struk yang diteruskan ke Gemini (setelah decode base64).
+const MAX_RECEIPT_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB
+const ALLOWED_RECEIPT_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 async function startServer() {
   const app = express();
@@ -49,9 +65,15 @@ async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
   const firebaseWebApiKey = loadFirebaseWebApiKey();
 
-  // Support high payload limit for receipt photos
-  app.use(express.json({ limit: '25mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+  // Jangan percaya header X-Forwarded-For: header itu bisa dipalsukan
+  // client. Tanpa proxy tepercaya di depan server ini, identitas IP diambil
+  // dari koneksi socket (req.ip, trust proxy MATI / default Express).
+  app.set('trust proxy', false);
+
+  // Payload dipangkas 25 MB -> 5 MB: struk foto tidak butuh lebih dari itu,
+  // dan limit besar mempermudah abuse biaya Gemini.
+  app.use(express.json({ limit: '5mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 
   // Initialize Gemini API client
   const apiKey = process.env.GEMINI_API_KEY;
@@ -75,7 +97,9 @@ async function startServer() {
   // Receipt OCR & Item Extraction Endpoint
   app.post('/api/scan-receipt', async (req, res) => {
     try {
-      const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || 'unknown';
+      // Rate limit DIHITUNG SEBELUM auth — termasuk percobaan 401 — agar
+      // percobaan token tak terbatas tidak bisa membanjiri endpoint gratis.
+      const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
       const nowMs = Date.now();
       const recentTimestamps = (scanRateLimitStore.get(clientIp) || []).filter((ts) => nowMs - ts < RATE_WINDOW_MS);
       if (recentTimestamps.length >= RATE_MAX_REQUESTS) {
@@ -83,6 +107,8 @@ async function startServer() {
           error: 'Batas pemindaian struk tercapai. Silakan tunggu beberapa menit lalu coba lagi.',
         });
       }
+      recentTimestamps.push(nowMs);
+      scanRateLimitStore.set(clientIp, recentTimestamps);
 
       const authHeader = req.headers.authorization || '';
       const tokenMatch = authHeader.match(/^Bearer\s+(.+)$/i);
@@ -94,16 +120,22 @@ async function startServer() {
       if (!firebaseWebApiKey) {
         return res.status(500).json({ error: 'Konfigurasi autentikasi Cloud tidak ditemukan.' });
       }
+      let verified: { uid: string; emailVerified: boolean; email: string };
       try {
-        await verifyFirebaseIdToken(tokenMatch[1].trim(), firebaseWebApiKey);
+        verified = await verifyFirebaseIdToken(tokenMatch[1].trim(), firebaseWebApiKey);
       } catch (authErr: any) {
         return res.status(401).json({
           error: authErr?.message || 'Sesi otorisasi tidak valid.',
         });
       }
-
-      recentTimestamps.push(nowMs);
-      scanRateLimitStore.set(clientIp, recentTimestamps);
+      // Cek role/allowlist: akun Google terverifikasi sembarang TIDAK cukup.
+      // Hanya email di OWNER_EMAILS (atau fallback owner) yang boleh memakai
+      // OCR Gemini berbayar ini.
+      if (!verified.email || !ALLOWED_SCAN_EMAILS.has(verified.email)) {
+        return res.status(403).json({
+          error: 'Akses ditolak: akun ini tidak terdaftar sebagai Owner/staf toko.',
+        });
+      }
 
       const { image, mimeType = 'image/jpeg', productCatalogHints = [] } = req.body;
 
@@ -128,6 +160,15 @@ async function startServer() {
         } else {
           base64Data = image.replace(/^data:[^;]+;base64,/, '');
         }
+      }
+
+      // Validasi ukuran & tipe gambar SEBELUM dikirim ke Gemini (biaya/DoS).
+      if (!ALLOWED_RECEIPT_MIME_TYPES.has(detectedMime)) {
+        return res.status(400).json({ error: 'Format gambar tidak didukung. Gunakan JPEG, PNG, atau WebP.' });
+      }
+      const estimatedBytes = Math.floor((base64Data.length * 3) / 4);
+      if (estimatedBytes > MAX_RECEIPT_IMAGE_BYTES) {
+        return res.status(413).json({ error: 'Ukuran gambar struk melebihi batas 4 MB.' });
       }
 
       // Build context hints from existing grocery products to help AI map abbreviations

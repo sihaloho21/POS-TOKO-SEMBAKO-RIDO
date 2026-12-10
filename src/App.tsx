@@ -33,12 +33,16 @@ import { ProductService } from './core/services/product-service';
 import { CloudMigrationService } from './core/services/cloud-migration-service';
 import { StockService } from './core/services/stock-service';
 import { useFirestoreCollection } from './core/firestore-realtime';
+import { useCloudAuthStore } from './core/services/cloud-auth-service';
 
 function OwnerProductCostsSync() {
   useFirestoreCollection('productCosts');
   return null;
 }
 
+// `isOwner` di sini berarti Owner Google terverifikasi — BUKAN sekadar PIN
+// lokal. HPP cloud (productCosts) hanya disinkronkan untuk Owner yang
+// terverifikasi; PIN lokal saja tidak boleh menarik data HPP dari cloud.
 function RealtimeCloudBridge({ isOwner }: { isOwner: boolean }) {
   useFirestoreCollection('stockMovements');
   useFirestoreCollection('bundles');
@@ -48,6 +52,16 @@ function RealtimeCloudBridge({ isOwner }: { isOwner: boolean }) {
 export default function App() {
   const { currentUser, isAuthenticated, initializeAuth } = useAuthStore();
   const [currentTab, setCurrentTab] = useState('dashboard');
+  // Cloud owner = PIN lokal + Google terverifikasi. Dipakai untuk hal yang
+  // bergantung cloud (mis. HPP cloud), bukan untuk kasir lokal offline.
+  const cloudRole = useCloudAuthStore((s) => s.cloudRole);
+  const firebaseUser = useCloudAuthStore((s) => s.firebaseUser);
+  const isVerifiedCloudOwner =
+    currentUser?.role === 'OWNER' &&
+    !!firebaseUser &&
+    !firebaseUser.isAnonymous &&
+    firebaseUser.emailVerified &&
+    cloudRole === 'OWNER';
 
   useEffect(() => {
     // Ensure Firebase Auth is ready
@@ -201,7 +215,7 @@ export default function App() {
 
   return (
     <>
-      <RealtimeCloudBridge isOwner={currentUser?.role === 'OWNER'} />
+      <RealtimeCloudBridge isOwner={isVerifiedCloudOwner} />
       <DashboardLayout currentTab={currentTab} onTabChange={setCurrentTab}>
         <ErrorBoundary>
           {renderContent()}

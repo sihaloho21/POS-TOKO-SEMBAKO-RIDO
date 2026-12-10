@@ -372,6 +372,22 @@ async function addToSyncQueue(
   }
 }
 
+/**
+ * NEVER sync secrets to Firestore. PIN hash lokal hanya untuk login di
+ * perangkat ini; dokumen `users` di cloud tidak memerlukannya dan tidak
+ * boleh membocorkannya ke siapa pun yang bisa membaca koleksi users.
+ * Fungsi ini dipakai untuk payload antrean sync SAJA — data lokal di Dexie
+ * tetap menyimpan pinHash agar login PIN tetap berfungsi offline.
+ */
+export function stripSensitiveUserFields(collectionName: string, data: any): any {
+  if (collectionName !== 'users' || !data || typeof data !== 'object') return data;
+  if (Array.isArray(data)) return data;
+  const { pinHash: _pinHash, password: _password, ...rest } = data as Record<string, unknown>;
+  void _pinHash;
+  void _password;
+  return rest;
+}
+
 export async function cloudSetDoc(collectionName: string, docId: string, data: any): Promise<void> {
   let prevUpdatedAt: string | undefined;
   let existedLocally = false;
@@ -401,8 +417,10 @@ export async function cloudSetDoc(collectionName: string, docId: string, data: a
     await table.put(cleanData);
   }
 
+  // Payload antrean cloud: pinHash (dan rahasia lain) dicopot untuk users.
+  const queuePayload = stripSensitiveUserFields(collectionName, cleanData);
   const syncAction = table && !existedLocally ? 'CREATE' : 'UPDATE';
-  await addToSyncQueue(collectionName, docId, syncAction, cleanData, prevUpdatedAt);
+  await addToSyncQueue(collectionName, docId, syncAction, queuePayload, prevUpdatedAt);
 }
 
 export async function cloudUpdateDoc(
@@ -434,7 +452,7 @@ export async function cloudUpdateDoc(
     await table.update(docId, cleanUpdates);
   }
 
-  await addToSyncQueue(collectionName, docId, 'UPDATE', cleanUpdates, prevUpdatedAt);
+  await addToSyncQueue(collectionName, docId, 'UPDATE', stripSensitiveUserFields(collectionName, cleanUpdates), prevUpdatedAt);
 }
 
 export async function cloudDeleteDoc(collectionName: string, docId: string): Promise<void> {
@@ -462,7 +480,7 @@ export async function cloudAddDoc(collectionName: string, data: any): Promise<st
     await table.put(cleanData);
   }
 
-  await addToSyncQueue(collectionName, docId, 'CREATE', cleanData);
+  await addToSyncQueue(collectionName, docId, 'CREATE', stripSensitiveUserFields(collectionName, cleanData));
 
   return docId;
 }

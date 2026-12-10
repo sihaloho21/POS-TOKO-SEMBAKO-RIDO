@@ -64,6 +64,9 @@ export class LocalDatabase extends Dexie {
   consignmentArrivals!: Table<ConsignmentArrival>;
   consignmentSettlements!: Table<ConsignmentSettlement>;
   supplierReturns!: Table<SupplierReturn>;
+  // Hitungan gagal PIN (lockout) — disimpan durable agar tidak hilang saat
+  // localStorage dibersihkan. Lihat pin-crypto.ts: ini mitigasi lokal saja.
+  pinLockouts!: Table<{ scope: string; failedAttempts: number; lockoutLevel: number; lockedUntil: number }>;
 
   constructor() {
     super('HarapanJayaDB');
@@ -123,6 +126,10 @@ export class LocalDatabase extends Dexie {
 
     this.version(14).stores({
       supplierReturns: 'returnId, supplierId, purchaseId, timestamp'
+    });
+
+    this.version(15).stores({
+      pinLockouts: 'scope'
     });
   }
 }
