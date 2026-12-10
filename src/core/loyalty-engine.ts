@@ -164,7 +164,7 @@ export class LoyaltyEngine {
     }
 
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER', 'KASIR'],
+      ['OWNER', 'KASIR'],
       actorUserId,
       'Akses ditolak: Anda harus login sebagai staf aktif untuk menyesuaikan poin loyalitas.'
     );

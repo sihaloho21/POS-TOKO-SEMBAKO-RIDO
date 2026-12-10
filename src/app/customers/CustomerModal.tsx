@@ -194,7 +194,7 @@ export function CustomerModal({ customer, onClose }: CustomerModalProps) {
     setIsSaving(true);
     try {
       const actor = await assertSessionRole(
-        ['OWNER', 'MANAGER', 'KASIR'],
+        ['OWNER', 'KASIR'],
         currentUser?.userId,
         'Akses ditolak: Silakan login terlebih dahulu.'
       );

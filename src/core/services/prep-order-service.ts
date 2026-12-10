@@ -84,7 +84,7 @@ export class PrepOrderService {
     userId?: string;
   }): Promise<PrepOrder> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER', 'KASIR'],
+      ['OWNER', 'KASIR'],
       params.userId,
       'Akses ditolak: Anda harus login sebagai staf aktif untuk membuat jadwal pesanan.'
     );
@@ -234,7 +234,7 @@ export class PrepOrderService {
     actorUserId?: string
   ): Promise<void> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER', 'KASIR'],
+      ['OWNER', 'KASIR'],
       actorUserId,
       'Akses ditolak: Anda harus login sebagai staf aktif untuk memperbarui status pesanan.'
     );
@@ -301,7 +301,7 @@ export class PrepOrderService {
     actorUserId?: string
   ): Promise<void> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER', 'KASIR'],
+      ['OWNER', 'KASIR'],
       actorUserId,
       'Akses ditolak: Anda harus login sebagai staf aktif untuk mengubah jadwal pesanan.'
     );

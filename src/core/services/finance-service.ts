@@ -210,7 +210,7 @@ export class FinanceService {
           params.userId,
           `Akses ditolak: Hanya Owner yang dapat mencatat transaksi ${params.referenceType}.`
         )
-      : await assertSessionRole(['OWNER', 'MANAGER', 'KASIR', 'WAREHOUSE'], params.userId);
+      : await assertSessionRole(['OWNER', 'KASIR'], params.userId);
 
     const effectiveTimestamp = params.timestamp || new Date().toISOString();
     const financeEventId = uuidv4();
@@ -384,7 +384,7 @@ export class FinanceService {
       throw new Error('Nominal pembayaran harus lebih dari Rp 0');
     }
 
-    const actor = await assertSessionRole(['OWNER', 'MANAGER', 'KASIR'], params.cashierId);
+    const actor = await assertSessionRole(['OWNER', 'KASIR'], params.cashierId);
 
     let receivable = await db.receivables.get(params.receivableId);
     if (!receivable && typeof navigator !== 'undefined' && navigator.onLine) {

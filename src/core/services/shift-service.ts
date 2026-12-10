@@ -43,9 +43,9 @@ export class ShiftService {
     startNotes?: string;
   }): Promise<string> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER', 'KASIR'],
+      ['OWNER', 'KASIR'],
       params.userId,
-      'Akses ditolak: Hanya Kasir, Manager, atau Owner yang dapat membuka shift.'
+      'Akses ditolak: Hanya Kasir atau Owner yang dapat membuka shift.'
     );
 
     const bills = params.startingCashBills !== undefined ? Number(params.startingCashBills) : undefined;
@@ -341,7 +341,7 @@ export class ShiftService {
     cashDenominations?: Record<string, number>;
   }): Promise<CashierShift> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER', 'KASIR'],
+      ['OWNER', 'KASIR'],
       params.callerUserId,
       'Akses ditolak: Sesi tidak valid untuk menutup shift.'
     );

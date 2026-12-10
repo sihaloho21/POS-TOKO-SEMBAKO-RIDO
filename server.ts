@@ -1,6 +1,5 @@
 import 'dotenv/config';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
 import fs from 'fs';
 import path from 'path';
@@ -62,7 +61,12 @@ const ALLOWED_RECEIPT_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/we
 async function startServer() {
   const app = express();
   const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
-  const isProd = process.env.NODE_ENV === 'production';
+  const distPath = path.resolve(__dirname, 'dist');
+  const hasDistBuild = fs.existsSync(path.join(distPath, 'index.html'));
+  const isTsxDev =
+    process.execArgv.some((arg) => arg.includes('tsx')) ||
+    process.env.npm_lifecycle_event === 'dev';
+  const isProd = process.env.NODE_ENV === 'production' || (!isTsxDev && hasDistBuild);
   const firebaseWebApiKey = loadFirebaseWebApiKey();
 
   // Jangan percaya header X-Forwarded-For: header itu bisa dipalsukan
@@ -337,7 +341,12 @@ Ketentuan:
     res.json({ status: 'ok', service: 'harapan-jaya-pos-server' });
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
+
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { 
         middlewareMode: true,
@@ -348,10 +357,28 @@ Ketentuan:
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.resolve(distPath, 'index.html'));
+    app.use(
+      express.static(distPath, {
+        maxAge: '1y',
+        setHeaders(res, filePath) {
+          if (
+            filePath.endsWith('index.html') ||
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('manifest.webmanifest')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
+    app.get('*', (_req, res) => {
+      const indexFile = path.resolve(distPath, 'index.html');
+      if (!fs.existsSync(indexFile)) {
+        res.status(503).send('Application build not found.');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(indexFile);
     });
   }
 

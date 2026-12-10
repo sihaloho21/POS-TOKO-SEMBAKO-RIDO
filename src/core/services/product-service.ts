@@ -190,9 +190,9 @@ export class ProductService {
 
   static async saveProduct(formData: Partial<Product>, hpp?: number, callerUserId?: string): Promise<string> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       callerUserId,
-      'Akses ditolak: Hanya Owner atau Manager yang berwenang menambah atau mengubah master produk.'
+      'Akses ditolak: Hanya Owner yang berwenang menambah atau mengubah master produk.'
     );
     const isNew = !formData.productId;
     const productId = formData.productId || uuidv4();
@@ -632,7 +632,7 @@ export class ProductService {
   }
 
   static async toggleStatus(productId: string, explicitUserId?: string): Promise<void> {
-    const actor = await assertSessionRole(['OWNER', 'MANAGER'], explicitUserId);
+    const actor = await assertSessionRole(['OWNER'], explicitUserId);
     const product = await db.products.get(productId);
     if (!product) return;
 
@@ -667,7 +667,7 @@ export class ProductService {
     type: 'INCREASE' | 'DECREASE',
     explicitUserId?: string
   ): Promise<void> {
-    const actor = await assertSessionRole(['OWNER', 'MANAGER'], explicitUserId);
+    const actor = await assertSessionRole(['OWNER'], explicitUserId);
     if (!Number.isFinite(percentage) || percentage <= 0 || (type === 'DECREASE' && percentage >= 100)) {
       throw new Error('Persentase penyesuaian harga tidak valid.');
     }
@@ -707,7 +707,7 @@ export class ProductService {
     userId?: string;
     role?: string;
   }): Promise<{ updatedCount: number }> {
-    const actor = await assertSessionRole(['OWNER', 'MANAGER'], params.userId);
+    const actor = await assertSessionRole(['OWNER'], params.userId);
     const { productIds, tagsToAdd = [], tagsToRemove = [] } = params;
     if (!productIds || productIds.length === 0) return { updatedCount: 0 };
 

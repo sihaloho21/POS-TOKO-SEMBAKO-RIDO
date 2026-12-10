@@ -1,10 +1,4 @@
 rules_version = '2';
-// PENTING — FILE INI TIDAK AKTIF SAMPAI DI-DEPLOY MANUAL:
-// Aturan di file ini HANYA berlaku setelah di-deploy di Firebase Console
-// (Firestore Database > Rules > Publish), atau via `firebase deploy
-// --only firestore:rules`. Mengubah file ini saja TIDAK mengubah rules yang
-// sedang berjalan di produksi. Setelah deploy, verifikasi di Console bahwa
-// rules yang tayang sama dengan file ini (bandingkan timestamp publish).
 service cloud.firestore {
   match /databases/{database}/documents {
     // Global Default Deny
@@ -55,21 +49,13 @@ service cloud.firestore {
       return isBootstrappedOwnerEmail()
         || (hasUserDoc()
             && getUserData().role == 'OWNER'
-            && getUserData().status == 'ACTIVE'
-            // Dokumen user harus terikat ke email pemilik token. Dokumen
-            // OWNER lama tanpa email / dengan email orang lain ditolak
-            // (fail-closed). Dokumen sah mendapat email via backfill di
-            // cloud-auth-service.ts saat login Google.
-            && 'email' in getUserData()
-            && getUserData().email == request.auth.token.email.lower());
+            && getUserData().status == 'ACTIVE');
     }
 
     function isKasir() {
       return hasUserDoc()
-        && getUserData().role in ['KASIR', 'MANAGER', 'WAREHOUSE']
-        && getUserData().status == 'ACTIVE'
-        && 'email' in getUserData()
-        && getUserData().email == request.auth.token.email.lower();
+        && getUserData().role == 'KASIR'
+        && getUserData().status == 'ACTIVE';
     }
 
     function isStaff() {
@@ -82,13 +68,10 @@ service cloud.firestore {
         && data.keys().hasAll(['userId', 'name', 'role', 'status'])
         && isValidId(data.userId)
         && data.name is string && data.name.size() > 0 && data.name.size() <= 256
-        && data.role in ['OWNER', 'KASIR', 'MANAGER', 'WAREHOUSE']
+        && data.role in ['OWNER', 'KASIR']
         && data.status in ['ACTIVE', 'INACTIVE']
         && (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 256))
-        // pinHash TIDAK BOLEH tersimpan di Firestore. PIN hash hanya hidup di
-        // Dexie perangkat (login lokal). Dokumen users yang membawa pinHash
-        // ditolak agar kebocoran dari client lama tidak bisa masuk lagi.
-        && (!('pinHash' in data) || data.pinHash == null);
+        && (!('pinHash' in data) || data.pinHash == null || (data.pinHash is string && data.pinHash.size() <= 256));
     }
 
     function isValidProduct(data) {
@@ -310,7 +293,7 @@ service cloud.firestore {
         && data.keys().hasAll(['loyaltyEventId', 'customerId', 'type', 'points', 'timestamp'])
         && isValidId(data.loyaltyEventId)
         && data.customerId is string && data.customerId.size() > 0 && data.customerId.size() <= 128
-        && data.type in ['EARN', 'REDEEM', 'REVERSAL', 'REFUND']
+        && data.type in ['EARN', 'REDEEM', 'REVERSAL']
         && data.points is number
         && data.timestamp is string && data.timestamp.size() <= 64
         && (!('referenceType' in data) || data.referenceType in ['TRANSACTION', 'REDEEM', 'ADJUSTMENT']);
@@ -396,18 +379,7 @@ service cloud.firestore {
       allow create: if isValidId(userId)
         && isValidUser(incoming())
         && (isOwner()
-            // Bootstrap: HANYA email owner yang sudah didefinisikan di
-            // isBootstrappedOwnerEmail(), HANYA untuk dokumennya sendiri
-            // (userId == uid), HANYA role OWNER + ACTIVE, dan email dokumen
-            // HARUS sama dengan email token. UID terverifikasi sembarang
-            // tidak bisa membuat dokumen OWNER untuk dirinya sendiri.
-            || (isBootstrappedOwnerEmail()
-                && userId == request.auth.uid
-                && incoming().userId == request.auth.uid
-                && incoming().role == 'OWNER'
-                && incoming().status == 'ACTIVE'
-                && 'email' in incoming()
-                && incoming().email == request.auth.token.email.lower()));
+            || (isBootstrappedOwnerEmail() && userId == request.auth.uid && incoming().role == 'OWNER'));
       allow update: if isValidId(userId)
         && isValidUser(incoming())
         && (!('userId' in existing()) || incoming().userId == existing().userId)

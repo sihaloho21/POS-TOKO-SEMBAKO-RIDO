@@ -77,9 +77,9 @@ export class PayLaterService {
     deviceId: string;
   }): Promise<void> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       params.userId,
-      'Akses ditolak: Hanya Owner atau Manager yang berwenang membayar cicilan PayLater.'
+      'Akses ditolak: Hanya Owner yang berwenang membayar cicilan PayLater.'
     );
     FinanceService.assertValidStorage(params.moneyStorageId);
 

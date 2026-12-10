@@ -81,7 +81,7 @@ async function resolveVerifiedCloudRole(user: FirebaseUser): Promise<UserRole | 
       await setDoc(userRef, { email, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
     }
     const existingRole = data?.role;
-    if (existingRole === 'OWNER' || existingRole === 'KASIR' || existingRole === 'MANAGER' || existingRole === 'WAREHOUSE') {
+    if (existingRole === 'OWNER' || existingRole === 'KASIR') {
       return existingRole;
     }
     return null;

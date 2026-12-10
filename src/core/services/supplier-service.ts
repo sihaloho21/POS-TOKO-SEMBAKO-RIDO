@@ -24,9 +24,9 @@ export class SupplierService {
     deviceId?: string;
   }): Promise<Supplier> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       params.userId,
-      'Akses ditolak: Hanya Owner atau Manager yang dapat menambah supplier.'
+      'Akses ditolak: Hanya Owner yang dapat menambah supplier.'
     );
 
     const trimmedName = (params.name || '').trim();
@@ -77,9 +77,9 @@ export class SupplierService {
     deviceId = 'device-1'
   ): Promise<Supplier> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       userId,
-      'Akses ditolak: Hanya Owner atau Manager yang dapat memperbarui data supplier.'
+      'Akses ditolak: Hanya Owner yang dapat memperbarui data supplier.'
     );
 
     const existing = await db.suppliers.get(supplierId);

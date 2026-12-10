@@ -221,9 +221,9 @@ export class PurchaseService {
     deviceId: string;
   }): Promise<string> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       params.userId,
-      'Akses ditolak: Hanya Owner atau Manager yang berwenang mencatat faktur pembelian.'
+      'Akses ditolak: Hanya Owner yang berwenang mencatat faktur pembelian.'
     );
 
     // Shift open on this device (if any): cash-outs below are attributed to
@@ -566,9 +566,9 @@ export class PurchaseService {
     deviceId: string;
   }): Promise<void> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       params.userId,
-      'Akses ditolak: Hanya Owner atau Manager yang berwenang melunasi hutang supplier.'
+      'Akses ditolak: Hanya Owner yang berwenang melunasi hutang supplier.'
     );
     FinanceService.assertValidStorage(params.moneyStorageId);
 

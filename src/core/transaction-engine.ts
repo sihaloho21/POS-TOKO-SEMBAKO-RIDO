@@ -15,11 +15,9 @@ import type {
 import { addDays } from 'date-fns';
 import { AuditEngine } from './audit-engine';
 import { LoyaltyEngine } from './loyalty-engine';
-import { LoyaltySettingsService } from './services/loyalty-settings-service';
 import { StockService, getMovementDelta, isMovementIn } from './services/stock-service';
 import { ProductService } from './services/product-service';
 import { BundleService } from './services/bundle-service';
-import { PricingEngine } from './pricing-engine';
 import { StoreStatusService } from './services/store-status-service';
 import { FinanceService } from './services/finance-service';
 import { PerformanceTracker } from './services/performance-tracker';
@@ -92,31 +90,6 @@ export class TransactionEngine {
   }
 
   /**
-   * Cari penjualan yang sudah ada berdasarkan idempotencyKey (Batch 2 Grup A).
-   * Cek tabel lokal dulu (index Dexie v15), lalu antrean sync (payload
-   * transaksi yang belum terkirim tapi record lokalnya hilang).
-   * Mengembalikan transactionId bila ditemukan.
-   */
-  private static async findSaleByIdempotencyKey(idempotencyKey: string): Promise<string | undefined> {
-    try {
-      const existing = await db.transactions.where('idempotencyKey').equals(idempotencyKey).first();
-      if (existing) return existing.transactionId;
-    } catch {
-      // Index belum ada (DB lama sebelum migrasi v15): fallback scan.
-      const existing = await db.transactions
-        .filter((t) => t.idempotencyKey === idempotencyKey)
-        .first();
-      if (existing) return existing.transactionId;
-    }
-    const queued = await db.syncQueue
-      .where('entityType')
-      .equals('transactions')
-      .filter((q) => q.status !== 'SYNCED' && q.payload?.idempotencyKey === idempotencyKey)
-      .first();
-    return queued?.payload?.transactionId as string | undefined;
-  }
-
-  /**
    * Writes a StockMovement and updates derived Product.stock purely via Dexie + syncQueue
    * so it executes safely inside `db.transaction`. Collects audit data for post-commit logging.
    */
@@ -136,14 +109,6 @@ export class TransactionEngine {
     deviceId: string;
     timestamp: string;
     pendingAudits: PendingMovementAudit[];
-    /**
-     * Batch atomik sync cloud (Batch 2 Grup A). Bila diisi, antrean sync
-     * movement ini membawa batchId tersebut dan dikirim SyncEngine sebagai
-     * bagian dari satu Firestore writeBatch penjualan. Update stok produk
-     * (cloudUpdateDoc 'products') sengaja TIDAK masuk batch — stok turunan
-     * bisa dihitung ulang dari ledger movement.
-     */
-    batchId?: string;
   }): Promise<number> {
     const { product } = params;
     const unit = (params.unit || product.baseUnit || 'PCS').trim().toUpperCase();
@@ -175,19 +140,13 @@ export class TransactionEngine {
       reason: params.reason,
       costSnapshot: resolvedCost,
       createdAt: params.timestamp,
-      // Kunci idempotensi per movement (Batch 2 Grup A): satu movement =
-      // satu key, berbeda dari batchId penjualan yang dipakai bersama.
-      idempotencyKey: uuidv4(),
       quantity: movementDelta,
       type: isDirectionIn ? 'IN' : 'OUT',
       referenceType: 'TRANSACTION',
       timestamp: params.timestamp,
     };
 
-    await cloudSetDoc('stockMovements', stockMovementId, movement, {
-      ...(params.batchId ? { batchId: params.batchId } : {}),
-      idempotencyKey: movement.idempotencyKey,
-    });
+    await cloudSetDoc('stockMovements', stockMovementId, movement);
     const derivedStock = await this.computeDexieDerivedStock(product.productId, product);
     await cloudUpdateDoc('products', product.productId, {
       stock: derivedStock,
@@ -263,16 +222,6 @@ export class TransactionEngine {
     paymentMethodId: string;
     moneyStorageId: MoneyStorageId;
     type: 'SALE' | 'GAJIAN';
-    /**
-     * Penukaran poin loyalti (Batch 3 Grup C). Poin dipotong atomik di
-     * dalam transaksi ini — bukan oleh pemanggil setelah penjualan.
-     * `loyaltyDiscount` adalah porsi diskon (Rp) yang berasal dari poin
-     * dan wajib sama dengan pointsToRedeem x pointRedemptionValue.
-     * Diskon loyalti tanpa pointsRedeemed ditolak (lihat validasi di
-     * bawah). Bila tidak ada penukaran, keduanya 0 / tidak diisi.
-     */
-    loyaltyPointsToRedeem?: number;
-    loyaltyDiscount?: number;
     allowInsufficientStock?: boolean;
     allowStoreClosedOverride?: boolean;
     overrideAuthorizedBy?: string;
@@ -282,18 +231,11 @@ export class TransactionEngine {
       dueDate?: string;
     };
     gajianDueDate?: string;
-    /**
-     * Kunci idempotensi penjualan (Batch 2 Grup A). Satu uuid per percobaan
-     * checkout, dibuat pemanggil (POS). Bila tidak dikirim, dibuat di sini.
-     * Retry dengan key yang sama mengembalikan transactionId yang sudah ada.
-     * Key ini sekaligus menjadi batchId antrean sync penjualan.
-     */
-    idempotencyKey?: string;
   }): Promise<string> {
     const startTime = performance.now();
 
     // 1. Server-style RBAC & Session verification
-    const actor = await assertSessionRole(['OWNER', 'MANAGER', 'KASIR'], params.cashierId);
+    const actor = await assertSessionRole(['OWNER', 'KASIR'], params.cashierId);
 
     let hasOwnerOverride = actor.role === 'OWNER';
     if (!hasOwnerOverride && params.overrideAuthorizedBy) {
@@ -301,18 +243,6 @@ export class TransactionEngine {
       if (overrideUser && overrideUser.status === 'ACTIVE' && overrideUser.role === 'OWNER') {
         hasOwnerOverride = true;
       }
-    }
-
-    // 1b. Idempotensi penjualan (Batch 2 Grup A): retry dengan key yang sama
-    // mengembalikan penjualan yang sudah ada, tanpa membuat record baru.
-    // batchId antrean sync = key ini, dipakai bersama oleh semua dokumen
-    // penjualan (transactions, stockMovements, financeEvents, receivables,
-    // receivablePayments) — lihat langkah 9.
-    const idempotencyKey = params.idempotencyKey?.trim() || uuidv4();
-    const batchId = idempotencyKey;
-    const existingTransactionId = await this.findSaleByIdempotencyKey(idempotencyKey);
-    if (existingTransactionId) {
-      return existingTransactionId;
     }
 
     // 2. Store Status Check (Kasir cannot sell when TUTUP)
@@ -354,7 +284,7 @@ export class TransactionEngine {
       if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
         throw new Error(`Kuantitas tidak valid untuk produk "${item.nameSnapshot}".`);
       }
-      if (!Number.isFinite(item.unitPrice) || item.unitPrice < 0 || !Number.isFinite(item.netPrice) || item.netPrice < 0) {
+      if (!Number.isFinite(item.unitPrice) || item.unitPrice < 0 || !Number.isFinite(item.subtotal) || item.subtotal < 0) {
         throw new Error(`Harga tidak valid untuk produk "${item.nameSnapshot}".`);
       }
     }
@@ -364,134 +294,11 @@ export class TransactionEngine {
       throw new Error('Nominal diskon tidak boleh negatif.');
     }
 
-    // Rekonsiliasi total: jangan percaya params.items[].subtotal dari pemanggil.
-    // subtotal tiap item dihitung ulang dari qty x netPrice (netPrice = harga
-    // satuan bersih setelah diskon per item; fallback ke unitPrice - discount
-    // bila netPrice tidak terisi oleh pemanggil lama), total = sum(subtotal) - discount.
-    const pricedItems: TransactionItem[] = params.items.map((item) => {
-      const netPrice = Number.isFinite(item.netPrice)
-        ? item.netPrice
-        : Math.max(0, item.unitPrice - (item.discount || 0));
-      return { ...item, netPrice, subtotal: Math.round(item.quantity * netPrice) };
-    });
-
-    const subtotal = pricedItems.reduce((acc, item) => acc + item.subtotal, 0);
+    const subtotal = params.items.reduce((acc, item) => acc + item.subtotal, 0);
     if (discount > subtotal) {
       throw new Error(`Diskon (Rp ${discount.toLocaleString()}) tidak boleh melebihi subtotal belanja (Rp ${subtotal.toLocaleString()}).`);
     }
     const total = subtotal - discount;
-
-    // 5b. Validasi penukaran poin loyalti (Batch 3 Grup C) — di service,
-    // bukan hanya di UI POS. Cek pra-transaksi di sini; saldo dibaca
-    // ulang di dalam transaksi atomik (redeemPointsInTx) sehingga race
-    // dua checkout bersamaan tetap aman.
-    const pointsToRedeem = Math.floor(Number(params.loyaltyPointsToRedeem || 0));
-    const loyaltyDiscountParam = params.loyaltyDiscount === undefined ? 0 : Number(params.loyaltyDiscount);
-    if (!Number.isFinite(pointsToRedeem) || pointsToRedeem < 0) {
-      throw new Error('Jumlah poin yang ditukar tidak valid.');
-    }
-    if (!Number.isFinite(loyaltyDiscountParam) || loyaltyDiscountParam < 0) {
-      throw new Error('Nominal diskon poin loyalti tidak valid.');
-    }
-    // Diskon loyalti tanpa pointsRedeemed = ditolak: mencegah diskon
-    // gratis yang tidak pernah memotong poin pelanggan.
-    if (loyaltyDiscountParam > 0 && pointsToRedeem <= 0) {
-      throw new Error(
-        'LOYALTY_REDEEM_REQUIRED: Diskon loyalti (Rp ' +
-          loyaltyDiscountParam.toLocaleString() +
-          ') dikirim tanpa jumlah poin yang ditukar (pointsRedeemed). Penjualan ditolak.'
-      );
-    }
-    let minRedeemPoints = 0;
-    if (pointsToRedeem > 0) {
-      if (!params.customerId) {
-        throw new Error('Penukaran poin loyalti wajib memilih pelanggan.');
-      }
-      const loyaltySettings = await LoyaltySettingsService.getSettings();
-      if (!loyaltySettings.isEnabled) {
-        throw new Error('Program loyalitas sedang nonaktif. Penukaran poin tidak dapat dilakukan.');
-      }
-      const redeemCustomer = await db.customers.get(params.customerId);
-      if (!redeemCustomer) {
-        throw new Error('Pelanggan penukaran poin tidak ditemukan.');
-      }
-      if (loyaltySettings.excludeReseller && redeemCustomer.isReseller) {
-        throw new Error('Pelanggan reseller tidak dapat menukar poin loyalti.');
-      }
-      minRedeemPoints = loyaltySettings.minRedemptionPoints;
-      if (pointsToRedeem < minRedeemPoints) {
-        throw new Error(
-          `Minimal penukaran poin adalah ${minRedeemPoints.toLocaleString()} Pts (diminta ${pointsToRedeem.toLocaleString()} Pts).`
-        );
-      }
-      if (pointsToRedeem > (redeemCustomer.loyaltyPoints || 0)) {
-        throw new Error(
-          `Saldo poin tidak mencukupi (tersedia ${(redeemCustomer.loyaltyPoints || 0).toLocaleString()} Pts, diminta ${pointsToRedeem.toLocaleString()} Pts).`
-        );
-      }
-      const expectedLoyaltyDiscount = pointsToRedeem * loyaltySettings.pointRedemptionValue;
-      if (loyaltyDiscountParam !== expectedLoyaltyDiscount) {
-        throw new Error(
-          `Diskon poin (Rp ${loyaltyDiscountParam.toLocaleString()}) tidak sesuai dengan ${pointsToRedeem.toLocaleString()} Pts x Rp ${loyaltySettings.pointRedemptionValue.toLocaleString()} (seharusnya Rp ${expectedLoyaltyDiscount.toLocaleString()}).`
-        );
-      }
-      if (expectedLoyaltyDiscount > discount) {
-        throw new Error(
-          `Diskon poin (Rp ${expectedLoyaltyDiscount.toLocaleString()}) melebihi total diskon transaksi (Rp ${discount.toLocaleString()}).`
-        );
-      }
-    }
-
-    // Verifikasi harga via PricingEngine (Batch 3 Grup A). Batch 2 hanya
-    // menghitung ulang subtotal dari netPrice pemanggil (qty x netPrice),
-    // tanpa memeriksa apakah netPrice pemanggil itu sendiri benar — harga
-    // dari client yang dimanipulasi (mis. Rp 0 / tier palsu) akan lolos.
-    // Di sini setiap item dihitung ulang dari master produk + pelanggan
-    // (harga satuan, tier qty, diskon reseller, pembulatan GAJIAN) dan
-    // ditolak bila selisihnya material (> Rp 1 per satuan, di luar
-    // pembulatan unitPrice = round(subtotal/qty)).
-    // - Diskon per item pemanggil (item.discount) dikurangkan dari harga
-    //   satuan sistem; diskon keranjang (member/loyalty) TIDAK diperiksa
-    //   di sini karena sudah menjadi params.discount di atas.
-    // - Item titipan dilewati: harganya dari ConsignmentItem.salePrice,
-    //   bukan dari PricingEngine.
-    // - Produk yang tidak ditemukan / NONAKTIF dilewati di sini dan tetap
-    //   ditolak di langkah 8 dengan pesan yang sama seperti sebelumnya.
-    // - Tidak ada circular import: PricingEngine hanya mengimpor types.
-    // - CUSTOMER_SPECIFIC tidak diverifikasi karena tidak ada model
-    //   datanya (tidak ada harga per pelanggan di Product/Customer);
-    //   engine tidak pernah menghasilkan priceSource itu.
-    // - Satu-satunya pemanggil createSale adalah POS.executeFinalSale
-    //   yang membangun cart dengan PricingEngine yang sama, sehingga
-    //   harga yang sah selalu lolos; yang ditolak hanyalah harga yang
-    //   berubah setelah item masuk keranjang (mis. admin ubah harga) atau
-    //   harga yang tidak berasal dari engine.
-    {
-      const verifyCustomer = params.customerId
-        ? await db.customers.get(params.customerId)
-        : undefined;
-      for (const item of pricedItems) {
-        if (item.isConsignment) continue;
-        const product = await db.products.get(item.productId);
-        if (!product || product.status !== 'ACTIVE') continue;
-        const expected = PricingEngine.calculateCartItemPricing({
-          product,
-          customer: verifyCustomer,
-          transactionType: params.type,
-          unit: item.unit,
-          quantity: item.quantity,
-        });
-        const itemDiscount = Math.max(0, Number(item.discount || 0));
-        const expectedNetPrice = Math.max(0, expected.unitPrice - itemDiscount);
-        const unitPriceDiff = Math.abs(Number(item.unitPrice) - expected.unitPrice);
-        const netPriceDiff = Math.abs(Number(item.netPrice) - expectedNetPrice);
-        if (unitPriceDiff > 1 || netPriceDiff > 1) {
-          throw new Error(
-            `HARGA_TIDAK_VALID: Harga "${item.nameSnapshot}" (${item.quantity} ${item.unit}) tidak sesuai harga sistem — pemanggil: Rp ${Number(item.unitPrice).toLocaleString()}/satuan (net Rp ${Number(item.netPrice).toLocaleString()}), sistem: Rp ${expected.unitPrice.toLocaleString()}/satuan (net Rp ${expectedNetPrice.toLocaleString()}). Muat ulang keranjang / tambahkan ulang produk dan coba lagi.`
-          );
-        }
-      }
-    }
 
     // 6. Customer, Partial Payment & Credit Limit Validation
     if (params.type === 'GAJIAN' || params.partialPayment) {
@@ -552,9 +359,8 @@ export class TransactionEngine {
     }
 
     // 8. Validate items, consignment stock, bundles, and snapshot HPP
-    const effectiveAllowShortage = Boolean(params.allowInsufficientStock) && (hasOwnerOverride || actor.role === 'MANAGER');
-    // Pakai harga hasil rekonsiliasi (bagian 5), bukan subtotal mentah pemanggil.
-    const resolvedItems: TransactionItem[] = pricedItems.map((item) => ({ ...item }));
+    const effectiveAllowShortage = Boolean(params.allowInsufficientStock) && hasOwnerOverride;
+    const resolvedItems: TransactionItem[] = params.items.map((item) => ({ ...item }));
 
     for (const item of resolvedItems) {
       if (item.isConsignment) {
@@ -630,9 +436,7 @@ export class TransactionEngine {
       paymentMethodId: params.paymentMethodId,
       moneyStorageId: params.moneyStorageId,
       loyaltyPointsEarned: 0,
-      loyaltyPointsRedeemed: pointsToRedeem,
       clientTimestamp: timestamp,
-      idempotencyKey,
       paidAmount: params.partialPayment ? params.partialPayment.paidCashAmount : (params.type === 'GAJIAN' ? 0 : total),
       remainingDebtAmount: params.partialPayment
         ? params.partialPayment.remainingDebtAmount
@@ -721,7 +525,6 @@ export class TransactionEngine {
                 deviceId: params.deviceId,
                 timestamp,
                 pendingAudits: pendingMovementAudits,
-                batchId,
               });
 
               if (compStock < 0) {
@@ -737,10 +540,7 @@ export class TransactionEngine {
               }
             }
           } else {
-            // Batch 3 Grup A: strict (satuan sudah divalidasi strict di
-            // langkah 8 sebelum transaksi; di sini penegasan ulang agar
-            // tidak ada jalur 1:1 diam-diam di dalam transaksi atomik).
-            const { baseQty } = ProductService.convertToBaseUnitStrict(product, item.quantity, item.unit);
+            const { baseQty } = ProductService.convertToBaseUnit(product, item.quantity, item.unit);
             const derivedBefore = await this.computeDexieDerivedStock(product.productId, product);
             if (derivedBefore < baseQty && !effectiveAllowShortage) {
               throw new Error(
@@ -770,7 +570,6 @@ export class TransactionEngine {
               deviceId: params.deviceId,
               timestamp,
               pendingAudits: pendingMovementAudits,
-              batchId,
             });
 
             if (derivedStock < 0) {
@@ -807,12 +606,8 @@ export class TransactionEngine {
             sourceType: 'POS_SALE',
             shiftId: params.shiftId,
             createdAt: timestamp,
-            idempotencyKey: uuidv4(),
           };
-          await cloudSetDoc('receivables', receivableId, receivable, {
-            batchId,
-            idempotencyKey: receivable.idempotencyKey,
-          });
+          await cloudSetDoc('receivables', receivableId, receivable);
           transaction.receivableId = receivableId;
 
           let dpFinanceEventId: string | undefined;
@@ -832,15 +627,10 @@ export class TransactionEngine {
               deviceId: params.deviceId,
               shiftId: params.shiftId,
               timestamp,
-              idempotencyKey: uuidv4(),
             };
-            await cloudSetDoc('financeEvents', dpFinanceEventId, financeEvent, {
-              batchId,
-              idempotencyKey: financeEvent.idempotencyKey,
-            });
+            await cloudSetDoc('financeEvents', dpFinanceEventId, financeEvent);
 
             const paymentId = uuidv4();
-            const dpPaymentIdempotencyKey = uuidv4();
             await cloudSetDoc('receivablePayments', paymentId, {
               paymentId,
               receivableId,
@@ -854,8 +644,7 @@ export class TransactionEngine {
               timestamp,
               paymentDate: localDate,
               notes: `Pembayaran tunai awal (DP) saat transaksi POS #${transaction.receiptNumber}`,
-              idempotencyKey: dpPaymentIdempotencyKey,
-            }, { batchId, idempotencyKey: dpPaymentIdempotencyKey });
+            });
           }
         } else if (params.type === 'GAJIAN' && params.customerId) {
           const customer = await db.customers.get(params.customerId);
@@ -880,12 +669,8 @@ export class TransactionEngine {
             sourceType: 'GAJIAN',
             shiftId: params.shiftId,
             createdAt: timestamp,
-            idempotencyKey: uuidv4(),
           };
-          await cloudSetDoc('receivables', receivableId, receivable, {
-            batchId,
-            idempotencyKey: receivable.idempotencyKey,
-          });
+          await cloudSetDoc('receivables', receivableId, receivable);
           transaction.receivableId = receivableId;
         } else if (total > 0) {
           const financeEventId = uuidv4();
@@ -901,34 +686,11 @@ export class TransactionEngine {
             deviceId: params.deviceId,
             shiftId: params.shiftId,
             timestamp,
-            idempotencyKey: uuidv4(),
           };
-          await cloudSetDoc('financeEvents', financeEventId, financeEvent, {
-            batchId,
-            idempotencyKey: financeEvent.idempotencyKey,
-          });
+          await cloudSetDoc('financeEvents', financeEventId, financeEvent);
         }
 
-        await cloudSetDoc('transactions', transactionId, transaction, {
-          batchId,
-          idempotencyKey,
-        });
-
-        // Pemotongan poin penukaran atomik di dalam transaksi yang sama
-        // (Batch 3 Grup C). Gagal di sini = seluruh penjualan rollback,
-        // jadi tidak pernah ada diskon poin tanpa pemotongan poin.
-        // Saldo dibaca ulang di dalam transaksi (redeemPointsInTx).
-        if (pointsToRedeem > 0 && params.customerId) {
-          await LoyaltyEngine.redeemPointsInTx({
-            customerId: params.customerId,
-            points: pointsToRedeem,
-            transactionId,
-            receiptNumber: transaction.receiptNumber,
-            batchId,
-            timestamp,
-            minRedemptionPoints: minRedeemPoints,
-          });
-        }
+        await cloudSetDoc('transactions', transactionId, transaction);
 
         if (transaction.loyaltyPointsEarned > 0 && params.customerId) {
           await LoyaltyEngine.recordEarnEvent(params.customerId, transaction.loyaltyPointsEarned, transactionId);
@@ -968,25 +730,6 @@ export class TransactionEngine {
       referenceId: transactionId,
       after: transaction,
     });
-
-    // Audit pemotongan poin (ditulis setelah commit; pemotongan poin
-    // sendiri sudah terjadi atomik di dalam transaksi di atas).
-    if (pointsToRedeem > 0 && params.customerId) {
-      await AuditEngine.log({
-        userId: actor.userId,
-        role: actor.role,
-        deviceId: params.deviceId,
-        action: 'LOYALTY_POINTS_REDEEMED',
-        module: 'CUSTOMERS',
-        referenceId: transactionId,
-        after: {
-          customerId: params.customerId,
-          loyaltyPointsRedeemed: pointsToRedeem,
-          loyaltyDiscount: loyaltyDiscountParam,
-          receiptNumber: transaction.receiptNumber,
-        },
-      });
-    }
 
     const durationMs = Math.round(performance.now() - startTime);
     PerformanceTracker.recordTransactionMetric({
@@ -1160,7 +903,7 @@ export class TransactionEngine {
     actionType: 'VOID' | 'RETURN' | 'REFUND';
     reason: string;
   }): Promise<void> {
-    const actor = await assertSessionRole(['OWNER', 'MANAGER'], params.userId, 'Akses ditolak: Hanya Owner atau Manager yang dapat membatalkan (Void/Return) transaksi.');
+    const actor = await assertSessionRole(['OWNER'], params.userId, 'Akses ditolak: Hanya Owner yang dapat membatalkan (Void/Return) transaksi.');
 
     const transaction = await db.transactions.get(params.transactionId);
     if (!transaction) throw new Error('Transaksi tidak ditemukan.');
@@ -1191,10 +934,6 @@ export class TransactionEngine {
     const timestamp = new Date().toISOString();
     const newStatus = params.actionType === 'VOID' ? 'VOIDED' : 'CANCELLED';
     const pendingMovementAudits: PendingMovementAudit[] = [];
-    // Jumlah poin yang benar-benar dikembalikan/dibalik di dalam
-    // transaksi ini — dipakai audit log pasca-commit.
-    let refundedRedeemedPoints = 0;
-    let earnedReversedPoints = 0;
 
     await db.transaction(
       'rw',
@@ -1212,38 +951,6 @@ export class TransactionEngine {
         db.syncQueue,
       ],
       async () => {
-        // --- Hitung poin loyalti yang masih boleh dikembalikan/dibalik ---
-        // QuickRefund sebelumnya sudah mengembalikan sebagian poin tukar
-        // (dilacak kumulatif di transaction.loyaltyPointsRefunded) dan
-        // membalik sebagian poin earned (event REVERSAL merujuk ke nota
-        // RETURN-nya). Tanpa pengurangan ini, void penuh setelah retur
-        // sebagian akan mengembalikan/membalik poin yang sama dua kali.
-        // priorReturns dipakai juga di bawah untuk koreksi kas.
-        const priorReturns = await db.transactions
-          .filter((t) => t.type === 'RETURN' && t.originalTransactionId === params.transactionId)
-          .toArray();
-        const redeemedTotal = Math.floor(Number(transaction.loyaltyPointsRedeemed || 0));
-        const alreadyRefundedPoints = Math.floor(Number(transaction.loyaltyPointsRefunded || 0));
-        // Full void/return: kembalikan SEMUA sisa poin tukar yang belum
-        // pernah dikembalikan.
-        const pointsToRefundRedeemed = Math.max(0, redeemedTotal - alreadyRefundedPoints);
-        let priorEarnedReversed = 0;
-        if (priorReturns.length > 0) {
-          const priorReversalEvents = await db.loyaltyEvents
-            .where('referenceId')
-            .anyOf(priorReturns.map((t) => t.transactionId))
-            .filter((ev) => ev.type === 'REVERSAL')
-            .toArray();
-          priorEarnedReversed = priorReversalEvents.reduce(
-            (sum, ev) => sum + Math.abs(Number(ev.points || 0)),
-            0
-          );
-        }
-        const earnedToReverse = Math.max(
-          0,
-          Math.floor(Number(transaction.loyaltyPointsEarned || 0)) - priorEarnedReversed
-        );
-
         await cloudUpdateDoc('transactions', params.transactionId, {
           status: newStatus,
           serverTimestamp: timestamp,
@@ -1272,9 +979,7 @@ export class TransactionEngine {
               const compProduct = await db.products.get(comp.componentProductId);
               if (!compProduct) continue;
 
-              // Batch 3 Grup A: strict — komponen paket void/retur tidak
-              // boleh memakai faktor 1:1 diam-diam.
-              const baseQty = ProductService.convertToBaseUnitStrict(compProduct, comp.totalQty, comp.unit).baseQty;
+              const baseQty = ProductService.convertToBaseUnit(compProduct, comp.totalQty, comp.unit).baseQty;
               await this.writeStockMovementInTx({
                 product: compProduct,
                 movementType: compReversalType,
@@ -1306,9 +1011,7 @@ export class TransactionEngine {
             const product = await db.products.get(item.productId);
             if (!product) continue;
 
-            // Batch 3 Grup A: strict — void/retur tidak boleh mengembalikan
-            // stok dengan faktor 1:1 diam-diam bila satuan item tidak dikenal.
-            const { baseQty } = ProductService.convertToBaseUnitStrict(product, item.quantity, item.unit);
+            const { baseQty } = ProductService.convertToBaseUnit(product, item.quantity, item.unit);
             const reversalType = params.actionType === 'VOID' ? 'VOID_REVERSAL_IN' : 'SALE_RETURN_IN';
             await this.writeStockMovementInTx({
               product,
@@ -1380,8 +1083,9 @@ export class TransactionEngine {
         }
 
         // Subtract any cash refunds already issued via prior QuickRefund RETURN transactions
-        // (priorReturns sudah diambil di awal transaksi ini, dipakai juga
-        // untuk koreksi poin loyalti di atas).
+        const priorReturns = await db.transactions
+          .filter((t) => t.type === 'RETURN' && t.originalTransactionId === params.transactionId)
+          .toArray();
         for (const pr of priorReturns) {
           const prOutEvents = await db.financeEvents
             .where('referenceId')
@@ -1415,39 +1119,13 @@ export class TransactionEngine {
           await cloudSetDoc('financeEvents', reverseFinance.financeEventId, reverseFinance);
         }
 
-        // Reverse Loyalty Points if earned — hanya sisa yang belum dibalik
-        // oleh QuickRefund sebelumnya (earnedToReverse sudah dikurangi
-        // priorEarnedReversed di awal transaksi ini).
-        if (earnedToReverse > 0 && transaction.customerId) {
+        // Reverse Loyalty Points if earned
+        if (transaction.loyaltyPointsEarned > 0 && transaction.customerId) {
           await LoyaltyEngine.recordReversalEvent(
             transaction.customerId,
-            earnedToReverse,
+            transaction.loyaltyPointsEarned,
             params.transactionId
           );
-          earnedReversedPoints = earnedToReverse;
-        }
-
-        // Kembalikan poin yang dulu ditukar (follow-up Batch 3: poin
-        // tukar hangus saat void/return). Full void/return: semua sisa
-        // poin tukar kembali ke saldo pelanggan. Atomik di dalam
-        // transaksi Dexie yang sama via refundRedeemedPointsInTx —
-        // bila void gagal, poin tidak berubah. Counter kumulatif
-        // loyaltyPointsRefunded diperbarui agar retur berikutnya
-        // (bila ada) tidak mengembalikan poin yang sama dua kali.
-        if (pointsToRefundRedeemed > 0 && transaction.customerId) {
-          refundedRedeemedPoints = await LoyaltyEngine.refundRedeemedPointsInTx({
-            customerId: transaction.customerId,
-            points: pointsToRefundRedeemed,
-            transactionId: params.transactionId,
-            returnTransactionId: params.transactionId,
-            receiptNumber: transaction.receiptNumber,
-            timestamp,
-          });
-          if (refundedRedeemedPoints > 0) {
-            await cloudUpdateDoc('transactions', params.transactionId, {
-              loyaltyPointsRefunded: alreadyRefundedPoints + refundedRedeemedPoints,
-            });
-          }
         }
       }
     );
@@ -1485,28 +1163,6 @@ export class TransactionEngine {
       reason: params.reason,
       after: { ...transaction, status: newStatus },
     });
-
-    // Audit pengembalian poin tukar (ditulis setelah commit; pengembalian
-    // poin sendiri sudah terjadi atomik di dalam transaksi di atas).
-    if (refundedRedeemedPoints > 0 && transaction.customerId) {
-      await AuditEngine.log({
-        userId: actor.userId,
-        role: actor.role,
-        deviceId: transaction.deviceId,
-        action: 'LOYALTY_POINTS_REFUNDED',
-        module: 'CUSTOMERS',
-        referenceId: params.transactionId,
-        after: {
-          customerId: transaction.customerId,
-          loyaltyPointsRefunded: refundedRedeemedPoints,
-          loyaltyPointsRefundedCumulative:
-            Math.floor(Number(transaction.loyaltyPointsRefunded || 0)) + refundedRedeemedPoints,
-          loyaltyPointsRedeemed: transaction.loyaltyPointsRedeemed || 0,
-          loyaltyPointsEarnedReversed: earnedReversedPoints,
-          receiptNumber: transaction.receiptNumber,
-        },
-      });
-    }
   }
 
   static async voidTransaction(
@@ -1515,7 +1171,7 @@ export class TransactionEngine {
     deviceId: string,
     reason: string
   ): Promise<void> {
-    const actor = await assertSessionRole(['OWNER', 'MANAGER'], userId, 'Akses ditolak: Hanya Owner atau Manager yang dapat melakukan VOID transaksi.');
+    const actor = await assertSessionRole(['OWNER'], userId, 'Akses ditolak: Hanya Owner yang dapat melakukan VOID transaksi.');
     await this.processReturnOrVoid({
       transactionId,
       userId: actor.userId,
@@ -1549,10 +1205,10 @@ export class TransactionEngine {
     notes?: string;
   }): Promise<Transaction> {
     const startTime = performance.now();
-    const actor = await assertSessionRole(['OWNER', 'MANAGER', 'KASIR'], params.staffId);
+    const actor = await assertSessionRole(['OWNER', 'KASIR'], params.staffId);
 
-    if (actor.role !== 'OWNER' && actor.role !== 'MANAGER' && !params.authorizedBy?.trim()) {
-      throw new Error('Otorisasi Owner/Manager wajib diisi sebelum memproses Quick Refund.');
+    if (actor.role !== 'OWNER' && !params.authorizedBy?.trim()) {
+      throw new Error('Otorisasi Owner wajib diisi sebelum memproses Quick Refund.');
     }
 
     const originalTx = await db.transactions.get(params.originalTransactionId);
@@ -1653,13 +1309,6 @@ export class TransactionEngine {
     const shortCode = Date.now().toString().slice(-4);
     const returnReceiptNumber = `RET-${originalTx.receiptNumber.replace(/^INV-/, '')}-${shortCode}`;
 
-    // Poin tukar yang sudah dikembalikan oleh retur sebelumnya (kumulatif
-    // di originalTx.loyaltyPointsRefunded) dan jumlah poin tukar yang
-    // dikembalikan oleh retur ini — dipakai update kumulatif di langkah 5
-    // dan audit log pasca-commit.
-    const alreadyRefundedRedeemedPoints = Math.floor(Number(originalTx.loyaltyPointsRefunded || 0));
-    let refundedRedeemedPoints = 0;
-
     const activeShift = await db.shifts
       .filter((s) => s.status === 'OPEN' && s.userId === actor.userId)
       .first();
@@ -1688,12 +1337,6 @@ export class TransactionEngine {
       };
     });
 
-    // Rekonsiliasi total nota retur: total = sum(subtotal item retur), bukan
-    // params.refundAmount. Kas yang benar-benar keluar tetap memakai
-    // params.refundAmount (actualCashRefund); selisih pembulatan per item
-    // terhadap refundAmount dicatat di laporan, bukan disamakan paksa.
-    const returnTotal = returnItems.reduce((s, i) => s + (i.subtotal || 0), 0);
-
     const returnTx: Transaction = {
       transactionId: returnTxId,
       receiptNumber: returnReceiptNumber,
@@ -1704,9 +1347,9 @@ export class TransactionEngine {
       deviceId: originalTx.deviceId,
       shiftId: returnShiftId,
       items: returnItems,
-      subtotal: returnTotal,
+      subtotal: params.refundAmount,
       discount: 0,
-      total: returnTotal,
+      total: params.refundAmount,
       paymentMethodId: params.refundPaymentMethod,
       moneyStorageId: params.refundStorageId,
       loyaltyPointsEarned: 0,
@@ -1751,9 +1394,7 @@ export class TransactionEngine {
               const totalCompQty = comp.qtyPerBundle
                 ? comp.qtyPerBundle * item.quantity
                 : comp.totalQty;
-              // Batch 3 Grup A: strict — komponen paket QuickRefund tidak
-              // boleh memakai faktor 1:1 diam-diam.
-              const baseQty = ProductService.convertToBaseUnitStrict(compProduct, totalCompQty, comp.unit).baseQty;
+              const baseQty = ProductService.convertToBaseUnit(compProduct, totalCompQty, comp.unit).baseQty;
 
               await this.writeStockMovementInTx({
                 product: compProduct,
@@ -1779,9 +1420,7 @@ export class TransactionEngine {
             const product = await db.products.get(item.productId);
             if (!product) continue;
 
-            // Batch 3 Grup A: strict — QuickRefund tidak boleh mengembalikan
-            // stok dengan faktor 1:1 diam-diam bila satuan item tidak dikenal.
-            const baseQty = ProductService.convertToBaseUnitStrict(product, item.quantity, item.unit).baseQty;
+            const baseQty = ProductService.convertToBaseUnit(product, item.quantity, item.unit).baseQty;
             const segmentId =
               product.productType === 'FRUIT' || originalTx.moneyStorageId === 'BUAH'
                 ? 'BUAH'
@@ -1864,40 +1503,10 @@ export class TransactionEngine {
           await cloudSetDoc('financeEvents', refundFinance.financeEventId, refundFinance);
         }
 
-        // Refund ini melunasi transaksi bila kumulatif uang yang sudah
-        // dikembalikan (nota retur sebelumnya + refund ini) mencapai
-        // total transaksi asal. Dipakai juga di langkah 3b: pada refund
-        // pelunasan, semua sisa poin (tukar maupun earned) dikembalikan
-        // agar tidak ada sisa pembulatan yang hangus.
-        const isCumulativeFullRefund =
-          priorReturnedAmount + params.refundAmount >= Number(originalTx.total || 0) - 1;
-
         // 3. Proportional Loyalty Reversal
         if (originalTx.loyaltyPointsEarned > 0 && originalTx.customerId) {
           const ratio = Math.min(1, params.refundAmount / Math.max(1, originalTx.total));
-          // Cap kumulatif: retur kedua/ketiga tidak boleh membalik earned
-          // melebihi yang pernah diperoleh (pembulatan Math.round di tiap
-          // retur bisa menjumlah melebihi earned). Sisa yang belum dibalik
-          // dihitung dari event REVERSAL retur sebelumnya.
-          let priorEarnedReversed = 0;
-          if (pastReturns.length > 0) {
-            const priorReversalEvents = await db.loyaltyEvents
-              .where('referenceId')
-              .anyOf(pastReturns.map((t) => t.transactionId))
-              .filter((ev) => ev.type === 'REVERSAL')
-              .toArray();
-            priorEarnedReversed = priorReversalEvents.reduce(
-              (sum, ev) => sum + Math.abs(Number(ev.points || 0)),
-              0
-            );
-          }
-          const earnedRemaining = Math.max(
-            0,
-            Math.floor(Number(originalTx.loyaltyPointsEarned)) - priorEarnedReversed
-          );
-          const pointsToReverse = isCumulativeFullRefund
-            ? earnedRemaining
-            : Math.min(earnedRemaining, Math.round(originalTx.loyaltyPointsEarned * ratio));
+          const pointsToReverse = Math.round(originalTx.loyaltyPointsEarned * ratio);
           if (pointsToReverse > 0) {
             await LoyaltyEngine.recordReversalEvent(
               originalTx.customerId,
@@ -1907,54 +1516,15 @@ export class TransactionEngine {
           }
         }
 
-        // 3b. Pengembalian poin yang ditukar (follow-up Batch 3: poin
-        // tukar hangus saat retur sebagian).
-        // Rumus proporsional: refundAmount / total transaksi asal —
-        // SAMA dengan rasio pembalikan earned di atas, karena yang
-        // dikembalikan adalah uang yang benar-benar keluar
-        // (params.refundAmount), bukan subtotal item retur (returnTotal
-        // bisa selisih pembulatan per item). floor agar tidak pernah
-        // mengembalikan poin lebih dari nilai uangnya; bila refund ini
-        // melunasi transaksi, kembalikan SEMUA sisa poin agar tidak ada
-        // sisa pembulatan yang hangus. Total kumulatif dibatasi
-        // loyaltyPointsRedeemed asli via remainingRedeemed.
-        if (Number(originalTx.loyaltyPointsRedeemed || 0) > 0 && originalTx.customerId) {
-          const remainingRedeemed = Math.max(
-            0,
-            Math.floor(Number(originalTx.loyaltyPointsRedeemed)) - alreadyRefundedRedeemedPoints
-          );
-          const ratio = Math.min(1, params.refundAmount / Math.max(1, originalTx.total));
-          let pointsToRefund = isCumulativeFullRefund
-            ? remainingRedeemed
-            : Math.floor(Number(originalTx.loyaltyPointsRedeemed) * ratio);
-          pointsToRefund = Math.max(0, Math.min(remainingRedeemed, pointsToRefund));
-          if (pointsToRefund > 0) {
-            refundedRedeemedPoints = await LoyaltyEngine.refundRedeemedPointsInTx({
-              customerId: originalTx.customerId,
-              points: pointsToRefund,
-              transactionId: originalTx.transactionId,
-              returnTransactionId: returnTxId,
-              receiptNumber: originalTx.receiptNumber,
-              timestamp,
-            });
-          }
-        }
-
         // 4. Persist Return Transaction
         await cloudSetDoc('transactions', returnTxId, returnTx);
 
         // 5. Update Original Transaction cumulatively
-        // (isCumulativeFullRefund sudah dihitung sebelum langkah 3.)
+        const isCumulativeFullRefund = priorReturnedAmount + params.refundAmount >= originalTx.total - 1;
         const updateOriginal: Partial<Transaction> = {
           voidReason: `Ada pengembalian dana: ${returnReceiptNumber} (${params.reason})`,
           voidActionType: 'REFUND',
           approvalStatus: 'APPROVED',
-          // Counter kumulatif poin tukar yang dikembalikan — retur
-          // berikutnya membaca field ini agar tidak mengembalikan poin
-          // yang sama dua kali.
-          ...(refundedRedeemedPoints > 0
-            ? { loyaltyPointsRefunded: alreadyRefundedRedeemedPoints + refundedRedeemedPoints }
-            : {}),
         };
         if (isCumulativeFullRefund) {
           updateOriginal.status = 'VOIDED';
@@ -1997,28 +1567,6 @@ export class TransactionEngine {
       after: returnTx,
     });
 
-    // Audit pengembalian poin tukar (ditulis setelah commit; pengembalian
-    // poin sendiri sudah terjadi atomik di dalam transaksi di atas).
-    if (refundedRedeemedPoints > 0 && originalTx.customerId) {
-      await AuditEngine.log({
-        userId: actor.userId,
-        role: actor.role,
-        deviceId: originalTx.deviceId,
-        action: 'LOYALTY_POINTS_REFUNDED',
-        module: 'CUSTOMERS',
-        referenceId: returnTxId,
-        after: {
-          customerId: originalTx.customerId,
-          originalTransactionId: originalTx.transactionId,
-          loyaltyPointsRefunded: refundedRedeemedPoints,
-          loyaltyPointsRefundedCumulative:
-            alreadyRefundedRedeemedPoints + refundedRedeemedPoints,
-          loyaltyPointsRedeemed: originalTx.loyaltyPointsRedeemed || 0,
-          receiptNumber: originalTx.receiptNumber,
-        },
-      });
-    }
-
     PerformanceTracker.recordTransactionMetric({
       transactionId: returnTxId,
       receiptNumber: returnReceiptNumber,
@@ -2043,13 +1591,6 @@ export class TransactionEngine {
     moneyStorageId: MoneyStorageId;
     paymentDate?: string;
     notes?: string;
-    /**
-     * Kunci idempotensi pembayaran (Batch 2 Grup A). Satu uuid per
-     * alokasi/pembayaran; retry dengan key yang sama mengembalikan hasil
-     * pembayaran yang sudah ada. Bila tidak dikirim, dibuat di
-     * FinanceService.recordReceivablePayment.
-     */
-    idempotencyKey?: string;
   }): Promise<{ financeEventId: string; paymentId: string; remainingAmount: number; status: 'PARTIAL' | 'PAID' }> {
     const result = await FinanceService.recordReceivablePayment(params);
     return {

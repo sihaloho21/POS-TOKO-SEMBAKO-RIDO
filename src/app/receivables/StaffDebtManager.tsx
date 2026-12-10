@@ -221,7 +221,7 @@ export function StaffDebtManager({ onOpenPaymentModal }: StaffDebtManagerProps) 
   }, [activeReceivables, activeCustomers, activeUsers, activeShifts]);
 
   const cashierUsers = useMemo(() => {
-    return cloudUsers?.filter(u => u.status === 'ACTIVE' && (u.role === 'KASIR' || u.role === 'MANAGER' || u.role === 'WAREHOUSE')) || [];
+    return cloudUsers?.filter(u => u.status === 'ACTIVE' && u.role === 'KASIR') || [];
   }, [cloudUsers]);
 
   const handleConfirmDeleteKasbon = async () => {

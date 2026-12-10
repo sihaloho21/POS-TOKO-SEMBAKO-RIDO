@@ -605,9 +605,9 @@ export class StockService {
     }
 
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       params.userId,
-      'Akses Ditolak: Hanya Owner atau Manager yang diperbolehkan melakukan penyesuaian stok manual.'
+      'Akses Ditolak: Hanya Owner yang diperbolehkan melakukan penyesuaian stok manual.'
     );
     if (params.isOwnerOverride && actor.role !== 'OWNER') {
       throw new Error('Akses Ditolak: Hanya OWNER yang diperbolehkan mengaktifkan override stok negatif.');

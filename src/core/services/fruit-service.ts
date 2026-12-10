@@ -118,9 +118,9 @@ export class FruitService {
     deviceId: string;
   }): Promise<{ movement: StockMovement; newHpp: number; totalCost: number; unit: string }> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       params.userId,
-      'Akses ditolak: Hanya OWNER atau MANAGER yang diperbolehkan melakukan kulakan buah.'
+      'Akses ditolak: Hanya OWNER yang diperbolehkan melakukan kulakan buah.'
     );
 
     if (!Number.isFinite(params.incomingKg) || params.incomingKg <= 0) {

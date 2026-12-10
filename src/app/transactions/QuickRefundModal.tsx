@@ -51,7 +51,7 @@ export function QuickRefundModal({
   onSuccess
 }: QuickRefundModalProps) {
   const { currentUser } = useAuthStore();
-  const isDirectlyAuthorized = currentUser?.role === 'OWNER' || currentUser?.role === 'MANAGER';
+  const isDirectlyAuthorized = currentUser?.role === 'OWNER';
 
   // Items to refund state
   const [returnItems, setReturnItems] = useState<ReturnItemState[]>([]);
@@ -225,12 +225,12 @@ export function QuickRefundModal({
     try {
       const supervisor = await useAuthStore
         .getState()
-        .verifyRolePin(['OWNER', 'MANAGER'], cleanPin, 'quick_refund');
+        .verifyRolePin(['OWNER'], cleanPin, 'quick_refund');
       setIsPinVerified(true);
       setVerifiedAuthorizerName(`${supervisor.name} (${supervisor.role})`);
       setPinError('');
     } catch (err: any) {
-      setPinError(err?.message || 'PIN Otorisasi salah! Hanya Owner/Manager yang dapat menyetujui refund.');
+      setPinError(err?.message || 'PIN Otorisasi salah! Hanya Owner yang dapat menyetujui refund.');
     }
   };
 
@@ -255,7 +255,7 @@ export function QuickRefundModal({
     }
 
     if (!isPinVerified && !isDirectlyAuthorized) {
-      setErrorMessage('Otorisasi Owner/Manager diperlukan sebelum memproses refund.');
+      setErrorMessage('Otorisasi Owner diperlukan sebelum memproses refund.');
       return;
     }
 
@@ -736,7 +736,7 @@ export function QuickRefundModal({
                 ) : (
                   <div className="space-y-2">
                     <p className="text-[11px] text-amber-800 font-medium">
-                      Sebagai Kasir, proses Quick Refund membutuhkan verifikasi PIN Owner / Manager.
+                      Sebagai Kasir, proses Quick Refund membutuhkan verifikasi PIN Owner.
                     </p>
                     <div className="flex gap-2">
                       <input

@@ -147,7 +147,7 @@ export default function DigitalServices() {
 
     try {
       const actor = await assertSessionRole(
-        ['OWNER', 'MANAGER', 'KASIR'],
+        ['OWNER', 'KASIR'],
         currentUser?.userId,
         'Akses ditolak: Silakan login sebagai staf aktif untuk mencatat layanan digital.'
       );

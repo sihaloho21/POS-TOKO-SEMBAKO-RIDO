@@ -230,9 +230,9 @@ export class FishService {
     newStockKg: number;
   }> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       params.userId,
-      'Akses ditolak: Hanya OWNER atau MANAGER yang diperbolehkan melakukan restock pembelian ikan.'
+      'Akses ditolak: Hanya OWNER yang diperbolehkan melakukan restock pembelian ikan.'
     );
 
     if (!Number.isFinite(params.purchaseKg) || params.purchaseKg <= 0) {
@@ -580,9 +580,9 @@ export class FishService {
     deviceId?: string;
   }): Promise<{ opnameId: string; adjustmentsCount: number }> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       params.userId,
-      'Akses ditolak: Hanya OWNER atau MANAGER yang dapat memfinalisasi stock opname ikan.'
+      'Akses ditolak: Hanya OWNER yang dapat memfinalisasi stock opname ikan.'
     );
 
     const opnameId = uuidv4();

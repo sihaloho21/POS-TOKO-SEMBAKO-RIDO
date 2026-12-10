@@ -319,9 +319,9 @@ export class BundleService {
     deviceId?: string;
   }): Promise<string> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       params.userId,
-      'Akses ditolak: Hanya Owner atau Manager yang berwenang menyimpan paket bundle.'
+      'Akses ditolak: Hanya Owner yang berwenang menyimpan paket bundle.'
     );
 
     const cleanName = (params.name || '').trim();
@@ -484,9 +484,9 @@ export class BundleService {
     deviceId?: string;
   }): Promise<void> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       params.userId,
-      'Akses ditolak: Hanya Owner atau Manager yang berwenang menghapus paket bundle.'
+      'Akses ditolak: Hanya Owner yang berwenang menghapus paket bundle.'
     );
     const existing = await db.bundles.get(params.bundleId);
     if (!existing) return;

@@ -114,7 +114,7 @@ export class CostingEngine {
       throw new Error('Nilai HPP baru tidak valid.');
     }
     if (useAuthStore.getState().currentUser || callerUserId) {
-      await assertSessionRole(['OWNER', 'MANAGER'], callerUserId);
+      await assertSessionRole(['OWNER'], callerUserId);
     }
 
     const roundedHpp = Math.round(newHpp);

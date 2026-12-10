@@ -1,4 +1,4 @@
-export type UserRole = 'OWNER' | 'MANAGER' | 'KASIR' | 'WAREHOUSE';
+export type UserRole = 'OWNER' | 'KASIR';
 
 export interface User {
   userId: string;

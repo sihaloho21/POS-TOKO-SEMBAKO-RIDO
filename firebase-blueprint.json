@@ -8,7 +8,7 @@
         "userId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 256 },
         "email": { "type": "string", "maxLength": 256 },
-        "role": { "type": "string", "enum": ["OWNER", "KASIR", "MANAGER", "WAREHOUSE"] },
+        "role": { "type": "string", "enum": ["OWNER", "KASIR"] },
         "pinHash": { "type": "string", "maxLength": 256 },
         "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
         "createdAt": { "type": "string", "format": "date-time" },

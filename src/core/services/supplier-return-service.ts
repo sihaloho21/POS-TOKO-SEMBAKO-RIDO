@@ -18,9 +18,9 @@ export class SupplierReturnService {
     reason: string;
   }): Promise<string> {
     const actor = await assertSessionRole(
-      ['OWNER', 'MANAGER'],
+      ['OWNER'],
       params.userId,
-      'Akses ditolak: Hanya Owner atau Manager yang berwenang memproses retur supplier.'
+      'Akses ditolak: Hanya Owner yang berwenang memproses retur supplier.'
     );
     FinanceService.assertValidStorage(params.moneyStorageId);
 

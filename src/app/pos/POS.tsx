@@ -32,7 +32,6 @@ import {
   Layers,
   Eye,
   AlertOctagon,
-  Store,
   Clock,
   Camera,
   Zap,
@@ -48,8 +47,9 @@ import { CameraBarcodeScanner } from '@/components/CameraBarcodeScanner';
 import { QuickSaleModal } from './QuickSaleModal';
 import { DebtCorrectionModal } from './DebtCorrectionModal';
 import { SalesHistory } from './SalesHistory';
+import { POSProductCatalog } from './POSProductCatalog';
 import { LoyaltyEngine } from '@/core/loyalty-engine';
-import { formatMultiUnitBreakdown, getProductAvailableUnits } from '@/core/utils/unit-helper';
+import { getProductAvailableUnits } from '@/core/utils/unit-helper';
 import { motion, AnimatePresence } from 'motion/react';
 import type { Product, TransactionItem, Customer, Transaction, Bundle, GajianTempoType, MoneyStorageId, ConsignmentItem } from '@/core/types';
 import { calculateGajianDueDate, formatGajianDueDateLabel } from '@/core/utils/gajian-tempo';
@@ -1733,175 +1733,29 @@ export default function POS() {
                 )}
               </div>
             )}
-            {/* Quick Category Filter Tabs (wraps cleanly on desktop & mobile) */}
-            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
-              {[
-                { id: 'ALL', label: 'Semua', icon: '🛒' },
-                { id: 'FRUIT', label: 'Buah Segar', icon: '🍎' },
-                { id: 'FISH', label: 'Ikan Hidup', icon: '🐟' },
-                { id: 'BUNDLE', label: 'Paket Sembako', icon: '📦' },
-                { id: 'SEMBAKO', label: 'Sembako & Toko', icon: '🌾' },
-                { id: 'TITIPAN', label: 'Titipan', icon: '🧺' },
-              ].map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setSelectedCategoryTab(tab.id as any)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold shrink-0 flex items-center gap-1.5 transition-all cursor-pointer ${
-                    selectedCategoryTab === tab.id
-                      ? tab.id === 'FRUIT'
-                        ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-200'
-                        : 'bg-blue-600 text-white shadow-sm shadow-blue-200'
-                      : 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200'
-                  }`}
-                >
-                  <span>{tab.icon}</span>
-                  <span>{tab.label}</span>
-                </button>
-              ))}
-            </div>
           </div>
 
-          {/* Product Grid - Compact High-Density View */}
-          <div className="flex-1 overflow-y-auto p-3 custom-scrollbar">
-            {((products && products.length > 0) || activeConsignments.length > 0) ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-2">
-                {(products || []).map((product) => {
-                  const isBundle = product.productType === 'BUNDLE';
-                  const isFruit = product.productType === 'FRUIT' || product.categoryId === 'BUAH';
-                  const availableBundles = isBundle ? (bundleStocks[product.productId] ?? 0) : 0;
-
-                  return (
-                    <div
-                      key={product.productId}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => addToCart(product)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          addToCart(product);
-                        }
-                      }}
-                      className="group flex flex-col p-2 bg-white border border-slate-100 rounded-xl hover:border-emerald-500 hover:shadow-md transition-all text-left relative overflow-hidden cursor-pointer select-none"
-                    >
-                      {isBundle ? (
-                        <span className="absolute top-1.5 right-1.5 text-[7px] font-black uppercase tracking-wider bg-indigo-600 text-white px-1 py-0.5 rounded shadow-sm z-10">
-                          PAKET
-                        </span>
-                      ) : isFruit ? (
-                        <span className="absolute top-1.5 right-1.5 text-[7px] font-black uppercase tracking-wider bg-emerald-600 text-white px-1 py-0.5 rounded shadow-sm z-10">
-                          BUAH
-                        </span>
-                      ) : null}
-
-                      <div className="w-full aspect-square bg-slate-50 rounded-lg mb-1.5 flex items-center justify-center text-slate-300 group-hover:text-emerald-500 transition-colors">
-                        {isFruit ? (
-                          <span className="text-2xl">
-                            {product.name.toLowerCase().includes('jeruk') ? '🍊' : product.name.toLowerCase().includes('mangga') ? '🥭' : '🍎'}
-                          </span>
-                        ) : product.productType === 'FISH' ? (
-                          <Weight size={24} />
-                        ) : isBundle ? (
-                          <Layers size={24} className="text-indigo-500 group-hover:text-indigo-600" />
-                        ) : (
-                          <Package size={24} />
-                        )}
-                      </div>
-                      <h3 className="font-bold text-slate-900 text-[10px] line-clamp-1 leading-tight mb-0.5 uppercase tracking-tight" title={product.name}>
-                        {product.name}
-                      </h3>
-                      
-                      <div className="mt-auto pt-1 border-t border-slate-50 space-y-0.5">
-                        <div className="flex justify-between items-center">
-                          <span className="font-black text-blue-600 text-[10px] tabular-nums">
-                            Rp {product.normalPrice.toLocaleString()} {product.productType === 'FISH' || (product.baseUnit || '').toUpperCase() === 'KG' ? '/ kg' : `/${product.baseUnit || 'PCS'}`}
-                          </span>
-                        </div>
-
-                        {product.qtyPriceTiers && product.qtyPriceTiers.length > 0 && (
-                          <div className="text-[8px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-1 py-0.5 rounded truncate">
-                            {product.qtyPriceTiers[0].qty} {product.qtyPriceTiers[0].unit} = Rp {product.qtyPriceTiers[0].price.toLocaleString()}
-                            {product.qtyPriceTiers.length > 1 ? ` (+${product.qtyPriceTiers.length - 1})` : ''}
-                          </div>
-                        )}
-
-                        <div className="text-[9px] font-bold">
-                          {isBundle ? (
-                            <span className="text-indigo-600 bg-indigo-50 px-1 rounded truncate block">
-                              Sisa: {availableBundles}
-                            </span>
-                          ) : (
-                            <span className="text-slate-500 font-bold block truncate" title={`${product.stock} ${product.baseUnit}`}>
-                              Stok: {formatMultiUnitBreakdown(product.stock, product.baseUnit, product.conversionRules)}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {activeConsignments.map((ci) => (
-                  <div
-                    key={`consign-${ci.id}`}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => addConsignmentToCart(ci, 1)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        addConsignmentToCart(ci, 1);
-                      }
-                    }}
-                    className="group flex flex-col p-2 bg-white border border-amber-200/80 rounded-xl hover:border-amber-500 hover:shadow-md transition-all text-left relative overflow-hidden cursor-pointer select-none"
-                  >
-                    <span className="absolute top-1.5 right-1.5 text-[7px] font-black uppercase tracking-wider bg-amber-500 text-slate-950 px-1 py-0.5 rounded shadow-sm z-10">
-                      TITIPAN
-                    </span>
-                    <div className="w-full aspect-square bg-amber-50/70 rounded-lg mb-1.5 flex items-center justify-center text-amber-500">
-                      <Store size={24} />
-                    </div>
-                    <h3 className="font-bold text-slate-900 text-[10px] line-clamp-1 leading-tight mb-0.5 uppercase tracking-tight" title={ci.name}>
-                      {ci.name}
-                    </h3>
-                    <div className="mt-auto pt-1 border-t border-slate-50 space-y-0.5">
-                      <div className="flex justify-between items-center">
-                        <span className="font-black text-amber-700 text-[10px] tabular-nums">
-                          Rp {ci.salePrice.toLocaleString()} /PCS
-                        </span>
-                      </div>
-                      <div className="text-[9px] font-bold">
-                        <span className="text-amber-700 bg-amber-50 px-1 rounded truncate block">
-                          Stok: {ci.currentStock} PCS
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="flex flex-col items-center justify-center h-full text-center p-8 text-slate-600">
-                <Package size={40} className="mb-2 text-slate-400" />
-                <p className="font-bold text-xs uppercase tracking-wider text-slate-700">Produk tidak ditemukan</p>
-                <p className="text-xs text-slate-600 mt-1">Coba ubah kata kunci pencarian atau pilih kategori lain.</p>
-                {search.trim() && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewProductBarcode(search);
-                      setQuickAddOwnerPin('');
-                      setQuickAddPinError('');
-                      setIsQuickAddProductOpen(true);
-                    }}
-                    className="mt-3 px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-500 shadow-sm cursor-pointer"
-                  >
-                    + Daftarkan &quot;{search}&quot; Sekarang
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
+          <POSProductCatalog
+            products={products || []}
+            activeConsignments={activeConsignments}
+            bundleStocks={bundleStocks}
+            cart={cart}
+            selectedCustomer={selectedCustomer}
+            transactionType={transactionType}
+            search={search}
+            selectedCategoryTab={selectedCategoryTab}
+            onSelectCategoryTab={setSelectedCategoryTab}
+            onAddToCart={addToCart}
+            onUpdateQuantity={updateQuantity}
+            onAddConsignmentToCart={addConsignmentToCart}
+            onInspectBundle={handleInspectBundle}
+            onQuickAddMissingProduct={(q) => {
+              setNewProductBarcode(q);
+              setQuickAddOwnerPin('');
+              setQuickAddPinError('');
+              setIsQuickAddProductOpen(true);
+            }}
+          />
         </div>
 
         {/* Right Area: Cart & Checkout */}
