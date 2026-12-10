@@ -79,7 +79,10 @@ export default function BundleManagement() {
     setEditingBundleId(null);
     setBundleName('');
     setBundlePrice(0);
-    setBundleBarcode(`BNDL-${Date.now().toString().slice(-6)}`);
+    // Barcode kosong = dibuat otomatis & deterministik oleh
+    // BundleService.saveBundle (BNDL-<bundleId>). Jangan lagi isi
+    // BNDL-<Date.now> di sini (bisa tabrakan/duplikat).
+    setBundleBarcode('');
     setBundleStatus('ACTIVE');
     setComponents([]);
     setFormError('');
@@ -92,7 +95,9 @@ export default function BundleManagement() {
     setBundleName(bundle.name);
     setBundlePrice(bundle.price);
     const existingProduct = allProducts.find(p => p.productId === bundle.bundleId);
-    setBundleBarcode(existingProduct?.barcode || `BNDL-${Date.now().toString().slice(-6)}`);
+    // Barcode lama dipertahankan; bila belum ada, kosongkan agar
+    // saveBundle membuat barcode deterministik (bukan BNDL-Date.now).
+    setBundleBarcode(existingProduct?.barcode || '');
     setBundleStatus(bundle.status || 'ACTIVE');
     setComponents(bundle.components || []);
     setFormError('');
@@ -178,7 +183,42 @@ export default function BundleManagement() {
     }));
   };
 
+  // Hitung HPP sub-paket dari komponennya (rekursif, berbasis WAC),
+  // dipakai bila sub-paket belum punya calculatedHpp tersimpan.
+  // Mengembalikan null bila ada komponen yang HPP-nya tidak bisa
+  // ditentukan (mis. sub-paket bersarang tanpa calculatedHpp dan tanpa
+  // komponen yang bisa diurai) atau ada circular reference — pemanggil
+  // menampilkan "HPP belum dihitung", BUKAN menebak price * 0.9.
+  const resolveNestedBundleHpp = (bundleId: string, visited: Set<string> = new Set()): number | null => {
+    if (visited.has(bundleId)) return null;
+    visited.add(bundleId);
+    const target = rawBundles.find(b => b.bundleId === bundleId);
+    if (!target) return null;
+    let total = 0;
+    for (const comp of target.components || []) {
+      const compId = comp.componentProductId || comp.productId || '';
+      if (!compId) return null;
+      const qty = comp.qtyPerBundle || comp.qty || 1;
+      const sub = rawBundles.find(b => b.bundleId === compId);
+      if (sub) {
+        const subHpp = typeof sub.calculatedHpp === 'number'
+          ? sub.calculatedHpp
+          : resolveNestedBundleHpp(compId, new Set(visited));
+        if (subHpp === null) return null;
+        total += qty * subHpp;
+      } else {
+        const product = allProducts.find(p => p.productId === compId);
+        total += qty * (costMap.get(compId) ?? product?.hpp ?? 0);
+      }
+    }
+    return Number(total.toFixed(2));
+  };
+
   // Calculate live HPP breakdown for the current form state
+  // Batch 3 Grup C: HPP sub-paket TANPA calculatedHpp TIDAK BOLEH
+  // ditebak dari harga jual (price * 0.9 = margin palsu 10%).
+  // wac null = HPP belum bisa dihitung; UI menampilkannya sebagai
+  // "HPP belum dihitung" dan margin tidak ditampilkan.
   const liveComponentBreakdown = components.map(comp => {
     const compId = comp.componentProductId || comp.productId || '';
     const product = allProducts.find(p => p.productId === compId);
@@ -186,9 +226,13 @@ export default function BundleManagement() {
     const isNested = !!subBundle;
     const name = subBundle?.name || product?.name || comp.nameSnapshot || 'Komponen';
     const status = subBundle ? subBundle.status : (product?.status || 'ACTIVE');
-    const wac = isNested ? (subBundle.calculatedHpp || subBundle.price * 0.9) : (costMap.get(compId) ?? product?.hpp ?? 0);
+    const wac: number | null = isNested
+      ? (typeof subBundle.calculatedHpp === 'number'
+          ? subBundle.calculatedHpp
+          : resolveNestedBundleHpp(compId))
+      : (costMap.get(compId) ?? product?.hpp ?? 0);
     const qty = comp.qtyPerBundle || comp.qty || 1;
-    const subtotalHpp = Number((qty * wac).toFixed(2));
+    const subtotalHpp = wac === null ? null : Number((qty * wac).toFixed(2));
 
     return {
       compId,
@@ -202,9 +246,14 @@ export default function BundleManagement() {
     };
   });
 
-  const totalCalculatedHpp = liveComponentBreakdown.reduce((sum, item) => sum + item.subtotalHpp, 0);
-  const profitMarginRp = bundlePrice - totalCalculatedHpp;
-  const profitMarginPercent = bundlePrice > 0 ? ((profitMarginRp / bundlePrice) * 100) : 0;
+  const hasUnknownHpp = liveComponentBreakdown.some(item => item.wac === null || item.subtotalHpp === null);
+  const totalCalculatedHpp: number | null = hasUnknownHpp
+    ? null
+    : liveComponentBreakdown.reduce((sum, item) => sum + (item.subtotalHpp || 0), 0);
+  const profitMarginRp = totalCalculatedHpp === null ? null : bundlePrice - totalCalculatedHpp;
+  const profitMarginPercent = totalCalculatedHpp === null || bundlePrice <= 0
+    ? null
+    : ((profitMarginRp! / bundlePrice) * 100);
   const hasInactiveComponents = liveComponentBreakdown.some(c => c.status === 'INACTIVE');
 
   // Save Bundle (Owner only)
@@ -230,7 +279,7 @@ export default function BundleManagement() {
       await BundleService.saveBundle({
         bundleId: editingBundleId || undefined,
         name: bundleName.trim(),
-        barcode: bundleBarcode.trim(),
+        barcode: bundleBarcode.trim() || undefined,
         price: bundlePrice,
         components,
         status: bundleStatus,
@@ -339,9 +388,9 @@ export default function BundleManagement() {
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {filteredBundles.map(bundle => {
           const isInactive = bundle.status === 'INACTIVE';
-          const calculatedHpp = bundle.calculatedHpp || 0;
-          const grossProfit = bundle.price - calculatedHpp;
-          const marginPct = bundle.price > 0 ? ((grossProfit / bundle.price) * 100) : 0;
+          const calculatedHpp: number | null = typeof bundle.calculatedHpp === 'number' ? bundle.calculatedHpp : null;
+          const grossProfit = calculatedHpp === null ? null : bundle.price - calculatedHpp;
+          const marginPct = calculatedHpp === null || bundle.price <= 0 ? null : ((grossProfit! / bundle.price) * 100);
 
           return (
             <div 
@@ -404,12 +453,12 @@ export default function BundleManagement() {
                     <div className="pt-2 border-t border-slate-200/80 mt-2 space-y-1 text-[11px]">
                       <div className="flex justify-between text-slate-500">
                         <span>HPP Derived (WAC):</span>
-                        <span className="font-bold text-slate-800 tabular-nums">Rp {calculatedHpp.toLocaleString()}</span>
+                        <span className="font-bold text-slate-800 tabular-nums">{calculatedHpp === null ? 'HPP belum dihitung' : `Rp ${calculatedHpp.toLocaleString()}`}</span>
                       </div>
                       <div className="flex justify-between text-slate-500">
                         <span>Laba Kotor:</span>
-                        <span className={`font-black tabular-nums ${grossProfit >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                          Rp {grossProfit.toLocaleString()} ({marginPct.toFixed(1)}%)
+                        <span className={`font-black tabular-nums ${grossProfit === null ? 'text-slate-500' : grossProfit >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                          {grossProfit === null || marginPct === null ? '—' : `Rp ${grossProfit.toLocaleString()} (${marginPct.toFixed(1)}%)`}
                         </span>
                       </div>
                     </div>
@@ -581,7 +630,7 @@ export default function BundleManagement() {
                     Total HPP (Derived WAC)
                   </span>
                   <div className="px-3 py-2 bg-white border border-slate-200 rounded-xl text-sm font-black text-slate-800 tabular-nums">
-                    Rp {totalCalculatedHpp.toLocaleString()}
+                    {totalCalculatedHpp === null ? 'HPP belum dihitung' : `Rp ${totalCalculatedHpp.toLocaleString()}`}
                   </div>
                 </div>
 
@@ -590,9 +639,11 @@ export default function BundleManagement() {
                     Estimasi Margin
                   </span>
                   <div className={`px-3 py-2 bg-white border border-slate-200 rounded-xl text-sm font-black tabular-nums ${
-                    profitMarginRp >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                    profitMarginRp === null ? 'text-slate-500' : profitMarginRp >= 0 ? 'text-emerald-600' : 'text-rose-600'
                   }`}>
-                    Rp {profitMarginRp.toLocaleString()} ({profitMarginPercent.toFixed(1)}%)
+                    {profitMarginRp === null || profitMarginPercent === null
+                      ? 'HPP belum dihitung'
+                      : `Rp ${profitMarginRp.toLocaleString()} (${profitMarginPercent.toFixed(1)}%)`}
                   </div>
                 </div>
               </div>
@@ -659,10 +710,10 @@ export default function BundleManagement() {
                             </div>
                           </td>
                           <td className="py-2.5 px-3 text-right font-medium text-slate-600 tabular-nums">
-                            Rp {item.wac.toLocaleString()}
+                            {item.wac === null ? 'HPP belum dihitung' : `Rp ${item.wac.toLocaleString()}`}
                           </td>
                           <td className="py-2.5 px-3 text-right font-black text-slate-900 tabular-nums">
-                            Rp {item.subtotalHpp.toLocaleString()}
+                            {item.subtotalHpp === null ? '—' : `Rp ${item.subtotalHpp.toLocaleString()}`}
                           </td>
                           <td className="py-2.5 px-2 text-center">
                             <button
@@ -716,7 +767,7 @@ export default function BundleManagement() {
                         <optgroup label="🗂️ Sub-Paket (Nested Bundle)">
                           {candidateBundles.map(b => (
                             <option key={b.bundleId} value={b.bundleId}>
-                              [Paket] {b.name} (HPP: Rp {(b.calculatedHpp || b.price * 0.9).toLocaleString()})
+                              [Paket] {b.name} ({typeof b.calculatedHpp === 'number' ? `HPP: Rp ${b.calculatedHpp.toLocaleString()}` : 'HPP belum dihitung'})
                             </option>
                           ))}
                         </optgroup>
@@ -809,13 +860,13 @@ export default function BundleManagement() {
                   <div className="flex justify-between">
                     <span className="text-slate-500 font-medium">Total Derived HPP:</span>
                     <span className="font-bold text-slate-900 tabular-nums">
-                      Rp {(viewingBundle.calculatedHpp || 0).toLocaleString()}
+                      {typeof viewingBundle.calculatedHpp === 'number' ? `Rp ${viewingBundle.calculatedHpp.toLocaleString()}` : 'HPP belum dihitung'}
                     </span>
                   </div>
                   <div className="flex justify-between">
                     <span className="text-slate-500 font-medium">Estimasi Margin Kotor:</span>
                     <span className="font-black text-emerald-600 tabular-nums">
-                      Rp {(viewingBundle.price - (viewingBundle.calculatedHpp || 0)).toLocaleString()}
+                      {typeof viewingBundle.calculatedHpp === 'number' ? `Rp ${(viewingBundle.price - viewingBundle.calculatedHpp).toLocaleString()}` : '—'}
                     </span>
                   </div>
                 </>

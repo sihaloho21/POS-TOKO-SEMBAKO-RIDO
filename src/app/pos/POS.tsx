@@ -934,6 +934,12 @@ export default function POS() {
         paymentMethodId: finalMethod,
         moneyStorageId: moneyStorageId,
         type: transactionType,
+        // Batch 3 Grup C: penukaran poin dikirim ke createSale dan
+        // dipotong atomik di dalam transaksi yang sama. JANGAN lagi
+        // memotong poin terpisah setelah penjualan — alur lama itu
+        // memberi diskon gratis bila pemotongan gagal.
+        loyaltyPointsToRedeem: activeRedeemPoints,
+        loyaltyDiscount: loyaltyDiscount,
         allowInsufficientStock,
         allowStoreClosedOverride: currentUser.role === 'OWNER',
         overrideAuthorizedBy,
@@ -955,17 +961,10 @@ export default function POS() {
         }
       }
 
-      // Deduct redeemed points if used
-      if (activeRedeemPoints > 0 && targetCustomerId) {
-        await LoyaltyEngine.recordAdjustmentEvent({
-          customerId: targetCustomerId,
-          type: 'REDEEM',
-          points: activeRedeemPoints,
-          reason: `Tukar Poin Diskon Belanja Nota #${transaction?.receiptNumber || transactionId}`,
-          actorUserId: currentUser.userId,
-          deviceId
-        });
-      }
+      // Poin penukaran sudah dipotong atomik di dalam createSale
+      // (Batch 3 Grup C). Bila pemotongan gagal, createSale throw dan
+      // penjualan tidak terbentuk — tidak ada lagi pemotongan terpisah
+      // di sini yang bisa gagal setelah diskon diberikan.
 
       const pointsEarned = transaction?.loyaltyPointsEarned || 0;
       let successMsg = `Transaksi ${transaction?.receiptNumber || ''} Berhasil!`;
@@ -1156,7 +1155,10 @@ export default function POS() {
               const compProd = await db.products.get(compId);
               if (!compProd) continue;
               const compDerived = await StockService.getDerivedStock(compId);
-              const neededBase = ProductService.convertToBaseUnit(
+              // Batch 3 Grup A: strict — satuan komponen tanpa rule konversi
+              // ditolak (try/catch luar menampilkan toast) agar restock
+              // tidak menambah stok dengan faktor 1:1 diam-diam.
+              const neededBase = ProductService.convertToBaseUnitStrict(
                 compProd,
                 Number(comp.qtyPerBundle || comp.qty || 1) * item.quantity,
                 comp.unit || compProd.baseUnit
@@ -1183,7 +1185,8 @@ export default function POS() {
           }
         } else {
           const currentDerived = await StockService.getDerivedStock(item.productId);
-          const neededBase = ProductService.convertToBaseUnit(prod, item.quantity, item.unit).baseQty;
+          // Batch 3 Grup A: strict — lihat komentar di atas (komponen paket).
+          const neededBase = ProductService.convertToBaseUnitStrict(prod, item.quantity, item.unit).baseQty;
           const deficit = Number((neededBase - currentDerived).toFixed(4));
           if (deficit > 0) {
             await StockService.recordMovement({

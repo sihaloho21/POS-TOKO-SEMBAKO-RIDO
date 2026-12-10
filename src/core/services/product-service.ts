@@ -2,6 +2,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { db } from '../database';
 import { cloudSetDoc, cloudUpdateDoc, cloudDeleteDoc } from '../firestore-realtime';
 import type { Product } from '../types';
+import { PricingEngine } from '../pricing-engine';
 import { AuditEngine } from '../audit-engine';
 import { StockService } from './stock-service';
 import { assertOwnerSession, assertSessionRole } from '../utils/security-guard';
@@ -65,6 +66,16 @@ export class ProductService {
         complete: async (results) => {
           let success = 0;
           let failed = 0;
+          // Dedup nama (Batch 3 Grup C): nama dinormalisasi
+          // case-insensitive + trim, mencakup produk yang sudah ada di
+          // DB maupun nama yang sudah berhasil diimpor dari file ini.
+          // Baris duplikat nama gagal/tercatat failed, bukan membuat
+          // produk kedua (saveProduct sendiri hanya mencek barcode/SKU).
+          const seenNames = new Set(
+            (await db.products.toArray())
+              .map((p) => (p.name || '').trim().toLowerCase())
+              .filter(Boolean)
+          );
           for (const row of results.data as any[]) {
             try {
               const name = String(row.name || '').trim();
@@ -75,13 +86,23 @@ export class ProductService {
               const targetStock = Number(row.targetStock || 0);
 
               if (!name) throw new Error('Nama produk wajib diisi');
+              const nameKey = name.toLowerCase();
+              if (seenNames.has(nameKey)) {
+                throw new Error(`Nama produk "${name}" sudah ada (duplikat nama). Baris dilewati.`);
+              }
               if (!Number.isFinite(normalPrice) || normalPrice <= 0) throw new Error('Harga jual harus > 0');
               if (!Number.isFinite(stock) || stock < 0) throw new Error('Stok tidak boleh negatif');
               if (!Number.isFinite(hpp) || hpp < 0) throw new Error('HPP tidak valid');
               if (stock > 0 && hpp <= 0) throw new Error('Stok awal > 0 wajib memiliki HPP > 0');
 
+              // BUANG kolom productId dari CSV: ID dari file tidak boleh
+              // diteruskan ke saveProduct — ID asing bisa menimpa produk
+              // yang sudah ada secara manual (update, bukan insert).
+              // Produk impor selalu dibuat baru dengan ID baru.
+              const { productId: _csvProductId, ...rowWithoutId } = row as Record<string, unknown>;
+              void _csvProductId;
               const productData: Partial<Product> = {
-                ...row,
+                ...rowWithoutId,
                 name,
                 barcode: row.barcode ? String(row.barcode).trim() : '',
                 sku: row.sku ? String(row.sku).trim() : '',
@@ -95,6 +116,7 @@ export class ProductService {
               };
 
               await this.saveProduct(productData, hpp);
+              seenNames.add(nameKey);
               success++;
             } catch (error) {
               console.error('Failed to import row:', row, error);
@@ -284,6 +306,33 @@ export class ProductService {
       if (a.unit !== b.unit) return a.unit.localeCompare(b.unit);
       return a.qty - b.qty;
     });
+
+    // Batch 3 Grup A: tier paket tidak boleh lebih mahal dari harga normal
+    // (qty x harga satuan pada satuan tier tersebut, via PricingEngine agar
+    // harga kemasan/conversion.price ikut terhitung). Ditolak dengan pesan
+    // jelas, bukan disimpan diam-diam. Tier lama yang sudah tersimpan dan
+    // lebih mahal tidak diubah di sini; saat dipakai, PricingEngine
+    // meng-cap-nya ke harga normal (lihat pricing-engine.ts).
+    // Bila harga satuan normal 0 (belum ditentukan), validasi dilewati
+    // karena tidak ada pembanding harga normal yang bermakna.
+    for (const tier of normalizedQtyPriceTiers) {
+      const tierUnitPrice = PricingEngine.getUnitBasePrice(
+        {
+          ...formData,
+          productId,
+          normalPrice: parsedNormalPrice,
+          baseUnit: normalizedBaseUnit,
+          conversionRules: normalizedConversionRules,
+        } as Product,
+        tier.unit
+      );
+      const normalSubtotalForTier = tierUnitPrice * tier.qty;
+      if (tierUnitPrice > 0 && tier.price > normalSubtotalForTier) {
+        throw new Error(
+          `Harga paket ${tier.qty} ${tier.unit} (Rp ${tier.price.toLocaleString()}) tidak boleh lebih mahal dari harga normal (Rp ${normalSubtotalForTier.toLocaleString()} = ${tier.qty} x Rp ${tierUnitPrice.toLocaleString()}). Perbaiki harga paket atau harga normal produk "${trimmedName}".`
+        );
+      }
+    }
 
     await this.assertUniqueIdentifiers({
       productId,
@@ -764,6 +813,11 @@ export class ProductService {
    * - 2 BUNGKUS Magnum (baseUnit: BATANG, 1 BUNGKUS = 20 BATANG) -> 40 BATANG (factor: 20)
    * - 5 BATANG -> 5 BATANG (factor: 1)
    * Handles case-insensitive unit names and fallback cleanly.
+   *
+   * NON-STRICT low-level helper: satuan yang tidak dikenal dikembalikan
+   * dengan isUnknownUnit: true (baseQty = quantity, faktor 1) agar
+   * pemanggil bisa memutuskan sendiri. Jalur transaksional/inventaris
+   * WAJIB memakai convertToBaseUnitStrict, bukan fungsi ini langsung.
    */
   static convertToBaseUnit(
     product: Product,
@@ -907,7 +961,13 @@ export class ProductService {
       return Math.round(baseHpp * inverseRule.factor);
     }
 
-    return Math.round(baseHpp);
+    // Batch 3 Grup A: satuan tanpa rule konversi bukan diam-diam HPP dasar
+    // (faktor 1). Tolak agar HPP satuan yang salah tidak masuk snapshot
+    // transaksi / laporan. Pemanggil yang memproses data historis massal
+    // (integrity-service) menangkap error ini per item.
+    throw new Error(
+      `Satuan "${rawUnit}" tidak terdaftar pada konversi produk "${product.name}" (satuan dasar: ${baseUnit}); HPP satuan tidak dapat dihitung.`
+    );
   }
 
   /**
@@ -960,19 +1020,19 @@ export class ProductService {
       };
     }
 
-    return {
-      displayQty: baseQuantity,
-      wholeUnits: Math.floor(baseQuantity),
-      remainderBaseQty: 0,
-      targetUnit: cleanTarget,
-      baseUnit,
-      factor: 1
-    };
+    // Batch 3 Grup A: satuan target tanpa rule konversi bukan diam-diam
+    // faktor 1. Tolak agar konversi yang salah tidak merambat ke stok/HPP.
+    throw new Error(
+      `Satuan "${cleanTarget}" tidak terdaftar pada konversi produk "${product.name}" (satuan dasar: ${baseUnit}); konversi dari satuan dasar tidak dapat dihitung.`
+    );
   }
 
   /**
    * Universal unit converter between any two arbitrary units defined on a product
    * (e.g., SLOP -> BUNGKUS, BUNGKUS -> BATANG, BATANG -> BUNGKUS).
+   * Batch 3 Grup A: strict di kedua arah — satuan yang tidak terdaftar
+   * melempar error (via convertToBaseUnitStrict / convertFromBaseUnit),
+   * bukan diam-diam faktor 1.
    */
   static convertUnitQuantity(
     product: Product,
@@ -987,7 +1047,7 @@ export class ProductService {
     baseUnit: string;
   } {
     // 1. Convert source unit to base unit quantity
-    const { baseQty } = this.convertToBaseUnit(product, quantity, fromUnit);
+    const { baseQty } = this.convertToBaseUnitStrict(product, quantity, fromUnit);
 
     // 2. Convert base quantity to destination unit
     const { displayQty } = this.convertFromBaseUnit(product, baseQty, toUnit);
@@ -1025,7 +1085,7 @@ export class ProductService {
       product = productIdOrProduct;
     }
 
-    const conversion = this.convertToBaseUnit(product, quantity, unit);
+    const conversion = this.convertToBaseUnitStrict(product, quantity, unit);
 
     return {
       product,
@@ -1065,8 +1125,10 @@ export class ProductService {
     const previousStock = product.stock ?? 0;
     const unitUsed = params.unit || product.baseUnit;
 
-    // Automatic unit conversion to smallest denominator (base unit)
-    const { baseQty, baseUnit } = this.convertToBaseUnit(
+    // Automatic unit conversion to smallest denominator (base unit).
+    // Batch 3 Grup A: strict — satuan tanpa rule konversi ditolak, bukan
+    // diam-diam dianggap 1:1 sehingga stok terpotong salah.
+    const { baseQty, baseUnit } = this.convertToBaseUnitStrict(
       product,
       Math.abs(params.quantity),
       unitUsed

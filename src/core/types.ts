@@ -166,6 +166,20 @@ export interface Transaction {
   paymentMethodId: string;
   moneyStorageId: MoneyStorageId;
   loyaltyPointsEarned: number;
+  /**
+   * Poin yang ditukar pelanggan untuk diskon pada transaksi ini
+   * (Batch 3 Grup C). Dipotong atomik di dalam transaksi createSale;
+   * 0 / undefined = tidak ada penukaran poin.
+   */
+  loyaltyPointsRedeemed?: number;
+  /**
+   * Poin tukar yang SUDAH dikembalikan ke pelanggan lewat void/retur
+   * (follow-up Batch 3). Kumulatif; tidak pernah melebihi
+   * loyaltyPointsRedeemed. Dipakai agar retur kedua/ketiga tidak
+   * mengembalikan poin yang sama dua kali. 0 / undefined = belum ada
+   * pengembalian poin tukar untuk transaksi ini.
+   */
+  loyaltyPointsRefunded?: number;
   clientTimestamp: string;
   serverTimestamp?: string;
   approvalStatus?: 'approval_pending' | 'APPROVED' | 'REJECTED';
@@ -530,7 +544,12 @@ export interface ReceiptSettings {
 export interface LoyaltyEvent {
   loyaltyEventId: string;
   customerId: string;
-  type: 'EARN' | 'REDEEM' | 'REVERSAL';
+  /**
+   * REFUND = pengembalian poin yang dulu ditukar (REDEEM) karena
+   * transaksinya di-void/diretur. Poin REFUND selalu positif
+   * (poin kembali ke saldo). Lihat LoyaltyEngine.refundRedeemedPointsInTx.
+   */
+  type: 'EARN' | 'REDEEM' | 'REVERSAL' | 'REFUND';
   points: number;
   referenceId: string; // transactionId or redeemId
   referenceType: 'TRANSACTION' | 'REDEEM' | 'ADJUSTMENT';
@@ -701,6 +720,17 @@ export interface ConsignmentItem {
   name: string;
   supplierId: string;
   costPrice: number; // Harga modal dari sales (e.g. 1500)
+  /**
+   * Batch 3 Grup B: harga modal BEKU untuk settlement. Diisi = costPrice
+   * saat item dibuat; mengikuti costPrice hanya selama belum ada penjualan /
+   * setoran (updateItem menyelaraskannya bila perubahan masih diizinkan).
+   * Setelah ada penjualan/setoran, updateItem melarang perubahan costPrice
+   * sehingga snapshot ini tidak bisa berubah di tengah jalan. Item lama yang
+   * belum punya snapshot memakai costPrice saat ini sekali sebagai snapshot
+   * awal (backfill di recordArrival / processSettlement); settlement yang
+   * sudah selesai tidak pernah diubah.
+   */
+  costPriceSnapshot?: number;
   salePrice: number; // Harga ecer (e.g. 2000)
   currentStock: number;
   totalSold: number;
@@ -728,8 +758,10 @@ export interface ConsignmentSettlement {
   addedStock: number; // Stock that arrived in this period
   remainingStock: number;
   soldQty: number;
-  totalPayment: number; // soldQty * costPrice
-  totalProfit: number; // soldQty * (salePrice - costPrice)
+  totalPayment: number; // soldQty * costPriceSnapshot (harga modal beku, bukan costPrice saat ini)
+  totalProfit: number; // soldQty * (salePrice - costPriceSnapshot)
+  /** Batch 3 Grup B: harga modal beku yang dipakai menghitung settlement ini. */
+  costPriceSnapshot?: number;
   financeEventId: string;
   storageId?: string;
   keepRemaining?: boolean;

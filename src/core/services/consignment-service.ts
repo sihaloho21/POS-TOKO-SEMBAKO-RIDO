@@ -80,6 +80,9 @@ export class ConsignmentService {
       name: trimmedName,
       supplierId: params.supplierId,
       costPrice,
+      // Batch 3 Grup B: bekukan harga modal saat item dibuat — inilah yang
+      // dipakai settlement, bukan costPrice yang bisa berubah belakangan.
+      costPriceSnapshot: costPrice,
       salePrice,
       currentStock: initialStock,
       totalSold: 0,
@@ -142,6 +145,12 @@ export class ConsignmentService {
     const updatedItem: ConsignmentItem = {
       ...item,
       currentStock: Number((item.currentStock + qty).toFixed(4)),
+      // Batch 3 Grup B: item lama tanpa snapshot memakai costPrice saat ini
+      // sekali sebagai snapshot awal. Item yang sudah punya snapshot tidak
+      // diubah di sini — harga modal sudah beku sejak barang pertama datang.
+      ...(item.costPriceSnapshot === undefined
+        ? { costPriceSnapshot: item.costPrice }
+        : {}),
       updatedAt: now
     };
 
@@ -201,6 +210,7 @@ export class ConsignmentService {
     const selectedStorage: MoneyStorageId = params.storageId || 'WARUNG';
     FinanceService.assertValidStorage(selectedStorage);
     let settlement: ConsignmentSettlement | undefined;
+    let snapshotBackfilled = false;
 
     await db.transaction(
       'rw',
@@ -224,8 +234,16 @@ export class ConsignmentService {
         const rackDelta = Math.max(0, previousStock - remainingStock);
         const soldQty = Number((unsettledPosSold + rackDelta).toFixed(4));
 
-        const totalPayment = Math.round(soldQty * freshItem.costPrice);
-        const totalProfit = Math.round(soldQty * (freshItem.salePrice - freshItem.costPrice));
+        // Batch 3 Grup B: settlement memakai harga modal BEKU (snapshot),
+        // BUKAN costPrice saat ini. Item lama tanpa snapshot memakai costPrice
+        // saat ini sekali sebagai snapshot awal; settlement yang sudah selesai
+        // tidak pernah dihitung ulang.
+        const effectiveCostPrice = freshItem.costPriceSnapshot ?? freshItem.costPrice;
+        if (freshItem.costPriceSnapshot === undefined) {
+          snapshotBackfilled = true;
+        }
+        const totalPayment = Math.round(soldQty * effectiveCostPrice);
+        const totalProfit = Math.round(soldQty * (freshItem.salePrice - effectiveCostPrice));
 
         if (totalPayment < 0) {
           throw new Error('Perhitungan pembayaran tidak valid.');
@@ -263,7 +281,7 @@ export class ConsignmentService {
             direction: 'OUT',
             referenceId: params.itemId,
             referenceType: 'PURCHASE',
-            description: `Setoran Barang Titipan: ${freshItem.name} (${soldQty} terjual @ Rp${freshItem.costPrice.toLocaleString('id-ID')}) [${storageLabel}]`,
+            description: `Setoran Barang Titipan: ${freshItem.name} (${soldQty} terjual @ Rp${effectiveCostPrice.toLocaleString('id-ID')}) [${storageLabel}]`,
             userId: actor.userId,
             deviceId: params.deviceId,
             timestamp: now
@@ -281,6 +299,7 @@ export class ConsignmentService {
           soldQty,
           totalPayment,
           totalProfit,
+          costPriceSnapshot: effectiveCostPrice,
           financeEventId,
           storageId: selectedStorage,
           keepRemaining,
@@ -293,6 +312,10 @@ export class ConsignmentService {
           ...freshItem,
           currentStock: nextStock,
           totalSold: Number(((freshItem.totalSold || 0) + rackDelta).toFixed(4)),
+          // Backfill satu kali untuk item lama tanpa snapshot.
+          ...(freshItem.costPriceSnapshot === undefined
+            ? { costPriceSnapshot: effectiveCostPrice }
+            : {}),
           lastSettlementAt: now,
           updatedAt: now
         };
@@ -309,7 +332,10 @@ export class ConsignmentService {
       action: 'PROCESS_CONSIGNMENT_SETTLEMENT',
       module: 'CONSIGNMENT',
       referenceId: settlement!.id,
-      after: settlement
+      after: settlement,
+      reason: snapshotBackfilled
+        ? 'Snapshot harga modal awal dibentuk sekali dari costPrice saat ini (item lama tanpa snapshot); settlement memakai snapshot beku tersebut.'
+        : 'Settlement memakai harga modal beku (costPriceSnapshot), bukan costPrice saat ini.'
     });
 
     return settlement!;
@@ -360,6 +386,31 @@ export class ConsignmentService {
       throw new Error('Harga modal tidak boleh melebihi harga jual.');
     }
 
+    // Batch 3 Grup B: harga modal yang sudah dipakai settlement TIDAK BOLEH
+    // diubah — totalPayment settlement dihitung dari snapshot beku, dan
+    // mengubah costPrice di tengah jalan akan membuat setoran berikutnya
+    // memakai harga yang berbeda untuk stok yang sama. Tidak ada riwayat /
+    // versioning harga modal per batch kedatangan (butuh migrasi besar:
+    // snapshot per ConsignmentArrival + alokasi FIFO per settlement), jadi
+    // perubahan ditolak dengan pesan jelas. Jalur yang benar: nonaktifkan
+    // item ini dan buat item titipan baru dengan harga modal yang baru.
+    // Perubahan costPrice masih diizinkan selama belum ada penjualan /
+    // setoran, dan snapshot ikut diselaraskan.
+    const costPriceChanged = costPrice !== Number(item.costPrice);
+    if (costPriceChanged) {
+      const settlementsCount = await db.consignmentSettlements
+        .where('itemId')
+        .equals(params.id)
+        .count();
+      if ((item.totalSold || 0) > 0 || settlementsCount > 0) {
+        throw new Error(
+          'Harga modal tidak dapat diubah karena barang titipan ini sudah terjual atau sudah ada setoran. ' +
+          'Harga modal sudah dibekukan sebagai snapshot settlement agar setoran ke sales tidak berubah. ' +
+          'Bila harga modal memang berubah, nonaktifkan item ini dan buat item titipan baru dengan harga modal yang baru.'
+        );
+      }
+    }
+
     const nextBarcode = params.barcode !== undefined ? (params.barcode.trim() || undefined) : item.barcode;
     if (nextBarcode) {
       const dupBarcode = await db.consignmentItems
@@ -375,6 +426,10 @@ export class ConsignmentService {
       name: trimmedName,
       supplierId: params.supplierId,
       costPrice,
+      // Selama perubahan costPrice masih diizinkan (belum ada penjualan /
+      // setoran), snapshot mengikuti harga baru agar settlement pertama nanti
+      // memakai harga yang benar.
+      ...(costPriceChanged ? { costPriceSnapshot: costPrice } : {}),
       salePrice,
       status: params.status || item.status,
       barcode: nextBarcode,

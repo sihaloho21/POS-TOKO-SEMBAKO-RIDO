@@ -310,7 +310,7 @@ service cloud.firestore {
         && data.keys().hasAll(['loyaltyEventId', 'customerId', 'type', 'points', 'timestamp'])
         && isValidId(data.loyaltyEventId)
         && data.customerId is string && data.customerId.size() > 0 && data.customerId.size() <= 128
-        && data.type in ['EARN', 'REDEEM', 'REVERSAL']
+        && data.type in ['EARN', 'REDEEM', 'REVERSAL', 'REFUND']
         && data.points is number
         && data.timestamp is string && data.timestamp.size() <= 64
         && (!('referenceType' in data) || data.referenceType in ['TRANSACTION', 'REDEEM', 'ADJUSTMENT']);

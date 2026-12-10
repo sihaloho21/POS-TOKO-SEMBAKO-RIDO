@@ -228,7 +228,10 @@ export function CustomerModal({ customer, onClose }: CustomerModalProps) {
           type: delta > 0 ? 'EARN' : 'REDEEM',
           points: Math.abs(delta),
           reason: `Penyesuaian saldo poin manual oleh ${actor.name}`,
-          actorUserId: actor.userId
+          actorUserId: actor.userId,
+          // Koreksi saldo manual oleh Owner (bukan penukaran diskon):
+          // delta koreksi boleh di bawah minRedemptionPoints.
+          bypassMinRedemption: true
         });
       } else if (!customer?.customerId && desiredPoints > 0) {
         await LoyaltyEngine.recordAdjustmentEvent({

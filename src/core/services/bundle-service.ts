@@ -107,11 +107,16 @@ export class BundleService {
         );
         flattened.push(...nestedFlattened);
       } else {
-        // Physical component — normalize quantity to baseUnit so WAC & stock deductions match base stock
+        // Physical component — normalize quantity to baseUnit so WAC & stock deductions match base stock.
+        // Batch 3 Grup A: strict — satuan komponen tanpa rule konversi
+        // ditolak, bukan diam-diam 1:1 sehingga stok/HPP paket salah.
+        // (Produk komponen yang sudah tidak ada di database tidak bisa
+        // divalidasi; fallback qty apa adanya dipertahankan dan akan
+        // gagal di validasi stok/penjualan berikutnya.)
         const product = await db.products.get(compId);
         const resolvedCompUnit = comp.unit || product?.baseUnit || 'PCS';
         const baseConversion = product
-          ? ProductService.convertToBaseUnit(product, effectiveQty, resolvedCompUnit)
+          ? ProductService.convertToBaseUnitStrict(product, effectiveQty, resolvedCompUnit)
           : { baseQty: effectiveQty, baseUnit: resolvedCompUnit, factor: 1, unit: resolvedCompUnit };
         const baseQtyTotal = baseConversion.baseQty;
         const baseQtyPerBundle = parentMultiplier > 0 ? Number((baseQtyTotal / parentMultiplier).toFixed(4)) : qtyPerBundle;
@@ -372,6 +377,48 @@ export class BundleService {
       });
     }
 
+    // 2. Barcode (Batch 3 Grup C): tolak duplikat dan jangan lagi pakai
+    // default `BNDL-<Date.now>` yang bisa tabrakan/duplikat antar
+    // perangkat atau dua simpan berurutan. Barcode default kini
+    // deterministik dari bundleId (uuid): bundle yang sama selalu
+    // menghasilkan barcode yang sama saat disimpan ulang, dan unik
+    // antar bundle. Barcode lama produk dipertahankan (kompatibilitas
+    // data lama). Validasi dilakukan SEBELUM ada tulis ke DB.
+    const existingProductForBarcode = await db.products.get(bundleId);
+    const cleanBarcode = (params.barcode || '').trim();
+    let resolvedBarcode: string;
+    if (cleanBarcode) {
+      resolvedBarcode = cleanBarcode;
+    } else if ((existingProductForBarcode?.barcode || '').trim()) {
+      resolvedBarcode = (existingProductForBarcode!.barcode || '').trim();
+    } else {
+      const bundleKey = bundleId.replace(/-/g, '').slice(0, 8).toUpperCase();
+      const usedBarcodes = new Set(
+        (await db.products.toArray())
+          .filter((p) => p.productId !== bundleId)
+          .map((p) => (p.barcode || '').trim().toUpperCase())
+          .filter(Boolean)
+      );
+      let candidate = `BNDL-${bundleKey}`;
+      let suffix = 2;
+      while (usedBarcodes.has(candidate.toUpperCase()) && suffix <= 100) {
+        candidate = `BNDL-${bundleKey}-${suffix}`;
+        suffix++;
+      }
+      if (usedBarcodes.has(candidate.toUpperCase())) {
+        throw new Error(
+          'Barcode otomatis paket bentrok dengan produk lain. Isi barcode paket secara manual dengan nilai yang unik.'
+        );
+      }
+      resolvedBarcode = candidate;
+    }
+    // Tolak bila barcode (manual maupun default) sudah dipakai produk
+    // lain — termasuk bentrok dengan barcode satuan di conversionRules.
+    await ProductService.assertUniqueIdentifiers({
+      productId: bundleId,
+      barcode: resolvedBarcode,
+    });
+
     const bundleRecord: Bundle = {
       bundleId,
       name: cleanName,
@@ -390,10 +437,10 @@ export class BundleService {
     await db.bundles.put(bundleRecord);
 
     // 3. Register or update in Products store & sync to Cloud Firestore
-    const existingProduct = await db.products.get(bundleId);
+    const existingProduct = existingProductForBarcode;
     const productEntry: Product = {
       productId: bundleId,
-      barcode: params.barcode || existingProduct?.barcode || `BNDL-${Date.now().toString().slice(-6)}`,
+      barcode: resolvedBarcode,
       name: cleanName,
       categoryId: 'BUNDLES',
       productType: 'BUNDLE',
