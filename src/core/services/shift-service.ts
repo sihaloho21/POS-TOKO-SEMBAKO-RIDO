@@ -108,25 +108,12 @@ export class ShiftService {
 
     await db.shifts.add(shift);
 
-    // Record Finance Event for Starting Cash when > 0
-    if (startingCash > 0) {
-      const financeEvent: FinanceEvent = {
-        financeEventId: uuidv4(),
-        amount: startingCash,
-        storageId: 'WARUNG',
-        direction: 'IN',
-        referenceId: shiftId,
-        referenceType: 'CAPITAL',
-        description: `Modal awal shift kasir (${actor.name})`,
-        userId: actor.userId,
-        deviceId: params.deviceId,
-        shiftId,
-        timestamp
-      };
-
-      await db.financeEvents.add(financeEvent);
-      await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent);
-    }
+    // Modal awal HANYA dicatat di record shift (startingCash) — bukan
+    // sebagai FinanceEvent CAPITAL IN. Modal itu uang yang sudah ada di
+    // laci/kas, bukan setoran modal baru; membukukannya tiap buka shift
+    // menggelembungkan saldo ledger (getLedgerBalances) sebesar
+    // startingCash setiap kali shift dibuka. Setoran modal sungguhan tetap
+    // dicatat manual Owner lewat Finance (CAPITAL), bukan dari sini.
 
     await AuditEngine.log({
       userId: actor.userId,
@@ -200,7 +187,6 @@ export class ShiftService {
     };
 
     let cashSales = 0;
-    let cashReturns = 0;
     const isDrawerStorage = (s: string) => s === 'WARUNG' || s === 'IKAN' || s === 'BUAH';
 
     for (const tx of transactions) {
@@ -209,10 +195,13 @@ export class ShiftService {
       const method = (tx.paymentMethodId || 'CASH').toUpperCase();
 
       if (tx.type === 'RETURN') {
+        // Hanya omzet & storageBreakdown yang dikoreksi di sini. Kas yang
+        // keluar untuk refund TIDAK dikurangkan dari transaksi RETURN,
+        // karena sudah masuk cashOut lewat FinanceEvent OUT-nya
+        // (referenceType RETURN/VOID, ditulis transaction-engine) — kas
+        // yang benar-benar keluar = nominal event, bukan total nota retur
+        // (bisa beda bila sebagian refund dipotong dari piutang).
         omzet -= total;
-        if (method === 'CASH' && isDrawerStorage(storage)) {
-          cashReturns += total;
-        }
         storageBreakdown[storage] = (storageBreakdown[storage] || 0) - total;
         continue;
       }
@@ -303,8 +292,11 @@ export class ShiftService {
     });
     const cashOut = expenses.reduce((acc, e) => acc + Number(e.amount || 0), 0);
 
+    // Satu-satunya sumber kebenaran arus kas keluar adalah FinanceEvent
+    // (cashOut di bawah, sudah termasuk refund/void tunai). expectedCash
+    // = modal awal + penjualan tunai + pelunasan piutang tunai - kas keluar.
     const cashIn = shift.startingCash + cashSales + cashFromReceivables;
-    const expectedCash = shift.startingCash + cashSales - cashReturns + cashFromReceivables - cashOut;
+    const expectedCash = shift.startingCash + cashSales + cashFromReceivables - cashOut;
 
     return {
       shift,

@@ -457,9 +457,13 @@ export class FinanceService {
     const customerLabel = customer?.name || 'Pelanggan';
 
     const paymentId = uuidv4();
-    const newPaidAmount = receivable.paidAmount + params.amount;
-    const newRemainingAmount = Math.max(0, receivable.totalAmount - newPaidAmount);
-    const newStatus: 'PARTIAL' | 'PAID' = newRemainingAmount <= 0 ? 'PAID' : 'PARTIAL';
+    // Nilai awal dari snapshot pra-transaksi (dipakai membangun deskripsi
+    // sementara); nilai FINAL dihitung ulang dari record fresh DI DALAM
+    // db.transaction di bawah — snapshot ini bisa basi bila dua pembayaran
+    // atas piutang yang sama berjalan bersamaan.
+    let newPaidAmount = receivable.paidAmount + params.amount;
+    let newRemainingAmount = Math.max(0, receivable.totalAmount - newPaidAmount);
+    let newStatus: 'PARTIAL' | 'PAID' = newRemainingAmount <= 0 ? 'PAID' : 'PARTIAL';
 
     const defaultDesc = `${
       newRemainingAmount <= 0 ? 'Pelunasan' : 'Cicilan'
@@ -515,11 +519,32 @@ export class FinanceService {
         racedDuplicate = await this.findPaymentByIdempotencyKey(idempotencyKey);
         if (racedDuplicate) return;
 
-        // Re-check receivable remaining inside transaction for concurrency safety
+        // Baca-ulang + hitung DI DALAM transaksi: dua pembayaran bersamaan
+        // atas piutang yang sama harus berurutan pada angka terkini, bukan
+        // pada snapshot pra-transaksi (kalau tidak, pembayaran kedua
+        // menimpa paidAmount/remainingAmount pembayaran pertama).
         const freshRec = await db.receivables.get(params.receivableId);
-        if (freshRec && params.amount > freshRec.remainingAmount) {
+        if (!freshRec) {
+          throw new Error('Data piutang tidak ditemukan');
+        }
+        if (freshRec.status === 'VOIDED' || freshRec.status === 'PAID' || freshRec.remainingAmount <= 0) {
+          throw new Error('Piutang ini sudah lunas atau dibatalkan.');
+        }
+        if (params.amount > freshRec.remainingAmount) {
           throw new Error('Nominal pembayaran melebihi sisa tagihan piutang terkini.');
         }
+        newPaidAmount = freshRec.paidAmount + params.amount;
+        newRemainingAmount = Math.max(0, freshRec.totalAmount - newPaidAmount);
+        newStatus = newRemainingAmount <= 0 ? 'PAID' : 'PARTIAL';
+
+        // Samakan label Pelunasan/Cicilan pada deskripsi dengan hasil
+        // hitung dari record fresh.
+        const freshDefaultDesc = `${
+          newRemainingAmount <= 0 ? 'Pelunasan' : 'Cicilan'
+        } Piutang #${receiptRef} - ${customerLabel} (${params.paymentMethodId})`;
+        financeEvent.description = params.notes?.trim()
+          ? `${freshDefaultDesc} • Catatan: ${params.notes.trim()}`
+          : freshDefaultDesc;
 
         await cloudSetDoc('financeEvents', financeEventId, financeEvent, {
           idempotencyKey: financeEvent.idempotencyKey

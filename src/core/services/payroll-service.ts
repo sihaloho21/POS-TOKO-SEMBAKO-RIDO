@@ -1,7 +1,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import { format } from 'date-fns';
 import { db } from '@/core/database';
-import type { PayrollRecord, BonusCategory, PayrollBonusItem, MoneyStorageId, FinanceEvent, ReceivablePayment } from '@/core/types';
+import type { PayrollRecord, BonusCategory, PayrollBonusItem, MoneyStorageId, FinanceEvent, Receivable, ReceivablePayment } from '@/core/types';
 import { cloudSetDoc, cloudDeleteDoc, cloudUpdateDoc } from '@/core/firestore-realtime';
 import { AuditEngine } from '@/core/audit-engine';
 import { assertOwnerSession } from '@/core/utils/security-guard';
@@ -291,8 +291,11 @@ export class PayrollService {
 
     // Pra-validasi pelunasan kasbon (baca saja, di luar transaksi). Otorisasi
     // Owner sudah diverifikasi melalui sesi Google terverifikasi (assertOwnerSession).
+    // Hanya bila affectCashBalance true: arsip/backdated (affectCashBalance
+    // false) tidak benar-benar membayar gaji, jadi tidak boleh melunasi
+    // kasbon — dan tidak boleh gagal hanya karena karyawan tak punya kasbon.
     let staffDebts: Awaited<ReturnType<typeof StaffDebtService.getStaffDebts>> = [];
-    if (params.settleStaffKasbon && deductions > 0) {
+    if (params.settleStaffKasbon && params.affectCashBalance && deductions > 0) {
       if (!params.employeeId) {
         throw new Error('Pelunasan otomatis kasbon membutuhkan karyawan terdaftar.');
       }
@@ -373,7 +376,11 @@ export class PayrollService {
         }
 
         // 3. Pelunasan kasbon otomatis via POTONG_GAJI (inline).
-        if (params.settleStaffKasbon && deductions > 0) {
+        // Di-gate pada affectCashBalance: arsip/backdated (affectCashBalance
+        // false) tidak mengeluarkan kas, jadi potongan gaji tidak boleh
+        // melunasi kasbon — kasbon tetap berjalan dan dilunasi gaji
+        // berikutnya yang benar-benar dibayar tunai.
+        if (params.settleStaffKasbon && params.affectCashBalance && deductions > 0) {
           let remainingToAllocate = deductions;
           for (const debt of staffDebts) {
             if (remainingToAllocate <= 0) break;
@@ -569,11 +576,63 @@ export class PayrollService {
       throw new Error('Data penggajian tidak ditemukan.');
     }
 
-    if (record.financeEventId) {
-      await cloudDeleteDoc('financeEvents', record.financeEventId);
-    }
+    // Pelunasan kasbon yang dibuat createPayroll TIDAK disimpan sebagai
+    // referensi di PayrollRecord — satu-satunya tautan adalah catatan
+    // "Ref Payroll #XXXXXX" pada ReceivablePayment POTONG_GAJI yang dibuat
+    // langkah 3 createPayroll (payrollId.slice(-6).toUpperCase()). Cari
+    // semua pembayaran itu agar bisa dibatalkan bersama record gaji.
+    const payrollRef = `Ref Payroll #${payrollId.slice(-6).toUpperCase()}`;
+    const kasbonPayments = await db.receivablePayments
+      .filter(p => p.paymentMethodId === 'POTONG_GAJI' && Boolean(p.notes?.includes(payrollRef)))
+      .toArray();
 
-    await cloudDeleteDoc('payrolls', payrollId);
+    // Satu transaksi Dexie atomik: batalkan pelunasan kasbon + hapus
+    // finance event kas keluar gaji + hapus record payroll. Gagal di satu
+    // langkah membatalkan semuanya (kasbon tidak setengah kembali).
+    await db.transaction(
+      'rw',
+      [db.payrolls, db.financeEvents, db.receivables, db.receivablePayments, db.syncQueue],
+      async () => {
+        // 1. Batalkan tiap pelunasan kasbon dari gaji ini: kembalikan sisa
+        //    kasbon (kurangi paidAmount sebesar pembayaran itu), lalu hapus
+        //    payment + finance event POTONG_GAJI-nya.
+        for (const payment of kasbonPayments) {
+          const fresh = await db.receivables.get(payment.receivableId);
+          if (fresh) {
+            const restoredPaid = Math.max(0, fresh.paidAmount - payment.amount);
+            const restoredRemaining = Math.max(0, fresh.totalAmount - restoredPaid);
+            // Status dipulihkan dari angka; VOIDED/OVERDUE dipertahankan
+            // (VOIDED terminal, OVERDUE tetap berlaku selama sisa > 0).
+            const restoredStatus: Receivable['status'] =
+              fresh.status === 'VOIDED' || fresh.status === 'OVERDUE'
+                ? fresh.status
+                : restoredRemaining <= 0
+                  ? 'PAID'
+                  : restoredPaid > 0
+                    ? 'PARTIAL'
+                    : 'OPEN';
+            await cloudUpdateDoc('receivables', fresh.receivableId, {
+              paidAmount: restoredPaid,
+              remainingAmount: restoredRemaining,
+              status: restoredStatus,
+              updatedAt: new Date().toISOString()
+            });
+          }
+          if (payment.financeEventId) {
+            await cloudDeleteDoc('financeEvents', payment.financeEventId);
+          }
+          await cloudDeleteDoc('receivablePayments', payment.paymentId);
+        }
+
+        // 2. Hapus finance event kas keluar gaji (perilaku lama).
+        if (record.financeEventId) {
+          await cloudDeleteDoc('financeEvents', record.financeEventId);
+        }
+
+        // 3. Hapus record payroll.
+        await cloudDeleteDoc('payrolls', payrollId);
+      }
+    );
 
     await AuditEngine.log({
       userId: actor.userId,

@@ -33,6 +33,7 @@ interface ReturnItemState {
   subtotal: number;
   restock: boolean;
   isBundle?: boolean;
+  isConsignment?: boolean;
   bundleComponentsSnapshot?: any[];
   selected: boolean;
 }
@@ -129,6 +130,7 @@ export function QuickRefundModal({
             subtotal: defaultQty * item.unitPrice,
             restock: true, // Default to restock
             isBundle: !!item.isBundle,
+            isConsignment: !!item.isConsignment,
             bundleComponentsSnapshot: item.bundleComponentsSnapshot,
             selected: maxAvailable > 0 // Only pre-select if returnable qty remains
           };
@@ -247,6 +249,7 @@ export function QuickRefundModal({
         subtotal: item.subtotal,
         restock: item.restock,
         isBundle: item.isBundle,
+        isConsignment: item.isConsignment,
         bundleComponentsSnapshot: item.bundleComponentsSnapshot
       }));
 

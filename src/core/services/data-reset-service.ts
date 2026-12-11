@@ -1069,12 +1069,48 @@ export class DataResetService {
 
     const cloudErrors: string[] = [];
     let deletedCount = 0;
+    let reversalCount = 0;
+    const affectedProductIds = new Set<string>();
 
     for (const pId of purchaseIds) {
+      const purchase = await db.purchases.get(pId);
+      if (purchase) {
+        for (const item of purchase.items || []) {
+          if (item.productId) affectedProductIds.add(item.productId);
+        }
+
+        // Reverse the cash tied to this purchase BEFORE deleting its records
+        // (pola resetAllPurchases): pembayaran faktur / biaya tambahan
+        // (referenceId = purchaseId). Original dipertahankan; reversal
+        // menihilkan efek kasnya.
+        const purchaseEvents = await db.financeEvents
+          .filter((fe) => fe.referenceId === pId)
+          .toArray();
+        reversalCount += await this.reverseFinanceEvents(
+          purchaseEvents,
+          actor.userId,
+          deviceId,
+          `hapus pembelian #${purchase.invoiceNumber || pId.slice(0, 8)}`,
+          cloudErrors
+        );
+      }
+
       const bills = await db.payLaterBills.filter((b) => b.purchaseId === pId).toArray();
       for (const b of bills) {
         const insts = await db.payLaterInstallments.filter((i) => i.billId === b.billId).toArray();
         for (const inst of insts) {
+          // Reverse pembayaran cicilan SPayLater (referenceId = installmentId)
+          // sebelum cicilan dihapus (pola resetAllPurchases).
+          const instEvents = await db.financeEvents
+            .filter((fe) => fe.referenceId === inst.installmentId)
+            .toArray();
+          reversalCount += await this.reverseFinanceEvents(
+            instEvents,
+            actor.userId,
+            deviceId,
+            `hapus cicilan SPayLater #${purchase?.invoiceNumber || pId.slice(0, 8)}`,
+            cloudErrors
+          );
           await db.payLaterInstallments.delete(inst.installmentId);
           await this.safeCloudOp(
             () => cloudDeleteDoc('payLaterInstallments', inst.installmentId),
@@ -1111,7 +1147,46 @@ export class DataResetService {
       deletedCount++;
     }
 
+    // Hapus retur supplier yang terikat faktur yang dihapus (pola
+    // resetAllPurchases): refund kas retur dibalik dulu, lalu dokumen
+    // retur dihapus. Movement SUPPLIER_RETURN_OUT retur dibiarkan seperti
+    // pada resetAllPurchases — stok akhir dihitung ulang oleh
+    // reconcileAllStocks di bawah.
+    const linkedReturns = await db.supplierReturns
+      .filter((sr) => purchaseIds.includes(sr.purchaseId))
+      .toArray();
+    for (const sr of linkedReturns) {
+      for (const item of sr.items || []) {
+        if (item.productId) affectedProductIds.add(item.productId);
+      }
+      const refundEvents = await db.financeEvents
+        .filter((fe) => fe.referenceId === sr.returnId)
+        .toArray();
+      reversalCount += await this.reverseFinanceEvents(
+        refundEvents,
+        actor.userId,
+        deviceId,
+        `hapus retur supplier #${sr.invoiceNumber || sr.returnId.slice(0, 8)}`,
+        cloudErrors
+      );
+      await db.supplierReturns.delete(sr.returnId);
+      await this.safeCloudOp(
+        () => cloudDeleteDoc('supplierReturns', sr.returnId),
+        cloudErrors,
+        `supplierReturns/${sr.returnId}`
+      );
+    }
+
     await this.reconcileAllStocks(cloudErrors);
+
+    // HPP dihitung ulang dari basis biaya yang tersisa (pola
+    // resetAllPurchases): faktur yang dihapus tidak lagi berkontribusi.
+    const wacResult =
+      affectedProductIds.size > 0
+        ? await this.recalculateWacForProducts(affectedProductIds, actor.userId, cloudErrors)
+        : { recalculated: 0, changed: 0 };
+
+    const hasCloudErrors = cloudErrors.length > 0;
 
     await AuditEngine.log({
       userId: actor.userId,
@@ -1119,14 +1194,21 @@ export class DataResetService {
       deviceId,
       action: 'BULK_DELETE_PURCHASES',
       module: 'PURCHASES',
-      after: { purchaseIds, count: deletedCount, cloudErrorsCount: cloudErrors.length },
+      after: {
+        purchaseIds,
+        count: deletedCount,
+        reversalCount,
+        wacRecalculated: wacResult.recalculated,
+        wacChanged: wacResult.changed,
+        cloudErrorsCount: cloudErrors.length
+      },
     });
 
     return {
-      success: true,
+      success: !hasCloudErrors,
       count: deletedCount,
-      cloudErrors: cloudErrors.length > 0 ? cloudErrors : undefined,
-      message: `Berhasil menghapus ${deletedCount} faktur pembelian.`,
+      cloudErrors: hasCloudErrors ? cloudErrors : undefined,
+      message: `Berhasil menghapus ${deletedCount} faktur pembelian.${reversalCount > 0 ? ` ${reversalCount} mutasi kas dibalik (reversal).` : ''}${wacResult.changed > 0 ? ` HPP dihitung ulang (${wacResult.changed} produk berubah).` : ''}${hasCloudErrors ? ` PERHATIAN: ${cloudErrors.length} operasi cloud gagal — data lokal & cloud bisa berbeda, periksa antrean sync.` : ''}`,
     };
   }
 

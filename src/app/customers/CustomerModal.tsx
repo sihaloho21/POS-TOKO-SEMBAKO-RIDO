@@ -233,15 +233,14 @@ export function CustomerModal({ customer, onClose }: CustomerModalProps) {
           // delta koreksi boleh di bawah minRedemptionPoints.
           bypassMinRedemption: true
         });
-      } else if (!customer?.customerId && desiredPoints > 0) {
-        await LoyaltyEngine.recordAdjustmentEvent({
-          customerId,
-          type: 'EARN',
-          points: desiredPoints,
-          reason: `Saldo poin awal member oleh ${actor.name}`,
-          actorUserId: actor.userId
-        });
       }
+      // Batch 7: pelanggan BARU tidak lagi memanggil adjustment EARN di
+      // sini. finalData di atas sudah menyimpan loyaltyPoints =
+      // desiredPoints, sedangkan recordAdjustmentEvent membaca saldo
+      // tersimpan lalu MENAMBAH lagi — saldo awal jadi 2x lipat.
+      // (Jalur pelanggan lama tetap benar: finalData menyimpan saldo
+      // lama, adjustment hanya menerapkan delta.) Saldo awal cukup
+      // tersimpan sekali lewat finalData; tidak ada event EARN terpisah.
 
       await AuditEngine.log({
         userId: actor.userId,

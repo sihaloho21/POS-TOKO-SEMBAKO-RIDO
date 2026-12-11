@@ -610,6 +610,25 @@ export class TransactionEngine {
       }
     }
 
+    // Batch 7: penjualan non-tunai (QRIS/TRANSFER) wajib masuk kantong
+    // UANG_DIGITAL. POS memang mengarahkan ke sana saat metode dipilih,
+    // tapi pemilih storage di modal checkout masih bisa diubah manual
+    // ke WARUNG/BUAH/IKAN — dana digital lalu tercatat sebagai kas
+    // tunai dan menggelembungkan saldo laci (ledger menghitung semua
+    // event non-isNonCash per storageId). Normalisasi di engine agar
+    // jalur mana pun yang memanggil createSale tidak bisa salah alokasi.
+    // Sengaja TIDAK memakai isNonCash: dana digital benar-benar masuk
+    // sehingga saldo UANG_DIGITAL harus bertambah di ledger & dashboard;
+    // menandainya isNonCash justru menghapusnya dari saldo. Penjualan
+    // tunai normal tidak berubah: shift-service hanya menghitung
+    // expectedCash dari metode CASH + storage laci.
+    const isNonCashMethod = ['QRIS', 'TRANSFER'].includes(
+      (params.paymentMethodId || '').trim().toUpperCase()
+    );
+    const effectiveMoneyStorageId: MoneyStorageId = isNonCashMethod
+      ? 'UANG_DIGITAL'
+      : params.moneyStorageId;
+
     const transactionId = uuidv4();
     const timestamp = new Date().toISOString();
     const localDate = getLocalDateString(new Date(timestamp));
@@ -628,7 +647,7 @@ export class TransactionEngine {
       discount,
       total,
       paymentMethodId: params.paymentMethodId,
-      moneyStorageId: params.moneyStorageId,
+      moneyStorageId: effectiveMoneyStorageId,
       loyaltyPointsEarned: 0,
       loyaltyPointsRedeemed: pointsToRedeem,
       clientTimestamp: timestamp,
@@ -758,9 +777,9 @@ export class TransactionEngine {
               referenceId: transactionId,
               transactionId,
               segmentId:
-                product.productType === 'FRUIT' || params.moneyStorageId === 'BUAH'
+                product.productType === 'FRUIT' || effectiveMoneyStorageId === 'BUAH'
                   ? 'BUAH'
-                  : params.moneyStorageId === 'IKAN'
+                  : effectiveMoneyStorageId === 'IKAN'
                   ? 'IKAN'
                   : 'WARUNG',
               reason: 'SALE_OUT',
@@ -821,7 +840,7 @@ export class TransactionEngine {
             const financeEvent: FinanceEvent = {
               financeEventId: dpFinanceEventId,
               amount: params.partialPayment.paidCashAmount,
-              storageId: params.moneyStorageId,
+              storageId: effectiveMoneyStorageId,
               direction: 'IN',
               referenceId: transactionId,
               referenceType: 'TRANSACTION',
@@ -846,7 +865,7 @@ export class TransactionEngine {
               receivableId,
               amount: params.partialPayment.paidCashAmount,
               paymentMethodId: params.paymentMethodId,
-              moneyStorageId: params.moneyStorageId,
+              moneyStorageId: effectiveMoneyStorageId,
               userId: actor.userId,
               deviceId: params.deviceId,
               shiftId: params.shiftId,
@@ -892,7 +911,7 @@ export class TransactionEngine {
           const financeEvent: FinanceEvent = {
             financeEventId,
             amount: total,
-            storageId: params.moneyStorageId,
+            storageId: effectiveMoneyStorageId,
             direction: 'IN',
             referenceId: transactionId,
             referenceType: 'TRANSACTION',
@@ -1053,6 +1072,39 @@ export class TransactionEngine {
       'rw',
       [db.receivables, db.receivablePayments, db.financeEvents, db.transactions, db.syncQueue],
       async () => {
+        // Batch 7 — Idempotensi: cek duplikat SEBELUM membuat, di dalam
+        // transaksi. Retry/klik ganda setelah konversi pertama (yang
+        // sudah menulis receivable + tx.receivableId secara atomik)
+        // tertahan di sini, bukan membuat piutang kedua.
+        const existingReceivable = await db.receivables
+          .where('transactionId')
+          .equals(tx.transactionId)
+          .first();
+        if (existingReceivable) {
+          throw new Error('Transaksi ini sudah terhubung dengan catatan piutang.');
+        }
+
+        // Batch 7 — Limit kredit seperti createSale, dicek di dalam
+        // transaksi (baca ulang customer + piutang aktif, bukan snapshot
+        // pra-transaksi) agar dua konversi bersamaan tidak sama-sama
+        // lolos. Sisa utang konversi ini dihitung sebagai utang baru.
+        const freshCustomer = await db.customers.get(params.customerId);
+        if (!freshCustomer || freshCustomer.status !== 'ACTIVE') {
+          throw new Error('Data pelanggan aktif wajib dipilih untuk pencatatan piutang.');
+        }
+        const activeDebts = await db.receivables
+          .where('customerId')
+          .equals(params.customerId)
+          .filter((r) => r.remainingAmount > 0 && r.status !== 'VOIDED')
+          .toArray();
+        const currentDebt = activeDebts.reduce((s, r) => s + Number(r.remainingAmount || 0), 0);
+        if (freshCustomer.creditLimit <= 0 || currentDebt + remainingDebt > freshCustomer.creditLimit) {
+          throw new Error(
+            `Limit kredit pelanggan "${freshCustomer.name}" (Limit: Rp ${freshCustomer.creditLimit.toLocaleString()}, Hutang saat ini: Rp ${currentDebt.toLocaleString()}) tidak mencukupi untuk sisa piutang Rp ${remainingDebt.toLocaleString()}.`
+          );
+        }
+
+        const receivableIdempotencyKey = uuidv4();
         const receivable: Receivable = {
           receivableId,
           transactionId: tx.transactionId,
@@ -1065,8 +1117,11 @@ export class TransactionEngine {
           sourceType: 'POS_SALE',
           shiftId: tx.shiftId,
           createdAt: timestamp,
+          idempotencyKey: receivableIdempotencyKey,
         };
-        await cloudSetDoc('receivables', receivableId, receivable);
+        await cloudSetDoc('receivables', receivableId, receivable, {
+          idempotencyKey: receivableIdempotencyKey,
+        });
 
         const existingEvents = await db.financeEvents
           .where('referenceId')
@@ -1085,6 +1140,7 @@ export class TransactionEngine {
           });
         } else if (params.actualPaidAmount > 0) {
           linkedFinanceEventId = uuidv4();
+          const financeEventIdempotencyKey = uuidv4();
           await cloudSetDoc('financeEvents', linkedFinanceEventId, {
             financeEventId: linkedFinanceEventId,
             amount: params.actualPaidAmount,
@@ -1097,11 +1153,13 @@ export class TransactionEngine {
             deviceId: params.deviceId,
             shiftId: tx.shiftId,
             timestamp,
-          });
+            idempotencyKey: financeEventIdempotencyKey,
+          }, { idempotencyKey: financeEventIdempotencyKey });
         }
 
         if (params.actualPaidAmount > 0) {
           const paymentId = uuidv4();
+          const dpPaymentIdempotencyKey = uuidv4();
           await cloudSetDoc('receivablePayments', paymentId, {
             paymentId,
             receivableId,
@@ -1115,7 +1173,8 @@ export class TransactionEngine {
             timestamp,
             paymentDate: localDate,
             notes: `Pembayaran awal saat transaksi #${tx.receiptNumber} (Disahkan penyesuaian piutang)`,
-          });
+            idempotencyKey: dpPaymentIdempotencyKey,
+          }, { idempotencyKey: dpPaymentIdempotencyKey });
         }
 
         await cloudUpdateDoc('transactions', tx.transactionId, {
@@ -1222,6 +1281,19 @@ export class TransactionEngine {
         const priorReturns = await db.transactions
           .filter((t) => t.type === 'RETURN' && t.originalTransactionId === params.transactionId)
           .toArray();
+        // Batch 7: kuantitas per produk yang sudah dikembalikan via
+        // QuickRefund sebelumnya. Void penuh di bawah hanya boleh
+        // mengembalikan SISA yang belum diretur — tanpa pengurangan ini
+        // stok (termasuk komponen bundle & barang titipan) kembali 2x.
+        const alreadyReturnedQtyByProduct = new Map<string, number>();
+        for (const pr of priorReturns) {
+          for (const prItem of pr.items) {
+            alreadyReturnedQtyByProduct.set(
+              prItem.productId,
+              (alreadyReturnedQtyByProduct.get(prItem.productId) || 0) + (prItem.quantity || 0)
+            );
+          }
+        }
         const redeemedTotal = Math.floor(Number(transaction.loyaltyPointsRedeemed || 0));
         const alreadyRefundedPoints = Math.floor(Number(transaction.loyaltyPointsRefunded || 0));
         // Full void/return: kembalikan SEMUA sisa poin tukar yang belum
@@ -1251,14 +1323,21 @@ export class TransactionEngine {
           voidActionType: params.actionType,
         });
 
-        // Reverse Stock Movements
+        // Reverse Stock Movements — hanya sisa kuantitas yang belum
+        // pernah diretur via QuickRefund (lihat alreadyReturnedQtyByProduct).
         for (const item of transaction.items) {
+          const remainingQty = Math.max(
+            0,
+            Number(item.quantity || 0) - (alreadyReturnedQtyByProduct.get(item.productId) || 0)
+          );
+          if (remainingQty <= 0) continue;
+
           if (item.isConsignment) {
             const ci = await db.consignmentItems.get(item.productId);
             if (ci) {
               await cloudUpdateDoc('consignmentItems', ci.id, {
-                currentStock: Number(((ci.currentStock || 0) + item.quantity).toFixed(4)),
-                totalSold: Math.max(0, Number(((ci.totalSold || 0) - item.quantity).toFixed(4))),
+                currentStock: Number(((ci.currentStock || 0) + remainingQty).toFixed(4)),
+                totalSold: Math.max(0, Number(((ci.totalSold || 0) - remainingQty).toFixed(4))),
                 updatedAt: timestamp,
               });
             }
@@ -1272,13 +1351,24 @@ export class TransactionEngine {
               const compProduct = await db.products.get(comp.componentProductId);
               if (!compProduct) continue;
 
+              // Komponen dipulihkan proporsional dengan sisa item yang
+              // belum diretur: qtyPerBundle x sisa, atau (totalQty /
+              // qty item asal) x sisa bila qtyPerBundle tidak ada.
+              const compPerUnit = comp.qtyPerBundle
+                ? comp.qtyPerBundle
+                : Number(item.quantity || 0) > 0
+                  ? comp.totalQty / Number(item.quantity)
+                  : comp.totalQty;
+              const compQtyToRestore = Number((compPerUnit * remainingQty).toFixed(4));
+              if (compQtyToRestore <= 0) continue;
+
               // Batch 3 Grup A: strict — komponen paket void/retur tidak
               // boleh memakai faktor 1:1 diam-diam.
-              const baseQty = ProductService.convertToBaseUnitStrict(compProduct, comp.totalQty, comp.unit).baseQty;
+              const baseQty = ProductService.convertToBaseUnitStrict(compProduct, compQtyToRestore, comp.unit).baseQty;
               await this.writeStockMovementInTx({
                 product: compProduct,
                 movementType: compReversalType,
-                qty: comp.totalQty,
+                qty: compQtyToRestore,
                 unit: comp.unit,
                 baseQty,
                 referenceId: params.transactionId,
@@ -1308,12 +1398,12 @@ export class TransactionEngine {
 
             // Batch 3 Grup A: strict — void/retur tidak boleh mengembalikan
             // stok dengan faktor 1:1 diam-diam bila satuan item tidak dikenal.
-            const { baseQty } = ProductService.convertToBaseUnitStrict(product, item.quantity, item.unit);
+            const { baseQty } = ProductService.convertToBaseUnitStrict(product, remainingQty, item.unit);
             const reversalType = params.actionType === 'VOID' ? 'VOID_REVERSAL_IN' : 'SALE_RETURN_IN';
             await this.writeStockMovementInTx({
               product,
               movementType: reversalType,
-              qty: item.quantity,
+              qty: remainingQty,
               unit: item.unit,
               baseQty,
               referenceId: params.transactionId,
@@ -1541,6 +1631,7 @@ export class TransactionEngine {
       subtotal: number;
       restock: boolean;
       isBundle?: boolean;
+      isConsignment?: boolean;
       bundleComponentsSnapshot?: any[];
     }[];
     refundAmount: number;
@@ -1637,8 +1728,9 @@ export class TransactionEngine {
       );
     }
 
-    // Pre-warm stock movements
+    // Pre-warm stock movements (barang titipan tidak memakai derived stock)
     for (const item of params.itemsToReturn) {
+      if (item.isConsignment) continue;
       if (item.isBundle && item.bundleComponentsSnapshot?.length) {
         for (const comp of item.bundleComponentsSnapshot) {
           await StockService.getDerivedStock(comp.componentProductId);
@@ -1684,6 +1776,7 @@ export class TransactionEngine {
         subtotal: effectiveSubtotal,
         hppSnapshot: origItem?.hppSnapshot,
         isBundle: i.isBundle,
+        isConsignment: i.isConsignment,
         bundleComponentsSnapshot: i.bundleComponentsSnapshot,
       };
     });
@@ -1736,6 +1829,26 @@ export class TransactionEngine {
         // 1. Stock Movements
         for (const item of params.itemsToReturn) {
           if (item.quantity <= 0) continue;
+
+          // Batch 7: barang titipan — pulihkan stok titipan seperti
+          // processReturnOrVoid. Sebelumnya uang kembali tapi
+          // currentStock tidak pulih dan totalSold tetap terhitung
+          // terjual. restock=true: stok kembali + totalSold berkurang.
+          // restock=false (rusak/cacat): barang tidak kembali ke stok
+          // jual, tapi penjualan batal sehingga totalSold tetap dikurangi.
+          if (item.isConsignment) {
+            const ci = await db.consignmentItems.get(item.productId);
+            if (ci) {
+              await cloudUpdateDoc('consignmentItems', ci.id, {
+                ...(item.restock
+                  ? { currentStock: Number(((ci.currentStock || 0) + item.quantity).toFixed(4)) }
+                  : {}),
+                totalSold: Math.max(0, Number(((ci.totalSold || 0) - item.quantity).toFixed(4))),
+                updatedAt: timestamp,
+              });
+            }
+            continue;
+          }
 
           if (item.isBundle && item.bundleComponentsSnapshot?.length) {
             for (const comp of item.bundleComponentsSnapshot) {

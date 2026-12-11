@@ -226,6 +226,18 @@ export class PurchaseService {
       'Akses ditolak: Hanya Owner yang berwenang mencatat faktur pembelian.'
     );
 
+    // Blokir pembelian selama Stock Opname aktif (Batch 7): stok yang masuk
+    // di tengah opname akan mengacaukan selisih fisik vs sistem. Pola sama
+    // seperti blokir checkout di transaction-engine.
+    const activeOpname = await db.stockOpnames
+      .filter((o) => o.status === 'DRAFT' || (o.status as string) === 'FINALIZING')
+      .first();
+    if (activeOpname) {
+      throw new Error(
+        `Pembelian ditolak: Sedang ada proses Stock Opname aktif (${activeOpname.opnameId.slice(-6).toUpperCase()}). Selesaikan opname terlebih dahulu agar stok tetap akurat.`
+      );
+    }
+
     // Shift open on this device (if any): cash-outs below are attributed to
     // it so the shift's expectedCash reflects the purchase payment.
     const activeShiftId = await ShiftService.getActiveShiftId(params.deviceId);
@@ -559,6 +571,26 @@ export class PurchaseService {
     return purchaseId;
   }
 
+  /**
+   * Cari finance event pelunasan hutang berdasarkan idempotencyKey (Batch 7).
+   * financeEvents tidak punya index idempotencyKey (Dexie v15) — pakai scan
+   * filter lokal, lalu antrean sync (menutupi retry sebelum sync terkirim).
+   */
+  private static async findPayablePaymentByIdempotencyKey(
+    idempotencyKey: string
+  ): Promise<FinanceEvent | undefined> {
+    const existing = await db.financeEvents
+      .filter((e) => e.idempotencyKey === idempotencyKey)
+      .first();
+    if (existing) return existing;
+    const queued = await db.syncQueue
+      .where('entityType')
+      .equals('financeEvents')
+      .filter((q) => q.status !== 'SYNCED' && q.payload?.idempotencyKey === idempotencyKey)
+      .first();
+    return queued?.payload as FinanceEvent | undefined;
+  }
+
   static async payPurchasePayable(params: {
     purchaseId: string;
     moneyStorageId: MoneyStorageId;
@@ -586,6 +618,17 @@ export class PurchaseService {
       throw new Error('Faktur ini menggunakan skema SPayLater. Silakan bayar per cicilan di tab Hutang PayLater.');
     }
 
+    // Idempotensi (Batch 7): satu faktur hanya boleh dilunasi sekali.
+    // Kunci deterministik per faktur — retry / klik ganda mengembalikan
+    // tanpa menulis finance event kedua.
+    const idempotencyKey = `pay_payable_${params.purchaseId}`;
+    const existingPayment = await this.findPayablePaymentByIdempotencyKey(idempotencyKey);
+    if (existingPayment) return;
+
+    const shiftId = await ShiftService.getActiveShiftId(params.deviceId);
+
+    // Cek saldo cepat sebelum transaksi (gagal cepat); saldo dicek ulang
+    // DI DALAM transaksi di bawah agar tidak memakai snapshot basi.
     if (purchase.total > 0) {
       const balances = await FinanceService.getLedgerBalances();
       const available = balances[params.moneyStorageId] || 0;
@@ -594,22 +637,67 @@ export class PurchaseService {
           `Saldo ${params.moneyStorageId.replace('_', ' ')} (Rp ${available.toLocaleString('id-ID')}) tidak mencukupi untuk pelunasan Rp ${purchase.total.toLocaleString('id-ID')}.`
         );
       }
-
-      await FinanceService.recordLedgerEntry({
-        amount: purchase.total,
-        storageId: params.moneyStorageId,
-        direction: 'OUT',
-        referenceId: purchase.purchaseId,
-        referenceType: 'PURCHASE',
-        description: `Pelunasan Hutang Supplier Faktur #${purchase.invoiceNumber}`,
-        userId: actor.userId,
-        role: actor.role,
-        deviceId: params.deviceId,
-        shiftId: await ShiftService.getActiveShiftId(params.deviceId)
-      });
     }
 
-    await cloudUpdateDoc('purchases', params.purchaseId, { status: 'PAID' });
+    // Cek ulang status/saldo & tulis event kas + status PAID dalam satu
+    // transaksi atomik: dua pelunasan bersamaan tidak bisa sama-sama lolos,
+    // dan gagal di tengah tidak meninggalkan kas keluar tanpa status PAID
+    // (atau sebaliknya). Event kas ditulis langsung via cloudSetDoc
+    // (pola transaction-engine) agar tidak membuka transaksi bersarang
+    // dengan audit log di dalamnya.
+    let racedDuplicate: FinanceEvent | undefined;
+    await db.transaction(
+      'rw',
+      [db.purchases, db.payLaterBills, db.financeEvents, db.syncQueue],
+      async () => {
+        racedDuplicate = await this.findPayablePaymentByIdempotencyKey(idempotencyKey);
+        if (racedDuplicate) return;
+
+        const fresh = await db.purchases.get(params.purchaseId);
+        if (!fresh) throw new Error('Data pembelian tidak ditemukan.');
+        if (fresh.status === 'PAID') throw new Error('Faktur pembelian ini sudah lunas.');
+        if (fresh.status === 'CANCELLED') throw new Error('Faktur pembelian yang dibatalkan tidak dapat dilunasi.');
+
+        const freshBill = await db.payLaterBills
+          .where('purchaseId')
+          .equals(params.purchaseId)
+          .filter(b => b.status === 'ACTIVE')
+          .first();
+        if (freshBill) {
+          throw new Error('Faktur ini menggunakan skema SPayLater. Silakan bayar per cicilan di tab Hutang PayLater.');
+        }
+
+        if (fresh.total > 0) {
+          const balances = await FinanceService.getLedgerBalances();
+          const available = balances[params.moneyStorageId] || 0;
+          if (available < fresh.total) {
+            throw new Error(
+              `Saldo ${params.moneyStorageId.replace('_', ' ')} (Rp ${available.toLocaleString('id-ID')}) tidak mencukupi untuk pelunasan Rp ${fresh.total.toLocaleString('id-ID')}.`
+            );
+          }
+
+          const financeEvent: FinanceEvent = {
+            financeEventId: uuidv4(),
+            amount: fresh.total,
+            storageId: params.moneyStorageId,
+            direction: 'OUT',
+            referenceId: fresh.purchaseId,
+            referenceType: 'PURCHASE',
+            description: `Pelunasan Hutang Supplier Faktur #${fresh.invoiceNumber}`,
+            userId: actor.userId,
+            deviceId: params.deviceId,
+            ...(shiftId ? { shiftId } : {}),
+            timestamp: new Date().toISOString(),
+            idempotencyKey
+          };
+          await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent, { idempotencyKey });
+        }
+
+        await cloudUpdateDoc('purchases', params.purchaseId, { status: 'PAID' });
+      }
+    );
+
+    if (racedDuplicate) return;
 
     await AuditEngine.log({
       userId: actor.userId,
