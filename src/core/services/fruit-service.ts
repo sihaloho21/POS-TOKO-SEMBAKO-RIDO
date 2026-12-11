@@ -1,7 +1,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../database';
 import type { Product, StockMovement, FinanceEvent } from '../types';
-import { StockService } from './stock-service';
+import { StockService, getMovementDelta } from './stock-service';
 import { FinanceService } from './finance-service';
 import { AuditEngine } from '../audit-engine';
 import { cloudSetDoc, cloudUpdateDoc } from '../firestore-realtime';
@@ -105,6 +105,43 @@ export class FruitService {
   }
 
   /**
+   * Stok turunan dari ledger movement lokal SAJA (tanpa getDocs cloud —
+   * tidak boleh ada panggilan cloud di dalam db.transaction). Cermin
+   * TransactionEngine.computeDexieDerivedStock.
+   */
+  private static async computeDexieDerivedStock(productId: string, fallbackProduct?: Product): Promise<number> {
+    const movements = await db.stockMovements.where('productId').equals(productId).toArray();
+    const seenIds = new Set<string>();
+    const uniqueMovements: StockMovement[] = [];
+    for (const m of movements) {
+      const key =
+        m.stockMovementId || `${m.referenceId}_${m.movementType}_${m.clientTimestamp || m.timestamp || ''}`;
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      uniqueMovements.push(m);
+    }
+
+    if (uniqueMovements.length === 0) {
+      const product = fallbackProduct || (await db.products.get(productId));
+      const cachedStock = Number(product?.stock || 0);
+      if (product && product.productType !== 'BUNDLE' && cachedStock > 0) {
+        return Number(cachedStock.toFixed(4));
+      }
+      return 0;
+    }
+
+    let derived = 0;
+    for (const m of uniqueMovements) {
+      if (m.movementType) {
+        derived += getMovementDelta(m);
+      } else if (m.quantity !== undefined) {
+        derived += m.quantity;
+      }
+    }
+    return Number(derived.toFixed(4));
+  }
+
+  /**
    * Catat Kulakan / Pengadaan Buah Masuk (Procurement & Finance Out)
    */
   static async recordFruitProcurement(params: {
@@ -123,6 +160,18 @@ export class FruitService {
       'Akses ditolak: Hanya OWNER yang diperbolehkan melakukan kulakan buah.'
     );
 
+    // Blokir kulakan selama Stock Opname aktif (Batch 7): stok yang masuk
+    // di tengah opname akan mengacaukan selisih fisik vs sistem. Pola sama
+    // seperti blokir checkout di transaction-engine.
+    const activeOpname = await db.stockOpnames
+      .filter((o) => o.status === 'DRAFT' || (o.status as string) === 'FINALIZING')
+      .first();
+    if (activeOpname) {
+      throw new Error(
+        `Kulakan buah ditolak: Sedang ada proses Stock Opname aktif (${activeOpname.opnameId.slice(-6).toUpperCase()}). Selesaikan opname terlebih dahulu agar stok tetap akurat.`
+      );
+    }
+
     if (!Number.isFinite(params.incomingKg) || params.incomingKg <= 0) {
       throw new Error('Jumlah kulakan harus lebih besar dari 0.');
     }
@@ -138,6 +187,8 @@ export class FruitService {
 
     const unit = product.baseUnit || 'KG';
     const totalCost = Math.round(params.incomingKg * params.purchasePricePerKg);
+    // Cek saldo cepat sebelum transaksi (gagal cepat); saldo dicek ulang
+    // DI DALAM transaksi di bawah agar tidak memakai snapshot basi.
     const balances = await FinanceService.getLedgerBalances();
     const availableBuah = balances.BUAH || 0;
     if (availableBuah < totalCost) {
@@ -146,20 +197,8 @@ export class FruitService {
       );
     }
 
-    const currentStock = await StockService.getDerivedStock(params.productId);
-    const costDoc = await db.productCosts.get(params.productId);
-    const currentHpp = costDoc?.hpp ?? product.hpp ?? 0;
-
-    // Hitung Weighted Average Cost (WAC) baru
-    const validCurrentStock = Math.max(0, currentStock);
-    const currentValue = validCurrentStock * currentHpp;
-    const incomingValue = params.incomingKg * params.purchasePricePerKg;
-    const totalQty = validCurrentStock + params.incomingKg;
-    const newHpp = totalQty > 0 ? Math.round((currentValue + incomingValue) / totalQty) : Math.round(params.purchasePricePerKg);
-
     const now = new Date().toISOString();
     const purchaseRef = `kulakan_buah_${uuidv4().slice(0, 8)}`;
-    const newStock = Number((currentStock + params.incomingKg).toFixed(4));
     const stockMovementId = uuidv4();
 
     const movement: StockMovement = {
@@ -198,19 +237,52 @@ export class FruitService {
       timestamp: now
     };
 
+    // Nilai akhir dihitung DI DALAM transaksi (lihat bawah) agar return &
+    // audit memakai stok/HPP yang benar-benar tertulis, bukan snapshot luar.
+    let freshCurrentHpp = 0;
+    let freshNewHpp = 0;
+
     await db.transaction(
       'rw',
       [db.products, db.productCosts, db.stockMovements, db.financeEvents, db.syncQueue],
       async () => {
+        // Baca ulang stok/HPP/saldo DI DALAM transaksi (Batch 7): dua
+        // kulakan bersamaan tidak boleh menghitung WAC dari snapshot basi
+        // yang sama. getDerivedStock TIDAK dipakai di sini karena bisa
+        // memanggil cloud (getDocs) — dilarang di dalam transaksi.
+        const txCurrentStock = await this.computeDexieDerivedStock(params.productId, product);
+        const txCostDoc = await db.productCosts.get(params.productId);
+        const txCurrentHpp = txCostDoc?.hpp ?? product.hpp ?? 0;
+
+        // Saldo dicek ulang di dalam transaksi (bukan snapshot luar).
+        const txBalances = await FinanceService.getLedgerBalances();
+        const txAvailable = txBalances.BUAH || 0;
+        if (txAvailable < totalCost) {
+          throw new Error(
+            `Saldo Kas BUAH (Rp ${txAvailable.toLocaleString('id-ID')}) tidak mencukupi untuk kulakan sebesar Rp ${totalCost.toLocaleString('id-ID')}. Setor modal kas buah terlebih dahulu.`
+          );
+        }
+
+        // Hitung Weighted Average Cost (WAC) baru
+        const validCurrentStock = Math.max(0, txCurrentStock);
+        const currentValue = validCurrentStock * txCurrentHpp;
+        const incomingValue = params.incomingKg * params.purchasePricePerKg;
+        const totalQty = validCurrentStock + params.incomingKg;
+        const txNewHpp = totalQty > 0 ? Math.round((currentValue + incomingValue) / totalQty) : Math.round(params.purchasePricePerKg);
+        const txNewStock = Number((txCurrentStock + params.incomingKg).toFixed(4));
+
+        freshCurrentHpp = txCurrentHpp;
+        freshNewHpp = txNewHpp;
+
         await cloudSetDoc('stockMovements', stockMovementId, movement);
         await cloudUpdateDoc('products', product.productId, {
-          hpp: newHpp,
-          stock: newStock,
+          hpp: txNewHpp,
+          stock: txNewStock,
           updatedAt: now
         });
         await cloudSetDoc('productCosts', product.productId, {
           productId: product.productId,
-          hpp: newHpp,
+          hpp: txNewHpp,
           updatedAt: now
         });
         await cloudSetDoc('financeEvents', financeEvent.financeEventId, financeEvent);
@@ -230,12 +302,12 @@ export class FruitService {
         unit,
         purchasePricePerUnit: params.purchasePricePerKg,
         totalCost,
-        previousHpp: currentHpp,
-        newHpp
+        previousHpp: freshCurrentHpp,
+        newHpp: freshNewHpp
       }
     });
 
-    return { movement, newHpp, totalCost, unit };
+    return { movement, newHpp: freshNewHpp, totalCost, unit };
   }
 
   /**

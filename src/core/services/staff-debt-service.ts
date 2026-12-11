@@ -389,10 +389,13 @@ export class StaffDebtService {
     const timestamp = now.toISOString();
     const effectivePaymentDate = params.paymentDate?.trim().slice(0, 10) || getLocalDateString(now);
 
-    const newPaidAmount = receivable.paidAmount + params.amount;
-    const newRemainingAmount = Math.max(0, receivable.totalAmount - newPaidAmount);
-    const isFullSettlement = newRemainingAmount <= 0;
-    const newStatus: Receivable['status'] = isFullSettlement ? 'PAID' : 'PARTIAL';
+    // Nilai awal dari snapshot pra-transaksi; nilai FINAL dihitung ulang
+    // dari record fresh DI DALAM db.transaction di bawah — snapshot ini
+    // bisa basi bila dua pelunasan atas kasbon yang sama berjalan bersamaan.
+    let newPaidAmount = receivable.paidAmount + params.amount;
+    let newRemainingAmount = Math.max(0, receivable.totalAmount - newPaidAmount);
+    let isFullSettlement = newRemainingAmount <= 0;
+    let newStatus: Receivable['status'] = isFullSettlement ? 'PAID' : 'PARTIAL';
 
     let linkedShift: CashierShift | undefined = undefined;
     const shifts = await db.shifts.toArray();
@@ -471,6 +474,38 @@ export class StaffDebtService {
       'rw',
       [db.receivables, db.receivablePayments, db.financeEvents, db.shifts, db.syncQueue],
       async () => {
+        // Baca-ulang + hitung DI DALAM transaksi: jalur ini sebelumnya
+        // memakai snapshot pra-transaksi tanpa baca-ulang sama sekali, jadi
+        // dua pelunasan bersamaan bisa saling menimpa paidAmount/
+        // remainingAmount dan melunasi kasbon dua kali.
+        const fresh = await db.receivables.get(params.receivableId);
+        if (!fresh) {
+          throw new Error('Data kasbon piutang tidak ditemukan.');
+        }
+        if (fresh.status === 'VOIDED' || fresh.status === 'PAID' || fresh.remainingAmount <= 0) {
+          throw new Error('Kasbon ini sudah lunas atau dibatalkan.');
+        }
+        if (params.amount > fresh.remainingAmount) {
+          throw new Error(
+            `Nominal pembayaran (Rp ${params.amount.toLocaleString()}) melebihi sisa tanggungan kasbon terkini (Rp ${fresh.remainingAmount.toLocaleString()}).`
+          );
+        }
+        newPaidAmount = fresh.paidAmount + params.amount;
+        newRemainingAmount = Math.max(0, fresh.totalAmount - newPaidAmount);
+        isFullSettlement = newRemainingAmount <= 0;
+        newStatus = isFullSettlement ? 'PAID' : 'PARTIAL';
+
+        // Samakan label Pelunasan/Cicilan pada deskripsi dengan hasil
+        // hitung dari record fresh.
+        financeEvent.description = `${isFullSettlement ? 'Pelunasan' : 'Cicilan'} Kasbon Kasir #${receivable.transactionId} (${params.paymentMethod})${
+          linkedShift ? ` [Shift #${linkedShift.shiftId.slice(-6).toUpperCase()}]` : ''
+        }`;
+        if (!params.notes?.trim()) {
+          paymentRecord.notes = isFullSettlement
+            ? `Pelunasan penuh kasbon ${receivable.transactionId} via ${params.paymentMethod}`
+            : `Pembayaran cicilan kasbon ${receivable.transactionId} via ${params.paymentMethod}`;
+        }
+
         await cloudUpdateDoc('receivables', params.receivableId, {
           paidAmount: newPaidAmount,
           remainingAmount: newRemainingAmount,

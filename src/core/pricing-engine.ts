@@ -177,7 +177,11 @@ export class PricingEngine {
             }
             remQty = intQty - bulkPacks * bulkTier.qty;
           } else {
-            remQty = 0;
+            // Batch 7: tidak ada tier yang lebih murah dari harga normal
+            // — jangan paksa remQty = 0 (dulu membuat DP kosong sehingga
+            // subtotal jadi Rp0). Biarkan remQty = intQty agar DP di bawah
+            // memilih harga normal per satuan dan subtotal kembali benar.
+            remQty = intQty;
           }
         }
 

@@ -613,6 +613,18 @@ export class StockService {
       throw new Error('Akses Ditolak: Hanya OWNER yang diperbolehkan mengaktifkan override stok negatif.');
     }
 
+    // Blokir penyesuaian manual selama Stock Opname aktif (Batch 7): stok
+    // yang berubah di tengah opname akan mengacaukan selisih fisik vs
+    // sistem. Pola sama seperti blokir checkout di transaction-engine.
+    const activeOpname = await db.stockOpnames
+      .filter((o) => o.status === 'DRAFT' || (o.status as string) === 'FINALIZING')
+      .first();
+    if (activeOpname) {
+      throw new Error(
+        `Penyesuaian stok ditolak: Sedang ada proses Stock Opname aktif (${activeOpname.opnameId.slice(-6).toUpperCase()}). Selesaikan opname terlebih dahulu agar stok tetap akurat.`
+      );
+    }
+
     const product = await db.products.get(params.productId);
     if (!product) throw new Error('Produk tidak ditemukan.');
 
